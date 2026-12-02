@@ -17,7 +17,13 @@ const checks = [
 ];
 
 async function check([path, status, expect]) {
-  const response = await fetch(BASE + path, { redirect: 'manual', headers: { 'User-Agent': 'visubly-smoke-test' } });
+  let response;
+  try {
+    response = await fetch(BASE + path, { redirect: 'manual', headers: { 'User-Agent': 'visubly-smoke-test' }, signal: AbortSignal.timeout(15000) });
+  } catch (e) {
+    // A brand-new custom domain can refuse connections for a few minutes while its certificate is issued.
+    return `${path}: ${e.cause?.code || e.name || 'fetch failed'}`;
+  }
   if (response.status !== status) return `${path}: HTTP ${response.status}, expected ${status}`;
   if (status === 302) {
     const location = response.headers.get('location') || '';
@@ -28,11 +34,12 @@ async function check([path, status, expect]) {
 }
 
 let failures = [];
-for (let attempt = 1; attempt <= 6; attempt++) {
+// Up to ~4 minutes: a new deploy propagates in seconds, a first Custom Domain attach can take longer.
+for (let attempt = 1; attempt <= 16; attempt++) {
   failures = (await Promise.all(checks.map(check))).filter(Boolean);
   if (!failures.length) break;
-  console.log(`Attempt ${attempt}: ${failures.length} check(s) failing, retrying in 10s`);
-  await new Promise((r) => setTimeout(r, 10000));
+  console.log(`Attempt ${attempt}: ${failures.length} check(s) failing (${failures[0]}), retrying in 15s`);
+  await new Promise((r) => setTimeout(r, 15000));
 }
 if (failures.length) {
   console.error(failures.join('\n'));

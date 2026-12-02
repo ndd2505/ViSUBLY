@@ -1,0 +1,64 @@
+# Builds, tests and deploys visubly.duytheegg.xyz (website/) to its Cloudflare Worker.
+# Runs on pushes to main that touch website/, on pull requests (build + tests only) and by hand.
+# Without the CLOUDFLARE_API_TOKEN secret it only builds and tests. See website/README.md.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths: ["website/**", ".github/workflows/website.yml"]
+  pull_request:
+    paths: ["website/**", ".github/workflows/website.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: website
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (Next.js static export -> out/)
+        run: npm run build
+
+      - name: Test (Worker routes, pages, legal text, SEO files)
+        run: npm test
+
+      - name: Check Cloudflare credentials
+        id: creds
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CLOUDFLARE_API_TOKEN is not set, so the site was built and tested but not deployed. See website/README.md."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy to Cloudflare Workers
+        if: github.event_name != 'pull_request' && steps.creds.outputs.present == 'true'
+        run: npx --yes wrangler@4.84.1 deploy
+
+      - name: Smoke test the live site
+        if: github.event_name != 'pull_request' && steps.creds.outputs.present == 'true'
+        run: node scripts/smoke-test.mjs

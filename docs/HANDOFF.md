@@ -97,6 +97,13 @@ scripts/                    build-downloader.ps1, check-app.js, test-capture-bri
 - `POST /v1/capture` (header `X-Visubly-Token`) payload `{url, type, headers{referer,origin,userAgent,cookie}, pageUrl, pageTitle, preferredVariantUrl?, preferredHeight?}`.
 - `POST /v1/probe {url,type,headers}` → `{kind, variants[{url,height,resolution,bandwidth,estBytes}], durationSec, isLive, isShort}`; cache 10 phút, 2 probe song song, timeout 30 s, ≤ 3 req/s/client. Chỉ đọc playlist, không tải segment.
 
+### Website (`website/` → visubly.duytheegg.xyz)
+- Không phải code app: sửa website **không** cần `package:win`. Chi tiết, lệnh, deploy: `website/README.md`.
+- Next.js 16 xuất tĩnh (`out/`), tiếng Việt ở `/`, tiếng Anh ở `/en/` (hai root layout trong `app/(vi)` và `app/(en)`, 404 chung `app/global-not-found.tsx`). Nội dung: `content/dict.ts` (VI + EN), `content/legal.ts` (Chính sách/Điều khoản, có sẵn mục Google Sign-In ghi "Chưa có trong app"), `content/release.ts` (thông tin bản phát hành dự phòng).
+- Thiết kế đã duyệt (prototype https://claude.ai/artifact/BL7L9kcZdHr6y4JJv9UyMo): font Be Vietnam Pro, mỗi lần cuộn = một chương (scroll-snap, chỉ desktop), cảnh 3D React Three Fiber (`components/stage/`), các chương Bắt link / Tải / iPhone dựng lại giao diện thật của app bằng HTML + GSAP (`components/scenes/`). Đổi giao diện app thì cập nhật các bản dựng này cho khớp.
+- Cloudflare Worker `visubly-site` (`worker/`): `/download/windows|portable` → file .exe của release mới nhất, `/api/latest.json`, `/github`. Lấy tag qua redirect `releases/latest` (không dùng GitHub API); tên file phải giữ dạng `ViSUBLY-Setup-<ver>.exe` / `ViSUBLY-Portable-<ver>.exe` như `release.yml` đang tạo.
+- CI `.github/workflows/website.yml`: push `main` có đổi `website/**` → build → test → deploy → smoke test (cần secret `CLOUDFLARE_API_TOKEN` trên repo ViSUBLY, dùng chung token của DuyTheEgg). Là satellite của ndd2505/DuyTheEgg: khi deploy lần đầu phải thêm card, dòng README + ảnh chụp, `docs/satellites/visubly.md` bên repo đó.
+
 ## 4. Build & kiểm tra
 
 ```powershell

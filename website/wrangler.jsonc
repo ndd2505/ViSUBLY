@@ -1,0 +1,22 @@
+{
+  // visubly.duytheegg.xyz: a satellite of the duytheegg.xyz web estate (see ndd2505/DuyTheEgg docs/SATELLITES.md).
+  // Never add routes on duytheegg.xyz/* or www here: a zone route would override the main site.
+  "name": "visubly-site",
+  // Account id is not secret; setting it avoids wrangler needing the Memberships permission in CI.
+  "account_id": "ffdbab3e18fe34c2c474358b7fa9f1db",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-04-23",
+  "assets": {
+    // Next.js static export (npm run build).
+    "directory": "out",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+    // The Worker answers /download/*, /api/latest.json and /github, then hands everything else to the assets.
+    "run_worker_first": true
+  },
+  "routes": [
+    { "pattern": "visubly.duytheegg.xyz", "custom_domain": true }
+  ],
+  "observability": { "enabled": true }
+}

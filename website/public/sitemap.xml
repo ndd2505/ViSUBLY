@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://visubly.duytheegg.xyz/</loc><lastmod>2026-12-02</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/"/>
+  </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/en/</loc><lastmod>2026-12-02</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/"/>
+  </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/privacy/</loc><lastmod>2026-12-02</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/privacy/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/privacy/"/>
+  </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/en/privacy/</loc><lastmod>2026-12-02</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/privacy/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/privacy/"/>
+  </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/terms/</loc><lastmod>2026-12-02</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/terms/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/terms/"/>
+  </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/en/terms/</loc><lastmod>2026-12-02</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/terms/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/terms/"/>
+  </url>
+</urlset>

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>ViSUBLY social card</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@500;800&family=Geist+Mono:wght@500&display=swap">
+<style>
+/* Source of public/og.png (1200x630). Regenerate with: node scripts/social/render.mjs */
+* { box-sizing: border-box; }
+html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; background: #0E0C12; color: #F4F1EA; font-family: 'Be Vietnam Pro', sans-serif; }
+.card { position: relative; width: 1200px; height: 630px; padding: 64px 72px; display: grid; grid-template-columns: 560px 1fr; gap: 40px; align-items: center; }
+.brand { display: flex; align-items: center; gap: 14px; font-weight: 800; font-size: 30px; letter-spacing: -0.02em; margin-bottom: 34px; }
+.brand svg { width: 52px; height: 52px; }
+.cue { font: 500 17px/1 'Geist Mono', monospace; letter-spacing: .16em; color: #ABA3B8; margin: 0 0 14px; }
+.bars { display: block; width: 64px; height: 20px; margin-bottom: 26px; background: linear-gradient(#D7FF61, #D7FF61) 0 0 / 64px 7px no-repeat, linear-gradient(#F4F1EA, #F4F1EA) 14px 13px / 36px 6px no-repeat; }
+h1 { margin: 0; font-weight: 800; font-size: 60px; line-height: 1.12; letter-spacing: -0.03em; }
+.hl { display: inline-block; background: #D7FF61; color: #15121A; padding: 0 .16em; border-radius: .12em; margin-top: .08em; }
+.meta { margin-top: 30px; font: 500 18px/1.4 'Geist Mono', monospace; color: #ABA3B8; }
+.screen { position: relative; height: 330px; border-radius: 14px; overflow: hidden; transform: perspective(1200px) rotateY(-14deg); box-shadow: 0 40px 90px rgba(0,0,0,.6), 0 0 0 1px rgba(244,241,234,.18);
+  background: linear-gradient(180deg, #27193D 0%, #7C3550 38%, #E07A57 52%, #FF9A5C 56%, #59303F 57%, #1B3340 70%, #0B1820 100%); }
+.sun { position: absolute; left: 60%; top: 33%; width: 54px; height: 54px; border-radius: 50%; background: #FFE08A; box-shadow: 0 0 60px 20px rgba(255,190,110,.45); }
+.cliff { position: absolute; left: 0; bottom: 0; width: 46%; height: 72%; background: #100B14; clip-path: polygon(0 0, 30% 12%, 55% 34%, 80% 52%, 100% 60%, 100% 100%, 0 100%); }
+.sub { position: absolute; left: 0; right: 0; bottom: 26px; text-align: center; font-weight: 800; font-size: 21px; color: #fff; text-shadow: 0 0 6px #000, 0 0 2px #000; }
+.tiles i { position: absolute; width: 22px; height: 12px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div>
+    <div class="brand"><svg viewBox="0 0 256 256"><rect x="16" y="16" width="224" height="224" rx="52" fill="#1A1620"/><g transform="translate(0 -4)"><polygon fill="#FFFFFF" stroke="#FFFFFF" stroke-width="8" stroke-linejoin="round" points="54,54 84,54 102,108 120,54 150,54 118,150 86,150"/><rect x="170" y="94" width="30" height="60" rx="9" fill="#FFFFFF"/><polygon fill="#F5C842" points="185,44 190.58,56.31 204.02,57.82 194.04,66.94 196.76,80.18 185,73.5 173.24,80.18 175.96,66.94 165.98,57.82 179.42,56.31"/><rect x="56" y="176" width="144" height="20" rx="10" fill="#D7FF61"/><rect x="88" y="204" width="80" height="16" rx="8" fill="#FFFDFA"/></g></svg>ViSUBLY</div>
+    <p class="cue">GRAB · SUB · WATCH</p>
+    <span class="bars"></span>
+    <h1>Video trên web, về máy bạn. <span class="hl">Kèm phụ đề.</span></h1>
+    <div class="meta">Windows 10/11 · miễn phí · visubly.duytheegg.xyz</div>
+  </div>
+  <div class="screen"><span class="sun"></span><span class="cliff"></span><span class="sub">Sóng vẫn vỗ vào ghềnh đá suốt đêm.</span></div>
+  <div class="tiles" aria-hidden="true">
+    <i style="left:640px;top:70px;background:#D7FF61"></i><i style="left:700px;top:110px;background:#3B3448"></i><i style="left:1110px;top:84px;background:#7FE0C0"></i>
+    <i style="left:1060px;top:530px;background:#D7FF61"></i><i style="left:690px;top:520px;background:#F5C842"></i><i style="left:1140px;top:300px;background:#3B3448"></i>
+    <i style="left:620px;top:420px;background:#7FE0C0"></i><i style="left:860px;top:556px;background:#3B3448"></i><i style="left:920px;top:60px;background:#FF7A6B"></i>
+  </div>
+</div>
+</body>
+</html>

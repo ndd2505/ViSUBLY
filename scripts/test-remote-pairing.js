@@ -86,8 +86,39 @@ const wsOpen = (query, headers = {}) => new Promise((resolve) => {
   ws = await wsOpen("?token=" + approved.token);
   check("WebSocket with device token connects", !ws.closed && ws.first && ws.first.includes("connected"));
 
+  // Kho riêng (vault) routes: device token for the list, keyed media routes handed to vault-remote.js.
+  check("vault list refuses without a token", (await req("/api/vault")).status === 401);
+  check("vault list without a vault: unavailable", (await (await req("/api/vault?token=" + approved.token)).json()).available === false);
+  const EventEmitter = require("events");
+  const fake = new EventEmitter();
+  const handled = [];
+  fake.revoked = 0;
+  fake.listForClient = async () => ({ available: true, items: [{ id: "a1", title: "Clip" }] });
+  fake.handle = async (rq, rs, key, rest) => { handled.push(`${key}|${rest}`); rs.status(200).type("text/plain").send("vault-ok"); };
+  fake.revoke = () => { fake.revoked += 1; };
+  server.setVaultRemote(fake);
+  const list = await (await req("/api/vault?token=" + approved.token)).json();
+  check("vault list comes from vault-remote", list.available && list.items.length === 1 && list.items[0].title === "Clip");
+  res = await req("/api/vault/k123/tx/a1/seg-3.m4s");
+  check("vault media route passes key + nested path", res.status === 200 && (await res.text()) === "vault-ok" && handled.includes("k123|tx/a1/seg-3.m4s"), handled.join(","));
+  res = await req("/api/vault/k123/thumb/a1.jpg");
+  check("vault thumbnail route", res.status === 200 && handled.includes("k123|thumb/a1.jpg"));
+  const vaultEvent = await new Promise((resolve) => {
+    const sock = new WebSocket(`ws://127.0.0.1:${process.env.VISUBLY_REMOTE_PORT}/ws?token=${approved.token}`);
+    const timer = setTimeout(() => { sock.terminate(); resolve(null); }, 1500);
+    sock.on("message", (m) => {
+      const text = String(m);
+      if (text.includes("connected")) fake.emit("changed", { reason: "test" });
+      if (text.includes("vault_changed")) { clearTimeout(timer); sock.close(); resolve(text); }
+    });
+  });
+  check("vault change reaches the phone over WebSocket", Boolean(vaultEvent));
+  html = await (await req("/", { headers: { cookie: qrCookie } })).text();
+  check("phone page has the Kho riêng list", html.includes("fetchVault") && html.includes("Kho riêng") && html.includes("/api/vault?token="));
+
   // Restart: devices persist, QR link rotates.
   server.stop();
+  check("stopping the server revokes the vault links", fake.revoked >= 1);
   await sleep(300);
   server.devices = [];
   server.loadDevices();

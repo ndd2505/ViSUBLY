@@ -92,6 +92,17 @@ function detectEnhanceSupport({ platform, gpuInfo, featureStatus } = {}) {
   return unsupported("Card đồ họa này chưa được hỗ trợ, nên ViSUBLY phát chất lượng gốc.", { gpu });
 }
 
+// One line of `nvidia-smi --query-gpu=utilization.gpu,power.draw,power.limit --format=csv,noheader,nounits`
+// -> { util, power, limit } (numbers or null; laptops often report power as "[N/A]"), or null for junk.
+function parseGpuLoad(line) {
+  const parts = String(line || "").split(",").map((v) => v.trim());
+  if (parts.length < 3) return null;
+  const num = (v) => (/^\d+(\.\d+)?$/.test(v) ? Number(v) : null);
+  const util = num(parts[0]);
+  if (util === null) return null;
+  return { util, power: num(parts[1]), limit: num(parts[2]) };
+}
+
 // Crash guard: "startupPending" is set while a launch with enhancement on is not yet known to be stable.
 // If the next launch still finds it set, the previous one crashed -> start with enhancement off.
 function readGuard(file) {
@@ -142,5 +153,6 @@ module.exports = {
   readGuard,
   writeGuard,
   planLaunch,
+  parseGpuLoad,
   DISABLED_REASON_TEXT
 };

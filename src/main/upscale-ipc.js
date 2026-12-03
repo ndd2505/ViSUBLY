@@ -34,7 +34,6 @@ function setupUpscale(ctx) {
   let rendererStats = null;
   let safetyStats = null;
   let blockerId = null;
-  let closeConfirmed = false;
   let lastStats = null;
 
   const send = (channel, payload) => ctx.sendToRenderer(channel, payload);
@@ -233,27 +232,15 @@ function setupUpscale(ctx) {
   ipcMain.handle("upscale:compareCancel", () => { job.cancelCompare(); return true; });
   ipcMain.handle("upscale:compareClose", () => { if (compareDir) { job.cleanupCompare(compareDir); compareDir = null; } return true; });
 
-  // ---- closing the app while a video is being upscaled --------------------------------------------------
-
-  ipcMain.handle("app:confirmClose", async (_e, choice) => {
-    if (choice !== "quit") return false;
-    closeConfirmed = true;
-    await job.cancel();
-    const w = win();
-    if (w && !w.isDestroyed()) w.close();
-    return true;
-  });
+  // ---- closing the app while a video is being upscaled (main.js owns the close dialog for all tasks) ----
 
   return {
-    attachWindow(w) {
-      w.on("close", (event) => {
-        if (closeConfirmed || !job.isActive()) return;
-        event.preventDefault();
-        send("app:close-request", { name: job.state.name, percent: Math.floor(job.state.percent || 0), etaSec: job.state.etaSec });
-        if (w.isMinimized()) w.restore();
-        w.focus();
-      });
+    /** Payload for "app:close-request" while a video is being upscaled, else null. */
+    closeInfo() {
+      if (!job.isActive()) return null;
+      return { kind: "upscale", name: job.state.name, percent: Math.floor(job.state.percent || 0), etaSec: job.state.etaSec };
     },
+    cancelForQuit: () => job.cancel(),
     isBusy: () => job.isActive(),
     shutdown() {
       job.kill();

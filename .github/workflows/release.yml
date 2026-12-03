@@ -47,6 +47,12 @@ jobs:
           node scripts/test-remote-pairing.js
           node scripts/test-video-enhance.js
           node scripts/test-upscale-presets.js
+          node scripts/test-vault-crypto.js
+          node scripts/test-vault-store.js
+          node scripts/test-vault-session.js
+          # vendor/ffmpeg is built later (package:win:ci): these two run their pure tests here, real encodes/streams locally.
+          node scripts/test-vault-encode.js
+          node scripts/test-vault-remote.js
           python engine/downloader/test_fastdl.py
 
       - name: Build installer and portable app

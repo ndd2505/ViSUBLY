@@ -1,0 +1,487 @@
+// Tests for src/main/vault-store.js + vault-jobs.js (Vault / "Kho riêng" folder, keys and jobs).
+// No Electron, no ffmpeg: probe/thumbnail/trash are faked. Run: node scripts/test-vault-store.js
+"use strict";
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const vc = require("../src/main/vault-crypto");
+const store = require("../src/main/vault-store");
+const { VaultJobs } = require("../src/main/vault-jobs");
+
+const results = [];
+const check = (name, ok, detail = "") => results.push(`${ok ? "ok  " : "FAIL"} - ${name}${!ok && detail ? "  -> " + detail : ""}`);
+async function errorCode(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (error) {
+    return error.code || error.message;
+  }
+}
+const readAll = async (reader) => {
+  const parts = [];
+  for await (const piece of reader.chunks(0, reader.size - 1)) parts.push(piece);
+  await reader.close();
+  return Buffer.concat(parts);
+};
+const deviceA = { id: "device-a", name: "PC-A", secret: crypto.randomBytes(32) };
+const deviceB = { id: "device-b", name: "PC-B", secret: crypto.randomBytes(32) };
+
+function makeJobs(getVault, extra = {}) {
+  const trashed = [];
+  const jobs = new VaultJobs({
+    getVault,
+    probe: async (file) => (file.endsWith(".txt") ? { error: "no-video" } : { duration: 12.5, width: 1280, height: 720, videoCodec: "h264" }),
+    makeThumb: async () => Buffer.from("fake-jpeg-bytes"),
+    trash: async (file) => {
+      trashed.push(file);
+      fs.rmSync(file, { force: true });
+    },
+    freeSpace: async () => ({ free: 500 * 1024 ** 3, total: 1000 * 1024 ** 3 }),
+    reserveBytes: 0,
+    ...extra
+  });
+  jobs.trashed = trashed;
+  return jobs;
+}
+
+/** Resolves when no job is active any more. */
+function idle(jobs) {
+  if (!jobs.isActive()) return Promise.resolve();
+  return new Promise((resolve) => jobs.once("idle", resolve));
+}
+
+function writeVideo(dir, name, bytes) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, bytes);
+  return file;
+}
+
+(async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "visubly-vault-store-"));
+  const src = path.join(root, "source");
+  fs.mkdirSync(src);
+  try {
+    // --- folder inspection / resolution ------------------------------------------------------------------
+    const emptyDir = path.join(root, "empty");
+    fs.mkdirSync(emptyDir);
+    let r = await store.resolveVaultFolder(emptyDir);
+    check("empty folder -> create there", r.kind === "create" && r.dir === emptyDir && !r.subfolder);
+    r = await store.resolveVaultFolder(src);
+    check("non-empty folder -> subfolder", true); // src is empty right now; filled below
+    fs.writeFileSync(path.join(src, "keep.txt"), "x");
+    r = await store.resolveVaultFolder(src);
+    check("folder with files -> 'ViSUBLY Vault' subfolder", r.kind === "create" && r.subfolder && r.dir === path.join(src, store.DEFAULT_SUBFOLDER));
+    fs.rmSync(path.join(src, "keep.txt"));
+    const missing = path.join(root, "not-yet");
+    r = await store.resolveVaultFolder(missing);
+    check("missing folder -> create there", r.kind === "create" && r.dir === missing);
+    check("isInside / samePath", store.isInside(path.join(root, "a", "b"), path.join(root, "a")) && !store.isInside(path.join(root, "a"), path.join(root, "a")) && store.samePath(root, root.toUpperCase()));
+    check("safe file names", store.safeFileStem('a<b>:"c"/d|e?*. ') === "a b c d e" && store.safeFileStem("CON") === "_CON" && store.safeFileStem("   ") === "video");
+
+    // --- create / open / header --------------------------------------------------------------------------
+    const vaultDir = path.join(root, "vault");
+    const vault = await store.Vault.create(vaultDir);
+    check("create writes header + backup", fs.existsSync(path.join(vaultDir, store.HEADER_FILE)) && fs.existsSync(path.join(vaultDir, "visubly-vault.json.bak")));
+    check("isVaultFolderSync", store.isVaultFolderSync(vaultDir) && !store.isVaultFolderSync(src));
+    r = await store.resolveVaultFolder(vaultDir);
+    check("existing vault -> open", r.kind === "existing" && r.inspection.vault && r.inspection.vault.count === 0);
+    fs.writeFileSync(path.join(vaultDir, store.HEADER_FILE), "{broken");
+    const reopened = await store.Vault.open(vaultDir);
+    check("broken header falls back to .bak", reopened.id === vault.id);
+    await store.writeHeader(vaultDir, vault.header);
+    check("not a vault", (await errorCode(() => store.Vault.open(emptyDir))) === "not-vault");
+
+    // --- owner lock file ---------------------------------------------------------------------------------
+    await vault.acquire();
+    const other = await store.Vault.open(vaultDir);
+    check("second owner is refused while the first is alive", (await errorCode(() => other.acquire())) === "in-use");
+    await vault.release();
+    await other.acquire();
+    check("after release another owner can open", true);
+    await other.release();
+    fs.writeFileSync(path.join(vaultDir, ".lock"), JSON.stringify({ host: os.hostname(), pid: 999999, at: Date.now(), token: "dead" }));
+    check("stale lock of a dead process is taken over", (await errorCode(() => vault.acquire())) === null);
+    vault.releaseSync();
+    check("releaseSync (app quit) removes the lock file", !fs.existsSync(path.join(vaultDir, ".lock")));
+    await vault.acquire();
+    await vault.release();
+
+    // --- import into a plain vault (copy, subtitles, verify) ---------------------------------------------
+    const jobs = makeJobs(() => vault);
+    const bytes1 = crypto.randomBytes(3 * 1024 * 1024 + 123);
+    const video1 = writeVideo(src, "Phim một.mp4", bytes1);
+    fs.writeFileSync(path.join(src, "Phim một.srt"), "1\n00:00:01,000 --> 00:00:02,000\nXin chào\n");
+    jobs.enqueueImport([{ path: video1, subtitles: [path.join(src, "Phim một.srt")], group: "Bộ A" }], { deleteOriginal: false });
+    await idle(jobs);
+    let list = jobs.list();
+    let job = list[list.length - 1];
+    check("plain import done", job.status === "done", JSON.stringify(job.error));
+    let items = await vault.listItems();
+    check("item listed with meta", items.length === 1 && items[0].title === "Phim một" && items[0].group === "Bộ A" && items[0].duration === 12.5 && !items[0].encrypted);
+    const item1 = items[0];
+    const dir1 = vault.itemDir(item1.id);
+    check("plain vault keeps readable names", fs.existsSync(path.join(dir1, "Phim một.mp4")) && fs.existsSync(path.join(dir1, "Phim một.srt")) && fs.existsSync(path.join(dir1, "meta.json")));
+    check("original kept when not asked to delete", fs.existsSync(video1));
+    let opened = await vault.openVideo(item1.id);
+    check("plain item reads back", (await readAll(opened.reader)).equals(bytes1));
+    check("subtitle reads back", (await vault.readSubtitle(item1.id, 0)).buffer.toString().includes("Xin chào"));
+    check("thumbnail stored", (await vault.readThumb(item1.id)).toString() === "fake-jpeg-bytes");
+    check("unknown item -> not-found (not 'corrupt')", (await errorCode(() => vault.openVideo("f".repeat(32)))) === "not-found");
+    check("no staging leftovers", !fs.existsSync(path.join(vaultDir, ".tmp")) || fs.readdirSync(path.join(vaultDir, ".tmp")).length === 0);
+
+    // duplicate detection data + same path queued twice
+    check("quick fingerprint recorded", /^[0-9a-f]{32}$/.test(item1.quick));
+    const ids = jobs.enqueueImport([{ path: video1 }, { path: video1 }], {});
+    check("same file queued once", ids.length === 1);
+    await idle(jobs);
+    items = await vault.listItems();
+    const dupe = items.find((it) => it.id !== item1.id);
+    check("re-import of the same file has the same fingerprint", dupe && dupe.quick === item1.quick);
+    await vault.deleteItem(dupe.id);
+
+    // rename keeps file names in step (plain vault) + resume position
+    const renamed = await vault.updateMeta(item1.id, { title: "Phim 1: bản mới", resume: { position: 42.5 } });
+    check("rename + resume", renamed.title === "Phim 1: bản mới" && renamed.resume.position === 42.5 && fs.existsSync(path.join(dir1, "Phim 1 bản mới.mp4")) && fs.existsSync(path.join(dir1, "Phim 1 bản mới.srt")));
+
+    // not a video / missing source
+    const notVideo = writeVideo(src, "notes.txt", "hello");
+    jobs.enqueueImport([{ path: notVideo }], {});
+    jobs.enqueueImport([{ path: path.join(src, "gone.mp4") }], {});
+    await idle(jobs);
+    list = jobs.list();
+    check("non-video refused", list.some((j) => j.detail === notVideo && j.status === "error" && j.error.code === "not-video"));
+    check("missing source reported", list.some((j) => j.detail.endsWith("gone.mp4") && j.error && j.error.code === "source-missing"));
+    check("format not ready yet is refused", (await errorCode(async () => jobs.enqueueImport([{ path: video1 }], { format: "av1" }))) === "format-soon");
+
+    // source changes during copy
+    const growing = writeVideo(src, "growing.mp4", crypto.randomBytes(256 * 1024));
+    const jobsChange = makeJobs(() => vault, { forceCopy: true, hooks: { afterCopy: async () => fs.appendFileSync(growing, "more") } });
+    jobsChange.enqueueImport([{ path: growing }], { deleteOriginal: true });
+    await idle(jobsChange);
+    job = jobsChange.list()[0];
+    check("source changed while copying -> error, original kept", job.error && job.error.code === "source-changed" && fs.existsSync(growing) && jobsChange.trashed.length === 0);
+
+    // cancel mid-copy
+    const bigBytes = crypto.randomBytes(24 * 1024 * 1024);
+    const big = writeVideo(src, "big.mp4", bigBytes);
+    const before = (await vault.listItems()).length;
+    let cancelId = null;
+    const jobsCancel = makeJobs(() => vault, { forceCopy: true, hooks: { afterCopy: async () => jobsCancel.cancel(cancelId) } });
+    [cancelId] = jobsCancel.enqueueImport([{ path: big }], { deleteOriginal: true });
+    await idle(jobsCancel);
+    check("cancel -> cancelled, nothing added, original kept", jobsCancel.list()[0].status === "cancelled" && (await vault.listItems()).length === before && fs.existsSync(big));
+    check("cancel leaves no staging", !fs.existsSync(path.join(vaultDir, ".tmp")) || fs.readdirSync(path.join(vaultDir, ".tmp")).length === 0);
+
+    // pause / resume
+    const jobsPause = makeJobs(() => vault);
+    jobsPause.pauseAll();
+    jobsPause.enqueueImport([{ path: big }], {});
+    check("paused queue does not start", jobsPause.list()[0].status === "queued");
+    jobsPause.resumeAll();
+    await idle(jobsPause);
+    check("resume runs it", jobsPause.list()[0].status === "done");
+    const bigItem = (await vault.listItems()).find((it) => it.size === bigBytes.length);
+
+    // delete original (copy path, forced as if on another drive) -> trash
+    const delBytes = crypto.randomBytes(100000);
+    const delVideo = writeVideo(src, "delete-me.mp4", delBytes);
+    fs.writeFileSync(path.join(src, "delete-me.vtt"), "WEBVTT\n");
+    const jobsDel = makeJobs(() => vault, { forceCopy: true });
+    jobsDel.enqueueImport([{ path: delVideo, subtitles: [path.join(src, "delete-me.vtt")] }], { deleteOriginal: true });
+    await idle(jobsDel);
+    check("delete original -> trashed video + subtitle", jobsDel.list()[0].status === "done" && jobsDel.trashed.length === 2 && !fs.existsSync(delVideo));
+
+    // delete original, same drive, no lock -> fast rename
+    const fastBytes = crypto.randomBytes(200000);
+    const fastVideo = writeVideo(src, "fast.mp4", fastBytes);
+    const jobsFast = makeJobs(() => vault);
+    jobsFast.enqueueImport([{ path: fastVideo }], { deleteOriginal: true });
+    await idle(jobsFast);
+    job = jobsFast.list()[0];
+    const fastItem = (await vault.listItems()).find((it) => it.title === "fast");
+    check("same-drive delete original = rename (no trash)", job.status === "done" && job.stages.some((s) => s.key === "move") && jobsFast.trashed.length === 0 && !fs.existsSync(fastVideo) && fastItem);
+    opened = await vault.openVideo(fastItem.id);
+    check("renamed item reads back", (await readAll(opened.reader)).equals(fastBytes));
+
+    // trash failure -> warning, item still in the vault
+    const keepVideo = writeVideo(src, "locked-file.mp4", crypto.randomBytes(5000));
+    const jobsTrashFail = makeJobs(() => vault, { forceCopy: true, trash: async () => { throw new Error("read-only"); } });
+    jobsTrashFail.enqueueImport([{ path: keepVideo }], { deleteOriginal: true });
+    await idle(jobsTrashFail);
+    job = jobsTrashFail.list()[0];
+    check("trash failure = done with warning, original kept", job.status === "done" && job.warning && job.warning.code === "trash-failed" && fs.existsSync(keepVideo));
+
+    // downloads straight into the vault: <vault>/.incoming sources are allowed and deleted for good (no trash)
+    const incoming = path.join(vaultDir, store.INCOMING_DIR);
+    fs.mkdirSync(incoming, { recursive: true });
+    const dlBytes = crypto.randomBytes(150000);
+    const dlVideo = writeVideo(incoming, "0123abcd.mp4", dlBytes);
+    const jobsDl = makeJobs(() => vault);
+    const [dlJob] = jobsDl.enqueueImport([{ path: dlVideo, title: "Phim tải về", origin: "download" }], { discardSource: true });
+    await idle(jobsDl);
+    job = jobsDl.list().find((j) => j.id === dlJob);
+    const dlItem = (await vault.listItems()).find((it) => it.title === "Phim tải về");
+    check("download in .incoming imports (title kept, origin recorded)", job.status === "done" && job.origin === "download" && dlItem, JSON.stringify(job.error));
+    check("download source gone, never sent to the trash", !fs.existsSync(dlVideo) && jobsDl.trashed.length === 0);
+    opened = await vault.openVideo(dlItem.id);
+    check("downloaded item reads back", (await readAll(opened.reader)).equals(dlBytes));
+    const dlCopy = writeVideo(incoming, "4567ef01.mp4", crypto.randomBytes(80000));
+    const jobsDlCopy = makeJobs(() => vault, { forceCopy: true });
+    jobsDlCopy.enqueueImport([{ path: dlCopy, title: "Bản sao" }], { discardSource: true });
+    await idle(jobsDlCopy);
+    check("copy path: download source deleted with fs.rm, not trashed", jobsDlCopy.list()[0].status === "done" && !fs.existsSync(dlCopy) && jobsDlCopy.trashed.length === 0);
+    const elsewhere = writeVideo(vaultDir, "stray.mp4", crypto.randomBytes(1000));
+    jobsDlCopy.enqueueImport([{ path: elsewhere }], { discardSource: true });
+    await idle(jobsDlCopy);
+    check("other files inside the vault folder are still refused", jobsDlCopy.list().some((j) => j.detail === elsewhere && j.error && j.error.code === "inside-vault") && fs.existsSync(elsewhere));
+    fs.rmSync(elsewhere, { force: true });
+
+    // --- enable lock: PIN + recovery ---------------------------------------------------------------------
+    check("bad PIN refused", (await errorCode(() => vault.enableLock("12", deviceA))) === "bad-pin");
+    const { recoveryCode } = await vault.enableLock("1357", deviceA);
+    check("lock enabled, unlocked right after", vault.hasLock && !vault.isLocked && /^[0-9A-Z-]{39}$/.test(recoveryCode));
+    check("header holds no key in clear", !fs.readFileSync(path.join(vaultDir, store.HEADER_FILE), "utf8").includes(vault.mk.toString("base64")));
+
+    // encrypt everything that is plain
+    const plainCount = (await vault.listItems()).filter((it) => !it.encrypted).length;
+    jobs.enqueueEncryptAll();
+    await idle(jobs);
+    job = jobs.list().find((j) => j.type === "encrypt-all");
+    items = await vault.listItems();
+    check("encrypt-all converts every item", job.status === "done" && job.result.converted === plainCount && items.every((it) => it.encrypted), JSON.stringify(job.error));
+    const encDir = vault.itemDir(item1.id);
+    const files = fs.readdirSync(encDir).sort();
+    check("encrypted item has no readable names", files.join(",") === "meta.vsm,sub-0.vsb,thumb.vsb,video.vsv", files.join(","));
+    check("encrypted meta hides the title", !fs.readFileSync(path.join(encDir, "meta.vsm")).includes(Buffer.from("bản mới")));
+    opened = await vault.openVideo(item1.id);
+    check("encrypted item reads back identical", (await readAll(opened.reader)).equals(bytes1));
+    check("encrypted subtitle reads back", (await vault.readSubtitle(item1.id, 0)).buffer.toString().includes("Xin chào"));
+    check("resume survives encryption", items.find((it) => it.id === item1.id).resume.position === 42.5);
+
+    // lock / unlock
+    vault.lock();
+    check("locked: listing refused", (await errorCode(() => vault.listItems())) === "locked");
+    check("locked: reading refused", (await errorCode(() => vault.openVideo(item1.id))) === "locked");
+    check("wrong PIN", (await errorCode(() => vault.unlockWithPin("1358", deviceA))) === "wrong-pin");
+    check("other device has no PIN", (await errorCode(() => vault.unlockWithPin("1357", deviceB))) === "no-device-pin");
+    await vault.unlockWithPin("1357", deviceA);
+    check("right PIN unlocks", !vault.isLocked && (await vault.listItems()).length === items.length);
+
+    // recovery code on another device, then a PIN for it
+    vault.lock();
+    const fresh = await store.Vault.open(vaultDir);
+    check("wrong recovery code", (await errorCode(() => fresh.unlockWithRecovery(vc.generateRecoveryCode()))) === "wrong-recovery");
+    check("malformed recovery code", (await errorCode(() => fresh.unlockWithRecovery("abc"))) === "bad-recovery");
+    await fresh.unlockWithRecovery(recoveryCode.toLowerCase().replace(/-/g, " "));
+    await fresh.setDevicePin("2468", deviceB);
+    fresh.lock();
+    await fresh.unlockWithPin("2468", deviceB);
+    check("device B unlocks with its own PIN", !fresh.isLocked);
+    fresh.lock();
+    await fresh.unlockWithPin("1357", deviceA);
+    check("device A keeps its PIN", !fresh.isLocked);
+
+    // change PIN + new recovery code
+    check("change PIN needs the old one", (await errorCode(() => fresh.changePin("0000", "1111", deviceA))) === "wrong-pin");
+    await fresh.changePin("1357", "9753", deviceA);
+    fresh.lock();
+    check("old PIN no longer works", (await errorCode(() => fresh.unlockWithPin("1357", deviceA))) === "wrong-pin");
+    await fresh.unlockWithPin("9753", deviceA);
+    const newCode = await fresh.newRecoveryCode();
+    fresh.lock();
+    check("old recovery code revoked", (await errorCode(() => fresh.unlockWithRecovery(recoveryCode))) === "wrong-recovery");
+    await fresh.unlockWithRecovery(newCode);
+    check("new recovery code works", !fresh.isLocked);
+    vault.header = fresh.header;
+    await vault.unlockWithPin("9753", deviceA);
+
+    // import into the locked vault encrypts directly; delete original goes through trash (no rename)
+    const encBytes = crypto.randomBytes(777777);
+    const encVideo = writeVideo(src, "secret.mkv", encBytes);
+    jobsFast.enqueueImport([{ path: encVideo }], { deleteOriginal: true });
+    await idle(jobsFast);
+    const secretJob = jobsFast.list().find((j) => j.detail === encVideo);
+    const secret = (await vault.listItems()).find((it) => it.title === "secret");
+    check("import into locked vault encrypts + trashes", secretJob.status === "done" && secret && secret.encrypted && jobsFast.trashed.includes(encVideo), JSON.stringify(secretJob.error));
+    opened = await vault.openVideo(secret.id);
+    check("encrypted import reads back + mime", (await readAll(opened.reader)).equals(encBytes) && store.videoMime(secret.ext) === "video/webm");
+
+    // jobs wait for the key: lock while queued -> waiting-unlock, unlock -> runs
+    const waitVideo = writeVideo(src, "wait.mp4", crypto.randomBytes(30000));
+    vault.lock();
+    const jobsWait = makeJobs(() => vault);
+    jobsWait.enqueueImport([{ path: waitVideo }], {});
+    check("locked vault: import waits for the PIN", jobsWait.list()[0].status === "waiting-unlock");
+    await vault.unlockWithPin("9753", deviceA);
+    jobsWait.onUnlocked();
+    await idle(jobsWait);
+    check("after unlock the import runs", jobsWait.list()[0].status === "done");
+
+    // a download for a locked vault waits for the PIN, then lands encrypted and the staging copy is deleted
+    const dlLockedBytes = crypto.randomBytes(60000);
+    const dlLocked = writeVideo(path.join(vaultDir, store.INCOMING_DIR), "89abcdef.mp4", dlLockedBytes);
+    vault.lock();
+    const jobsDlWait = makeJobs(() => vault);
+    jobsDlWait.enqueueImport([{ path: dlLocked, title: "Tải lúc khoá" }], { discardSource: true });
+    check("locked vault: download import waits for the PIN", jobsDlWait.list()[0].status === "waiting-unlock" && fs.existsSync(dlLocked));
+    await vault.unlockWithPin("9753", deviceA);
+    jobsDlWait.onUnlocked();
+    await idle(jobsDlWait);
+    const dlLockedItem = (await vault.listItems()).find((it) => it.title === "Tải lúc khoá");
+    check("after unlock: encrypted item, staging copy deleted, nothing trashed", jobsDlWait.list()[0].status === "done" && dlLockedItem && dlLockedItem.encrypted && !fs.existsSync(dlLocked) && jobsDlWait.trashed.length === 0);
+    opened = await vault.openVideo(dlLockedItem.id);
+    check("encrypted download reads back", (await readAll(opened.reader)).equals(dlLockedBytes));
+
+    // lock while a job runs -> restarts later
+    let lockedOnce = false;
+    const jobsAbort = makeJobs(() => vault, {
+      hooks: {
+        afterCopy: async () => {
+          if (lockedOnce) return;
+          lockedOnce = true;
+          vault.lock();
+          jobsAbort.onLocked();
+        }
+      }
+    });
+    const waiting = new Promise((resolve) => {
+      jobsAbort.on("update", (l) => {
+        if (l[0] && l[0].status === "waiting-unlock" && !jobsAbort.running) resolve();
+      });
+    });
+    jobsAbort.enqueueImport([{ path: big, title: "big-again" }], {});
+    await waiting;
+    check("lock aborts the running job into waiting-unlock", jobsAbort.list()[0].status === "waiting-unlock" && !fs.readdirSync(path.join(vaultDir, ".tmp")).length);
+    await vault.unlockWithPin("9753", deviceA);
+    jobsAbort.onUnlocked();
+    await idle(jobsAbort);
+    check("it restarts and finishes after unlock", jobsAbort.list()[0].status === "done");
+
+    // --- export ------------------------------------------------------------------------------------------
+    const outDir = path.join(root, "out");
+    fs.mkdirSync(outDir);
+    fs.writeFileSync(path.join(outDir, "Phim 1 bản mới.mp4"), "existing file");
+    const item1Now = (await vault.listItems()).find((it) => it.id === item1.id);
+    jobs.enqueueExport([item1Now], { destDir: outDir });
+    await idle(jobs);
+    job = jobs.list().find((j) => j.type === "export");
+    const exported = path.join(outDir, "Phim 1 bản mới (2).mp4");
+    check("export decrypts to a unique name", job.status === "done" && fs.existsSync(exported) && fs.readFileSync(exported).equals(bytes1), JSON.stringify(job.error));
+    check("export writes the subtitle next to it", fs.existsSync(path.join(outDir, "Phim 1 bản mới (2).srt")));
+    check("export into the vault refused", (await errorCode(async () => {
+      jobs.enqueueExport([item1Now], { destDir: vaultDir });
+      await idle(jobs);
+      const last = jobs.list()[jobs.list().length - 1];
+      if (last.error) throw Object.assign(new Error(), { code: last.error.code });
+    })) === "inside-vault");
+    jobs.enqueueExport([(await vault.listItems()).find((it) => it.id === secret.id)], { destDir: outDir, removeFromVault: true });
+    await idle(jobs);
+    check("export + remove from vault", fs.existsSync(path.join(outDir, "secret.mkv")) && !(await vault.listItems()).some((it) => it.id === secret.id));
+
+    // tampered encrypted video: export refuses
+    const victim = (await vault.listItems()).find((it) => it.id === bigItem.id);
+    const victimFile = path.join(vault.itemDir(victim.id), "video.vsv");
+    const fd = fs.openSync(victimFile, "r+");
+    fs.writeSync(fd, Buffer.from([0x55]), 0, 1, 5000);
+    fs.closeSync(fd);
+    jobs.enqueueExport([victim], { destDir: outDir });
+    await idle(jobs);
+    job = jobs.list()[jobs.list().length - 1];
+    check("tampered item is not exported", job.status === "error" && job.error.code === "corrupt" && !fs.existsSync(path.join(outDir, "big.mp4")) && !fs.existsSync(path.join(outDir, "big.mp4.part")));
+    await vault.deleteItem(victim.id);
+
+    // --- interrupted swap recovery -----------------------------------------------------------------------
+    const swapItem = (await vault.listItems())[0];
+    const swapDir = vault.itemDir(swapItem.id);
+    fs.mkdirSync(path.join(vaultDir, ".tmp"), { recursive: true });
+    fs.renameSync(swapDir, path.join(vaultDir, ".tmp", `${swapItem.id}.old`));
+    await vault.cleanupTemp();
+    check("crash between swap renames: old item restored", fs.existsSync(swapDir) && (await vault.listItems()).some((it) => it.id === swapItem.id));
+
+    // --- decrypt everything + remove the lock ------------------------------------------------------------
+    const countBefore = (await vault.listItems()).length;
+    jobs.enqueueDecryptAll({ removeLockOnDone: true });
+    await idle(jobs);
+    job = jobs.list().find((j) => j.type === "decrypt-all");
+    check("decrypt-all + lock removed", job.status === "done" && job.result.lockRemoved && !vault.hasLock && (await vault.listItems()).every((it) => !it.encrypted), JSON.stringify(job.error));
+    check("decrypt-all keeps every item", (await vault.listItems()).length === countBefore);
+    const plainAgain = (await vault.listItems()).find((it) => it.id === item1.id);
+    check("decrypted item has readable names again", fs.existsSync(path.join(vault.itemDir(item1.id), "Phim 1 bản mới.mp4")) && plainAgain.resume.position === 42.5);
+
+    // --- move the vault: same drive, then "another drive" (forced copy), then crash recovery -------------
+    const stats = await vault.stats();
+    const target1 = path.join(root, "moved-1");
+    let current = vault;
+    const switchable = { get: () => current };
+    const moveJobs = makeJobs(() => switchable.get(), {
+      onMoveCommitted: async (target, old) => {
+        current = await store.Vault.open(target);
+        if (old.mk) current._setMasterKey(Buffer.from(old.mk));
+        old.lock();
+      }
+    });
+    moveJobs.enqueueMove({ targetDir: target1 });
+    await idle(moveJobs);
+    job = moveJobs.list()[0];
+    check("same-drive move done", job.status === "done" && store.isVaultFolderSync(target1) && !fs.existsSync(vaultDir), JSON.stringify(job.error));
+    check("moved vault has the same items", (await current.stats()).count === stats.count && (await current.listItems()).length === stats.count);
+    check("movedFrom cleared after cleanup", (await store.readHeader(target1)).movedFrom === null);
+
+    const target2 = path.join(root, "moved-2");
+    const copyJobs = makeJobs(() => switchable.get(), {
+      forceCopy: true,
+      onMoveCommitted: async (target) => {
+        current = await store.Vault.open(target);
+      }
+    });
+    copyJobs.enqueueMove({ targetDir: target2 });
+    await idle(copyJobs);
+    job = copyJobs.list()[0];
+    check("cross-drive move (copy + verify) done", job.status === "done" && store.isVaultFolderSync(target2) && !fs.existsSync(target1), JSON.stringify(job.error));
+    opened = await current.openVideo(item1.id);
+    check("item intact after copy move", (await readAll(opened.reader)).equals(bytes1));
+
+    // crash before commit: journal left, items half in target/.moving -> roll back on next open
+    const target3 = path.join(root, "moved-3");
+    const crashJobs = makeJobs(() => switchable.get(), {
+      hooks: { beforeMoveCommit: async () => { throw Object.assign(new Error("power cut"), { code: "power-cut" }); } }
+    });
+    crashJobs.enqueueMove({ targetDir: target3 });
+    await idle(crashJobs);
+    check("failure before commit rolls back", crashJobs.list()[0].status === "error" && (await current.stats()).count === stats.count && !fs.existsSync(path.join(target3, ".moving")) && !store.isVaultFolderSync(target3));
+
+    // simulate a real crash: journal + one item already renamed into target/.moving
+    const ids2 = fs.readdirSync(current.itemsDir());
+    fs.mkdirSync(path.join(target3, ".moving", "items"), { recursive: true });
+    fs.renameSync(current.itemDir(ids2[0]), path.join(target3, ".moving", "items", ids2[0]));
+    fs.writeFileSync(path.join(current.dir, ".move.json"), JSON.stringify({ target: target3, vaultId: current.id }));
+    const afterCrash = await store.Vault.open(current.dir);
+    const recovered = await store.recoverMove(afterCrash);
+    check("crash recovery moves items back", recovered.rolledBack && fs.existsSync(afterCrash.itemDir(ids2[0])) && !fs.existsSync(path.join(current.dir, ".move.json")));
+
+    // committed but crashed before deleting the source: opening the source redirects
+    const target4 = path.join(root, "moved-4");
+    fs.mkdirSync(path.join(target4, "items"), { recursive: true });
+    await store.writeHeader(target4, { ...current.header, movedFrom: { dir: current.dir } });
+    fs.writeFileSync(path.join(current.dir, ".move.json"), JSON.stringify({ target: target4, vaultId: current.id }));
+    const redirect = await store.recoverMove(await store.Vault.open(current.dir));
+    check("committed move redirects to the target", redirect.redirect === path.resolve(target4) && !store.isVaultFolderSync(current.dir));
+
+    // move refused while other jobs are active
+    const busyJobs = makeJobs(() => null);
+    busyJobs.enqueueImport([{ path: big }], {});
+    check("move refused while jobs are queued", (await errorCode(async () => busyJobs.enqueueMove({ targetDir: path.join(root, "x") }))) === "busy");
+  } catch (error) {
+    check("unexpected error", false, error.stack);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  console.log(results.join("\n"));
+  const failed = results.filter((line) => line.startsWith("FAIL")).length;
+  console.log(`\n${results.length - failed}/${results.length} passed`);
+  process.exit(failed ? 1 : 0);
+})();

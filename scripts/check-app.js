@@ -22,6 +22,10 @@ const html = fs.readFileSync(path.join(root, "src/renderer/index.html"), "utf8")
 const js = fs.readFileSync(path.join(root, "src/renderer/app.js"), "utf8");
 const main = fs.readFileSync(path.join(root, "src/main/main.js"), "utf8");
 const preload = fs.readFileSync(path.join(root, "src/main/preload.js"), "utf8");
+const enhanceJs = fs.existsSync(path.join(root, "src/renderer/enhance-live.js")) ? fs.readFileSync(path.join(root, "src/renderer/enhance-live.js"), "utf8") : "";
+const vaultJs = fs.existsSync(path.join(root, "src/renderer/vault.js")) ? fs.readFileSync(path.join(root, "src/renderer/vault.js"), "utf8") : "";
+// Every vault hook app.js calls (guarded by typeof) must exist in vault.js.
+const vaultHooks = [...new Set([...js.matchAll(/typeof (vault[A-Za-z]+|renderVault[A-Za-z]*) === "function"/g)].map((m) => m[1]))];
 
 const checks = [
   ["renderer root", html.includes("app-root")],
@@ -37,6 +41,12 @@ const checks = [
   ["subtitle decoding", preload.includes("readSubtitleText") && main.includes("decodeSubtitleBuffer")],
   ["system player fallback", preload.includes("openInSystemPlayer")],
   ["AirPlay stay-awake blocker", main.includes("powerSaveBlocker") && preload.includes("onPowerState")],
+  ["vault protocol + bridge", main.includes("registerSchemesAsPrivileged") && main.includes("setupVault") && preload.includes("vault:getState")],
+  ["vault media allowed by CSP", /media-src[^;]*visubly-vault:/.test(html) && /img-src[^;]*visubly-vault:/.test(html)],
+  ["library skips vault folders", main.includes("isVaultFolderSync")],
+  ["vault screen loaded", html.includes("vault.js") && vaultJs.includes("desktop.vault")],
+  ["vault screen hooks", vaultHooks.length >= 8 && vaultHooks.every((name) => vaultJs.includes(`function ${name}(`))],
+  ["live enhance status + stutter guard", html.includes("enhance-live.js") && ["renderEnhanceChip", "enhanceGuardPaused"].every((name) => js.includes(`typeof ${name} === "function"`) && enhanceJs.includes(`function ${name}(`)) && preload.includes("video:watchGpu") && main.includes("video:watchGpu")],
   ["no demo leftovers", !/flaggedSegments|sampleCurl|renderApprove|startDownloadSimulation|visubly-app-logo-concept/.test(js)]
 ];
 

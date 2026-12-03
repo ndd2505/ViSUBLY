@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -9,6 +9,12 @@ const airplayServer = require("./airplay-server");
 const videoEnhance = require("./video-enhance");
 const { resolveFfmpegPath, resolveFfprobePath, resolveUpscalerPath } = require("./ffmpeg-path");
 const { setupUpscale } = require("./upscale-ipc");
+const { setupVault, SCHEME: VAULT_SCHEME, SCHEME_PRIVILEGES: VAULT_SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings } = require("./vault-ipc");
+const { isVaultFolderSync } = require("./vault-store");
+
+// Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
+// before the app is ready; "stream" lets <video> request byte ranges (seeking).
+protocol.registerSchemesAsPrivileged([{ scheme: VAULT_SCHEME, privileges: VAULT_SCHEME_PRIVILEGES }]);
 
 const projectRoot = path.resolve(__dirname, "..", "..");
 // build/icon.* is shipped inside app.asar (see package.json build.files), so this works packaged and in dev.
@@ -84,7 +90,9 @@ const defaultSettings = Object.freeze({
   // Start the iPhone Remote server with the app once at least one phone is trusted.
   remoteAutoStart: true,
   // Real-time GPU video super resolution when the device supports it (see video-enhance.js).
-  videoEnhance: true
+  videoEnhance: true,
+  // Vault / "Kho riêng" (vault-ipc.js). vaultDir and vaultKnownDirs change only through vault:setFolder.
+  ...VAULT_SETTING_DEFAULTS
 });
 const themeModes = new Set(["dark", "light", "system"]);
 const ignoreShortVideoChoices = new Set([0, 30, 60, 120, 300]);
@@ -246,8 +254,16 @@ function createWindow() {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: "deny" };
   });
-  // Closing while a video is being upscaled asks first (upscale-ipc.js).
-  if (upscale) upscale.attachWindow(mainWindow);
+  // Closing while a video is being upscaled or moved into the vault asks first.
+  mainWindow.on("close", (event) => {
+    if (closeConfirmed) return;
+    const info = closeRequestInfo();
+    if (!info) return;
+    event.preventDefault();
+    sendToRenderer("app:close-request", info);
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  });
   mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
   mainWindow.once("ready-to-show", () => mainWindow.show());
 }
@@ -358,8 +374,65 @@ function videoEnhanceStatus() {
     reason: support.reason || "",
     hint: support.hint || "",
     disabledReason: enhanceState.guard.disabledReason || "",
-    disabledText: videoEnhance.DISABLED_REASON_TEXT[enhanceState.guard.disabledReason] || ""
+    disabledText: videoEnhance.DISABLED_REASON_TEXT[enhanceState.guard.disabledReason] || "",
+    // Chromium turns super resolution off on battery power (swap_chain_presenter.cc).
+    onBattery: enhanceOnBattery()
   };
+}
+
+function enhanceOnBattery() {
+  if (!app.isReady()) return false;
+  try {
+    return require("electron").powerMonitor.isOnBatteryPower();
+  } catch {
+    return false;
+  }
+}
+
+// GPU load while the player's super resolution works (enhance-live.js stutter guard). NVIDIA only (nvidia-smi);
+// runs only while the renderer asks for it, i.e. while a video is being enhanced and playing.
+let gpuLoadProc = null;
+let gpuLoadOwner = null;
+
+function setGpuLoadWatch(on, sender = null) {
+  if (!on) {
+    if (gpuLoadProc) {
+      try { gpuLoadProc.kill(); } catch {}
+    }
+    gpuLoadProc = null;
+    return { ok: true, watching: false };
+  }
+  if (gpuLoadProc) return { ok: true, watching: true };
+  if (process.platform !== "win32" || !enhanceState.support || enhanceState.support.tech !== "nvidia-vsr") return { ok: false, watching: false };
+  let proc;
+  try {
+    proc = spawn("nvidia-smi", ["--query-gpu=utilization.gpu,power.draw,power.limit", "--format=csv,noheader,nounits", "-lms", "1000"], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return { ok: false, watching: false };
+  }
+  gpuLoadProc = proc;
+  let buffer = "";
+  const forget = () => {
+    if (gpuLoadProc === proc) gpuLoadProc = null;
+  };
+  proc.on("error", forget);
+  proc.on("exit", forget);
+  proc.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop();
+    for (const line of lines) {
+      const sample = videoEnhance.parseGpuLoad(line);
+      if (sample) sendToRenderer("video:gpu-load", sample);
+    }
+  });
+  // A reloaded renderer starts over: never leave nvidia-smi running for a page that no longer listens.
+  if (sender && sender !== gpuLoadOwner) {
+    gpuLoadOwner = sender;
+    sender.on("did-start-loading", () => setGpuLoadWatch(false));
+    sender.once("destroyed", () => setGpuLoadWatch(false));
+  }
+  return { ok: true, watching: true };
 }
 
 async function setVideoEnhance(on, reason = "") {
@@ -375,6 +448,11 @@ async function setVideoEnhance(on, reason = "") {
 ipcMain.handle("video:getEnhanceStatus", () => videoEnhanceStatus());
 ipcMain.handle("video:setEnhance", (_event, on) => setVideoEnhance(Boolean(on)));
 // The player saw sustained dropped frames while enhancing: turn it off (the renderer stops it at once).
+ipcMain.handle("video:watchGpu", (event, on) => setGpuLoadWatch(Boolean(on), event.sender));
+ipcMain.handle("video:guardEvent", (_event, info = {}) => {
+  logMain("info", `Video enhancement guard: ${String(info.action || "").slice(0, 20)} (${String(info.reason || "").slice(0, 20)}) ${String(info.detail || "").slice(0, 200)}`);
+  return true;
+});
 ipcMain.handle("video:reportStutter", async (_event, info = {}) => {
   if (settings.videoEnhance === false) return videoEnhanceStatus();
   logMain("warn", `Video enhancement turned off after stutter (dropped ${Math.round(Number(info.dropRatio || 0) * 100)}%).`);
@@ -417,10 +495,65 @@ const upscale = gotSingleInstanceLock
     })
   : null;
 
+// Vault / "Kho riêng" (src/main/vault-*.js). protocol + powerMonitor are handed over in start() after ready.
+const vaultApi = gotSingleInstanceLock
+  ? setupVault({
+      ipcMain, dialog, shell, powerSaveBlocker, Notification, safeStorage,
+      userDataDir: runtimePaths.userData,
+      ffmpegPath,
+      ffprobePath: resolveFfprobePath(),
+      getSettings: () => settings,
+      saveSettings: (partial) => updateSettings(partial),
+      protectedDirs: vaultProtectedDirs,
+      decodeSubtitle: decodeSubtitleBuffer,
+      scanVideoFolder: (dir) => scanVideoFolder(dir, { recursive: true }),
+      findSubtitle: (videoPath) => findMatchingSubtitleFile(videoPath),
+      getMainWindow: () => mainWindow,
+      sendToRenderer,
+      log: logMain,
+      notificationIcon: notificationIconPath,
+      otherProgressActive: () => Boolean(upscale && upscale.isBusy()),
+      onDownloadImport: (downloadId, info) => onVaultDownloadUpdate(downloadId, info)
+    })
+  : null;
+// The vault on the iPhone Remote (only while it is open on the PC; see vault-remote.js).
+if (vaultApi) airplayServer.setVaultRemote(vaultApi.remote);
+
+/** Folders the vault may never live in (or under): Windows, Program Files, ViSUBLY's own install / data. */
+function vaultProtectedDirs() {
+  const dirs = [process.env.SystemRoot || process.env.windir, process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.ProgramData, runtimeRoot];
+  dirs.push(app.isPackaged ? path.dirname(app.getPath("exe")) : projectRoot);
+  return dirs.filter(Boolean);
+}
+
+// --- Closing while something long runs (upscale job, vault transfers): ask first, then stop both. ---
+let closeConfirmed = false;
+
+function closeRequestInfo() {
+  return (upscale && upscale.closeInfo()) || (vaultApi && vaultApi.closeInfo()) || null;
+}
+
+ipcMain.handle("app:confirmClose", async (_event, choice) => {
+  if (choice !== "quit") return false;
+  closeConfirmed = true;
+  await Promise.all([upscale ? upscale.cancelForQuit() : null, vaultApi ? vaultApi.stopForQuit() : null]);
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  return true;
+});
+
 if (gotSingleInstanceLock) {
   app.whenReady().then(() => {
+    // The protocol handler is registered synchronously at the start of start(), before the page loads.
+    if (vaultApi) {
+      vaultApi.start({ protocol, powerMonitor: require("electron").powerMonitor })
+        .then(() => resumeVaultHandoffs())
+        .catch((error) => logMain("warn", `Vault start failed: ${error.message}`));
+    }
     createWindow();
     detectVideoEnhanceSupport();
+    // Plugging in / unplugging switches Chromium's super resolution: keep the player's status live.
+    const { powerMonitor } = require("electron");
+    for (const eventName of ["on-ac", "on-battery"]) powerMonitor.on(eventName, () => sendToRenderer("video:enhance-changed", videoEnhanceStatus()));
     // Running for a while with the renderer up = this launch with enhancement on is stable.
     mainWindow.webContents.once("did-finish-load", () => {
       enhanceState.stableTimer = setTimeout(markEnhanceLaunchStable, 20000);
@@ -443,7 +576,9 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  setGpuLoadWatch(false);
   if (upscale) upscale.shutdown();
+  if (vaultApi) vaultApi.shutdown();
   stopAirplayPowerBlocker("App is quitting.");
   stopCaptureBridge();
   if (downloadStateFlushTimer) {
@@ -473,7 +608,11 @@ ipcMain.on("app:bootInfoSync", (event) => {
   event.returnValue = { theme: settings.theme, resolvedTheme: resolvedTheme(), version: app.getVersion() };
 });
 
-ipcMain.handle("settings:update", async (_event, partial = {}) => updateSettings(partial));
+ipcMain.handle("settings:update", async (_event, partial = {}) => {
+  // The vault folder is changed only through vault:setFolder (it may move data or need confirmation).
+  const { vaultDir, vaultKnownDirs, ...rest } = partial && typeof partial === "object" ? partial : {};
+  return updateSettings(rest);
+});
 
 ipcMain.handle("settings:selectDownloadDir", async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -902,6 +1041,11 @@ async function scanVideoFolder(folderPath, { recursive = true } = {}) {
   if (!rootStat.isDirectory()) throw new Error("Selected path is not a folder.");
 
   const videos = [];
+  // The vault ("Kho riêng") is private: its folders never show up in the Library or on the iPhone Remote.
+  const skipVault = (dir) => isVaultFolderSync(dir);
+  if (skipVault(rootPath)) {
+    return { path: rootPath, name: path.basename(rootPath) || rootPath, videos: [], subtitleCount: 0, skippedFolders: 1, truncated: false, scannedAt: new Date().toISOString() };
+  }
   const subtitles = [];
   const folders = [rootPath];
   let skippedFolders = 0;
@@ -927,7 +1071,7 @@ async function scanVideoFolder(folderPath, { recursive = true } = {}) {
       if (entry.isSymbolicLink()) continue;
 
       if (entry.isDirectory()) {
-        if (recursive) folders.push(fullPath);
+        if (recursive && !skipVault(fullPath)) folders.push(fullPath);
         continue;
       }
 
@@ -1190,6 +1334,7 @@ ipcMain.handle("download:retry", async (_event, itemId) => {
 ipcMain.handle("download:remove", async (_event, itemId) => {
   const item = getDownloadItem(itemId);
   if (!item) return { ok: false, error: "Download item not found." };
+  if (vaultHandoffPending(item)) return { ok: false, error: "Video đang được chuyển vào Kho riêng. Nếu cần, huỷ việc đó trong mục Kho riêng." };
   const child = downloadQueue.processes.get(item.id);
   if (child) killProcessTree(child);
   downloadQueue.activeIds.delete(item.id);
@@ -1200,7 +1345,7 @@ ipcMain.handle("download:remove", async (_event, itemId) => {
 });
 
 ipcMain.handle("download:clearCompleted", async () => {
-  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done");
+  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || vaultHandoffPending(item));
   persistAndBroadcastDownloadState({ immediate: true });
   return { ok: true, state: downloadSnapshot() };
 });
@@ -1322,7 +1467,8 @@ function startDownloadProcess(item) {
   let child;
   let outputExistedAtStart = false;
   const itemPath = path.join(runtimePaths.temp, `download-${item.id}-${Date.now()}.json`);
-  const eventLogPath = path.join(runtimePaths.logs, `download-${safeFilePart(item.name)}-${item.id}.jsonl`);
+  // Vault downloads: no title in the log file name (the file is deleted once the video is in the vault).
+  const eventLogPath = path.join(runtimePaths.logs, item.toVault ? `download-vault-${item.id}.jsonl` : `download-${safeFilePart(item.name)}-${item.id}.jsonl`);
   try {
     // Re-check the target right before starting: another item or an older file may now own the name.
     const desired = item.output || "";
@@ -1402,7 +1548,8 @@ function startDownloadProcess(item) {
     } else if (code === 0 && !spawnError) {
       markDownloadDone(item);
       appendDownloadLog(item, "Download completed.");
-      notifyDownloadFinished(item, true);
+      if (item.toVault) handOffToVault(item);
+      else notifyDownloadFinished(item, true);
     } else {
       item.status = "failed";
       item.phase = "failed";
@@ -1441,7 +1588,7 @@ function notifyDownloadFinished(item, ok) {
     if (!Notification.isSupported()) return;
     const notification = new Notification({
       title: ok ? "Tải xong" : "Tải không thành công",
-      body: ok ? item.name : `${item.name}: ${item.error || "Lỗi không rõ"}`.slice(0, 240),
+      body: item.toVault ? (ok ? "Đang chuyển vào Kho riêng." : "Video cho Kho riêng chưa tải được.") : ok ? item.name : `${item.name}: ${item.error || "Lỗi không rõ"}`.slice(0, 240),
       icon: fs.existsSync(notificationIconPath) ? notificationIconPath : undefined
     });
     const output = item.output;
@@ -1527,8 +1674,145 @@ function markDownloadDone(item) {
   }
 }
 
+// ---- "Lưu thẳng vào Kho riêng": finished downloads go to a vault import job (vault-ipc.js importDownload) ----
+// While the job runs the row says so; done -> the row and its log file are removed (no trace of the title in
+// "Tải xuống" or logs/); error / cancel -> the file moves to the download folder and the row shows why.
+const vaultPendingStates = new Set(["handing-off", "queued", "running", "paused", "waiting-unlock", "moving-out"]);
+
+function vaultHandoffPending(item) {
+  return Boolean(item && item.toVault && item.status === "done" && item.vault && vaultPendingStates.has(item.vault.state));
+}
+
+function handOffToVault(item) {
+  if (!item.toVault || !item.output) return;
+  if (!vaultApi) {
+    vaultHandOffFailed(item, "Kho riêng không dùng được trên máy này.");
+    return;
+  }
+  item.vault = { state: "handing-off", jobId: "", error: "" };
+  try {
+    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, downloadId: item.id });
+    if (item.vault && item.vault.state === "handing-off") item.vault.state = "queued"; // the callback may have run already
+    if (item.vault) item.vault.jobId = jobId;
+    appendDownloadLog(item, "Handed over to the vault.");
+  } catch (error) {
+    vaultHandOffFailed(item, error.message);
+  }
+  persistAndBroadcastDownloadState();
+}
+
+function onVaultDownloadUpdate(downloadId, info = {}) {
+  const item = downloadQueue.items.find((entry) => entry.id === downloadId);
+  if (info.status === "done") {
+    if (item) {
+      downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== downloadId);
+      if (item.logPath) fs.promises.rm(item.logPath, { force: true }).catch(() => {});
+      persistAndBroadcastDownloadState({ immediate: true });
+    }
+    broadcastDownloadEvent({ event: "to-vault", status: "done" });
+    return;
+  }
+  if (info.status === "error" || info.status === "cancelled") {
+    const message = info.status === "cancelled" ? "Đã huỷ việc chuyển vào Kho riêng." : info.error || "Không chuyển được vào Kho riêng.";
+    if (item) vaultHandOffFailed(item, message);
+    else moveOutOfVaultStaging(info.path, info.title).catch(() => {});
+    broadcastDownloadEvent({ event: "to-vault", status: "failed" });
+    return;
+  }
+  if (item && info.status) {
+    item.vault = { state: info.status, jobId: info.jobId || (item.vault && item.vault.jobId) || "", error: "" };
+    persistAndBroadcastDownloadState({ deferred: true });
+  }
+}
+
+/** Nothing is lost when the vault cannot take the file: it goes to the download folder as a normal download. */
+async function vaultHandOffFailed(item, message) {
+  item.vault = { state: "moving-out", jobId: "", error: message };
+  persistAndBroadcastDownloadState();
+  const moved = await moveOutOfVaultStaging(item.output, item.name);
+  if (moved) item.output = moved;
+  item.vault = { state: "failed", jobId: "", error: message };
+  appendDownloadLog(item, `Vault: ${message}${moved ? ` Saved as ${moved}` : ""}`);
+  persistAndBroadcastDownloadState({ immediate: true });
+}
+
+async function moveOutOfVaultStaging(file, name) {
+  if (!file || !fs.existsSync(file)) return "";
+  try {
+    const target = resolveDownloadOutput({ name: name || "video" });
+    try {
+      await fs.promises.rename(file, target);
+    } catch (error) {
+      if (error.code !== "EXDEV") throw error;
+      await fs.promises.copyFile(file, target);
+      await fs.promises.rm(file, { force: true });
+    }
+    return target;
+  } catch (error) {
+    logMain("warn", `Could not move a download out of the vault staging folder: ${error.message}`);
+    return "";
+  }
+}
+
+const appStartedAt = Date.now();
+
+/**
+ * Staging leftovers of an earlier run (download segments after a crash, files no row points to) hold
+ * unencrypted video: delete whatever predates this launch and is not the output of a listed download.
+ */
+async function cleanVaultStaging() {
+  let dir;
+  try {
+    dir = await vaultApi.downloadStaging();
+  } catch {
+    return;
+  }
+  const keep = new Set(downloadQueue.items.filter((item) => item.toVault && item.output).map((item) => path.resolve(item.output).toLowerCase()));
+  const stale = async (target) => {
+    try {
+      return (await fs.promises.stat(target)).mtimeMs < appStartedAt;
+    } catch {
+      return false;
+    }
+  };
+  let entries = [];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const target = path.join(dir, entry.name);
+    try {
+      if (entry.isDirectory() && entry.name === ".extracting_video_tmp") {
+        for (const sub of await fs.promises.readdir(target)) {
+          if (await stale(path.join(target, sub))) await fs.promises.rm(path.join(target, sub), { recursive: true, force: true });
+        }
+      } else if (!keep.has(path.resolve(target).toLowerCase()) && (await stale(target))) {
+        await fs.promises.rm(target, { recursive: true, force: true });
+      }
+    } catch (error) {
+      logMain("warn", `Could not clean the vault staging folder: ${error.message}`);
+    }
+  }
+}
+
+/** After a restart: finished vault downloads whose import never completed are handed over again. */
+function resumeVaultHandoffs() {
+  cleanVaultStaging().catch(() => {});
+  for (const item of downloadQueue.items) {
+    if (item.status !== "done" || !item.toVault || (item.vault && item.vault.state === "failed")) continue;
+    if (!item.output || !fs.existsSync(item.output)) {
+      item.vault = { state: "failed", jobId: "", error: "File tải về không còn trong thư mục chờ của Kho riêng." };
+      continue;
+    }
+    handOffToVault(item);
+  }
+  persistAndBroadcastDownloadState();
+}
+
 function trimDoneItems() {
-  const done = downloadQueue.items.filter((item) => item.status === "done");
+  const done = downloadQueue.items.filter((item) => item.status === "done" && !vaultHandoffPending(item));
   if (done.length <= maxKeptDoneItems) return;
   const keep = new Set(
     done
@@ -1536,7 +1820,7 @@ function trimDoneItems() {
       .slice(0, maxKeptDoneItems)
       .map((item) => item.id)
   );
-  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || keep.has(item.id));
+  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || keep.has(item.id) || vaultHandoffPending(item));
 }
 
 function guessSourceType(source) {
@@ -1625,6 +1909,9 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     isLive: Boolean(raw.is_live ?? raw.isLive),
     renditions: Array.isArray(raw.renditions) ? raw.renditions.map(String) : [],
     pageUrl: String(raw.pageUrl || overrides.pageUrl || ""),
+    // "Lưu thẳng vào Kho riêng": vault format/quality chosen at confirm time; vault = hand-off state
+    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || "") } : null,
+    vault: raw.vault && typeof raw.vault === "object" ? { state: String(raw.vault.state || ""), jobId: String(raw.vault.jobId || ""), error: String(raw.vault.error || "") } : null,
     fileSize: Number(raw.fileSize || 0) || 0,
     finishedAt: raw.finishedAt || "",
     createdAt: raw.createdAt || now,
@@ -2042,6 +2329,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   if (themeModes.has(input.theme)) next.theme = input.theme;
   if (typeof input.remoteAutoStart === "boolean") next.remoteAutoStart = input.remoteAutoStart;
   if (typeof input.videoEnhance === "boolean") next.videoEnhance = input.videoEnhance;
+  Object.assign(next, sanitizeVaultSettings(input, next));
   return next;
 }
 
@@ -2103,6 +2391,7 @@ async function updateSettings(partial = {}) {
   ) {
     await restartCaptureBridge();
   }
+  if (vaultApi) vaultApi.onSettingsChanged(settings);
   sendToRenderer("settings:changed", { ...settings });
   broadcastDownloadState();
   return { ...settings };
@@ -2447,10 +2736,21 @@ async function confirmCapture(payload = {}) {
     },
     { name }
   );
+  const toVault = Boolean(payload.toVault);
   try {
-    item.output = resolveDownloadOutput({ name });
+    if (toVault) {
+      if (!vaultApi) throw new Error("Kho riêng không dùng được trên máy này.");
+      // Hidden folder inside the vault, named by id: no readable title on disk while it downloads.
+      item.output = path.join(await vaultApi.downloadStaging(), `${item.id}.mp4`);
+      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality };
+    } else {
+      item.output = resolveDownloadOutput({ name });
+    }
   } catch (error) {
     return { ok: false, error: error.message };
+  }
+  if (toVault !== Boolean(settings.downloadToVault)) {
+    updateSettings({ downloadToVault: toVault }).catch((error) => logMain("warn", `Could not save the vault switch: ${error.message}`));
   }
   item.pageUrl = capture.pageUrl || "";
   item.host = capture.host || item.host;

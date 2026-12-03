@@ -42,6 +42,27 @@ const ffmpegPath = resolveFfmpegPath();
 if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
 
 const Bonjour = require('bonjour-service');
+const { detectEncoders } = require('./vault-encode');
+
+// H.264 for the HLS transcode of normal videos: the GPU encoder when the PC has one (much faster than libx264).
+let h264Broken = false;
+async function pickH264() {
+    if (h264Broken || !ffmpegPath) return 'libx264';
+    try {
+        const found = await detectEncoders(ffmpegPath);
+        return found.h264 ? found.h264.name : 'libx264';
+    } catch {
+        return 'libx264';
+    }
+}
+function h264OutputOptions(name) {
+    switch (name) {
+        case 'h264_nvenc': return ['-c:v h264_nvenc', '-preset p4', '-rc vbr', '-cq 23', '-b:v 0', '-maxrate 12M', '-bufsize 24M', '-profile:v high', '-forced-idr 1'];
+        case 'h264_qsv': return ['-c:v h264_qsv', '-preset faster', '-global_quality 23', '-profile:v high'];
+        case 'h264_amf': return ['-c:v h264_amf', '-quality speed', '-rc cqp', '-qp_i 22', '-qp_p 24', '-profile:v high'];
+        default: return ['-c:v libx264', '-preset veryfast', '-crf 23'];
+    }
+}
 
 class AirplayServer extends EventEmitter {
     constructor() {
@@ -60,6 +81,7 @@ class AirplayServer extends EventEmitter {
         this.pairingAttempts = new Map(); // ip -> [timestamps]
         this.currentPairingPin = null;    // legacy PIN for older native/Expo clients
         this.currentFolder = null;
+        this.vaultRemote = null;  // vault-remote.js (set by main once the vault is set up)
         this.stopping = false;
         this.activeStreamRequests = 0;
         this.activeTranscodes = new Map();
@@ -118,9 +140,13 @@ class AirplayServer extends EventEmitter {
         }
         // Cleanup ffmpeg
         for (const [id, t] of this.activeTranscodes.entries()) {
-            if (t.command) t.command.kill('SIGKILL');
+            if (t.command) {
+                t.killed = true;
+                t.command.kill('SIGKILL');
+            }
         }
         this.activeTranscodes.clear();
+        if (this.vaultRemote) this.vaultRemote.revoke();
         this.activeStreamRequests = 0;
         this.emit('server_stopped');
         this.emitActivityChanged('AirPlay server stopped');
@@ -270,6 +296,12 @@ class AirplayServer extends EventEmitter {
         if (this.currentPairingPin && this.currentPairingPin.requestId === requestId) this.currentPairingPin = null;
         this.emit('pairing_resolved', { requestId, allow: Boolean(allow) });
         return true;
+    }
+
+    /** The vault ("Kho riêng") on the phone: list + media routes under /api/vault, see vault-remote.js. */
+    setVaultRemote(remote) {
+        this.vaultRemote = remote;
+        if (remote) remote.on('changed', (data) => this.broadcastEvent('vault_changed', data || {}));
     }
 
     setFolder(folderData) {
@@ -453,6 +485,24 @@ class AirplayServer extends EventEmitter {
             res.json(this.currentFolder?.videos || []);
         });
 
+        // --- Kho riêng (vault): only while it is open on the PC; media URLs carry a key that changes on lock ---
+        this.app.get('/api/vault', requireToken, async (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            if (!req.remoteAuth.device) return res.status(401).json({ error: 'Unauthorized' });
+            if (!this.vaultRemote) return res.json({ available: false, items: [] });
+            try {
+                res.json(await this.vaultRemote.listForClient());
+            } catch {
+                res.json({ available: false, items: [] });
+            }
+        });
+        this.app.get('/api/vault/:key/*rest', async (req, res) => {
+            if (!this.vaultRemote) return res.status(404).end();
+            const rest = Array.isArray(req.params.rest) ? req.params.rest.join('/') : String(req.params.rest || '');
+            this.trackStreamResponse(res, 'Vault stream active');
+            await this.vaultRemote.handle(req, res, req.params.key, rest);
+        });
+
         // --- API Thumbnail ---
         this.app.get('/api/thumb/:token/:id', (req, res) => {
             if (!this.authorize(req.params.token) && !this.authorize(this.cookieToken(req))) {
@@ -557,11 +607,12 @@ class AirplayServer extends EventEmitter {
                 // Segment URLs carry the per-start media token, never a device token (the playlist is shared).
                 const baseUrl = `/api/hls/${encodeURIComponent(this.mediaToken)}/${encodeURIComponent(videoId)}/`;
 
+                const encoder = await pickH264();
                 const command = ffmpeg(video.path)
                     .outputOptions([
-                        '-c:v libx264',
-                        '-preset veryfast',
-                        '-crf 23',
+                        ...h264OutputOptions(encoder),
+                        '-pix_fmt yuv420p',
+                        '-force_key_frames expr:gte(t,n_forced*4)',
                         '-c:a aac',
                         '-b:a 128k',
                         '-ac 2',
@@ -585,6 +636,8 @@ class AirplayServer extends EventEmitter {
                     })
                     .on('error', (err) => {
                         console.error('FFmpeg Error:', err);
+                        const transcode = this.activeTranscodes.get(videoId);
+                        if (encoder !== 'libx264' && transcode && !transcode.killed) h264Broken = true; // next try: libx264
                         this.activeTranscodes.delete(videoId);
                         this.emitActivityChanged('HLS generation failed');
                     });
@@ -831,6 +884,9 @@ button:disabled { opacity:.6; }
         .video-title { font-weight: 800; font-size: 15px; word-break: break-word; }
         .video-meta { font-size: 12px; color: var(--ink-soft); margin-top: 4px; font-family: monospace; font-weight: 700; }
         .empty { text-align: center; color: var(--ink-soft); margin-top: 40px; font-weight: 600; }
+        .vault-group::before { content: "🔒 "; }
+        .vault-note { margin: auto; padding: 24px; color: #fff; font-weight: 700; text-align: center; font-size: 15px; line-height: 1.4; }
+        .vault-thumb-empty { position: absolute; inset: 0; background: #2b2533; }
     </style>
 </head>
 <body>
@@ -861,6 +917,141 @@ button:disabled { opacity:.6; }
         const player = document.getElementById('player');
         const playerWrapper = document.getElementById('player-wrapper');
         let currentVideos = [];
+        let vaultState = { available: false, items: [] };
+        let playingVaultId = null;
+        let selectedVaultId = null;
+        function esc(value) {
+            return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
+        }
+        function clock(sec) {
+            sec = Math.max(0, Math.round(sec || 0));
+            var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s2 = sec % 60;
+            var mm = (h ? String(m).padStart(2, '0') : String(m)), ss = String(s2).padStart(2, '0');
+            return (h ? h + ':' : '') + mm + ':' + ss;
+        }
+        function clearTracks() {
+            Array.prototype.slice.call(player.querySelectorAll('track')).forEach(function (t) { t.remove(); });
+        }
+
+        async function fetchVault() {
+            try {
+                const res = await fetch('/api/vault?token=' + TOKEN, { cache: 'no-store' });
+                vaultState = res.ok ? await res.json() : { available: false, items: [] };
+            } catch (e) {
+                vaultState = { available: false, items: [] };
+            }
+            const has = function (id) { return vaultState.available && vaultState.items.some(function (v) { return v.id === id; }); };
+            if (playingVaultId && !has(playingVaultId)) stopVaultPlayback('Kho riêng đã khoá trên máy tính.');
+            else if (selectedVaultId && !has(selectedVaultId)) stopVaultPlayback('Kho riêng đã khoá trên máy tính.');
+            renderList(playingVaultId || selectedVaultId ? 'vault:' + (playingVaultId || selectedVaultId) : null);
+        }
+
+        function vaultRes(v) {
+            var h = v.height || 0;
+            return h >= 2160 ? '4K' : h >= 1440 ? '1440p' : h >= 1080 ? '1080p' : h >= 720 ? '720p' : h ? h + 'p' : 'HD';
+        }
+        function vaultCodec(v) {
+            var c = v.format === 'av1' || v.videoCodec === 'av1' ? 'AV1' : v.format === 'hevc' || v.videoCodec === 'hevc' ? 'HEVC' : String(v.videoCodec || '').toUpperCase();
+            return c || 'VIDEO';
+        }
+
+        function renderVaultList(activeId) {
+            if (!vaultState.available || !vaultState.items.length) return '';
+            var html = '<div class="folder-group vault-group">Kho riêng</div>';
+            vaultState.items.forEach(function (v) {
+                var meta = (v.size / 1024 / 1024).toFixed(1) + ' MB' + (v.duration ? ' · ' + clock(v.duration) : '') + ' · ' + vaultCodec(v);
+                html += '<div class="video-item' + (activeId === 'vault:' + v.id ? ' active' : '') + '" data-vault-id="' + esc(v.id) + '">'
+                    + '<div class="video-title">' + esc(v.title) + '</div>'
+                    + '<div class="video-meta">' + esc(meta) + '</div></div>';
+            });
+            return html;
+        }
+
+        function selectVaultVideo(id) {
+            var v = vaultState.items.find(function (x) { return x.id === id; });
+            if (!v) return;
+            if (playingVaultId) {
+                playingVaultId = null;
+                player.pause();
+                player.removeAttribute('src');
+                clearTracks();
+                player.load();
+            } else {
+                player.pause();
+            }
+            selectedVaultId = id;
+            playerWrapper.style.display = 'none';
+            detailsWrapper.style.display = 'flex';
+            var subLabel = v.subtitles && v.subtitles.length ? 'Phụ đề' : 'No sub';
+            detailsWrapper.innerHTML = (v.thumbUrl ? '<img src="' + esc(v.thumbUrl) + '" alt="">' : '<div class="vault-thumb-empty"></div>')
+                + '<div class="details-overlay">'
+                + '<div class="details-title">' + esc(v.title) + '</div>'
+                + '<div class="details-tags"><span class="tag">' + esc(vaultRes(v)) + '</span><span class="tag">' + esc(vaultCodec(v)) + '</span>'
+                + '<span class="tag ' + (subLabel === 'No sub' ? 'sub-no' : 'sub-ok') + '">' + subLabel + '</span></div>'
+                + '<div class="details-play-btn" data-vault-play="' + esc(v.id) + '"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>'
+                + '</div>';
+            renderList('vault:' + id);
+        }
+
+        function startVaultPlayback(id) {
+            var v = vaultState.items.find(function (x) { return x.id === id; });
+            if (!v) return;
+            var hlsNative = player.canPlayType('application/vnd.apple.mpegurl') !== '';
+            var codecOk = v.codecs ? player.canPlayType('video/mp4; codecs="' + v.codecs + '"') !== '' : false;
+            var url;
+            if (v.direct && codecOk) url = v.hlsUrl && hlsNative ? v.hlsUrl : v.directUrl;
+            else if (hlsNative) url = v.txUrl;
+            else url = v.directUrl || v.txUrl;
+            playingVaultId = id;
+            selectedVaultId = null;
+            detailsWrapper.style.display = 'none';
+            playerWrapper.style.display = 'flex';
+            clearTracks();
+            (v.subtitles || []).forEach(function (sub, i) {
+                var track = document.createElement('track');
+                track.kind = 'subtitles';
+                track.label = sub.name || ('Phụ đề ' + (i + 1));
+                track.srclang = 'vi';
+                track.src = sub.url;
+                if (i === 0) track.default = true;
+                player.appendChild(track);
+            });
+            // Saved positions are already filtered on the PC (start / last seconds are never stored).
+            var resumeAt = v.resume && v.resume.position > 0 && (!v.duration || v.resume.position < v.duration) ? v.resume.position : 0;
+            if (resumeAt) {
+                player.addEventListener('loadedmetadata', function once() {
+                    player.removeEventListener('loadedmetadata', once);
+                    try { player.currentTime = resumeAt; } catch (e) {}
+                });
+            }
+            player.src = url;
+            player.play().catch(function () {});
+            renderList('vault:' + id);
+        }
+
+        function stopVaultPlayback(message) {
+            playingVaultId = null;
+            selectedVaultId = null;
+            player.pause();
+            player.removeAttribute('src');
+            clearTracks();
+            player.load();
+            playerWrapper.style.display = 'none';
+            detailsWrapper.style.display = 'flex';
+            detailsWrapper.innerHTML = '<div class="vault-note">' + esc(message) + '</div>';
+        }
+
+        player.addEventListener('error', function () {
+            if (!playingVaultId) return;
+            fetch('/api/vault?token=' + TOKEN, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (state) {
+                vaultState = state;
+                var still = state.available && state.items.some(function (v) { return v.id === playingVaultId; });
+                stopVaultPlayback(still ? 'Không phát được video này trên điện thoại.' : 'Kho riêng đã khoá trên máy tính.');
+                renderList();
+            }).catch(function () { stopVaultPlayback('Mất kết nối với máy tính.'); });
+        });
 
         async function fetchVideos() {
             try {
@@ -888,6 +1079,13 @@ button:disabled { opacity:.6; }
         function selectVideo(id) {
             const video = currentVideos.find(v => v.id === id);
             if (!video) return;
+            if (playingVaultId) {
+                playingVaultId = null;
+                player.removeAttribute('src');
+                clearTracks();
+                player.load();
+            }
+            selectedVaultId = null;
             
             player.pause();
             playerWrapper.style.display = 'none';
@@ -919,6 +1117,9 @@ button:disabled { opacity:.6; }
         function startPlayback(id) {
             const video = currentVideos.find(v => v.id === id);
             if (!video) return;
+            playingVaultId = null;
+            selectedVaultId = null;
+            clearTracks();
             
             detailsWrapper.style.display = 'none';
             playerWrapper.style.display = 'flex';
@@ -943,8 +1144,9 @@ button:disabled { opacity:.6; }
         }
 
         function renderList(activeId = null) {
+            const vaultHtml = renderVaultList(activeId);
             if (!currentVideos.length) {
-                videoListEl.innerHTML = '<div class="empty" style="padding: 20px; color: #888;">Chưa có video nào trong thư mục. Mở app PC để chọn thư mục.</div>';
+                videoListEl.innerHTML = vaultHtml || '<div class="empty" style="padding: 20px; color: #888;">Chưa có video nào trong thư mục. Mở app PC để chọn thư mục.</div>';
                 return;
             }
 
@@ -1011,8 +1213,17 @@ button:disabled { opacity:.6; }
                 \`;
             });
 
-            videoListEl.innerHTML = html;
+            videoListEl.innerHTML = vaultHtml + html;
         }
+
+        videoListEl.addEventListener('click', function (e) {
+            var el = e.target.closest('[data-vault-id]');
+            if (el) selectVaultVideo(el.getAttribute('data-vault-id'));
+        });
+        detailsWrapper.addEventListener('click', function (e) {
+            var el = e.target.closest('[data-vault-play]');
+            if (el) startVaultPlayback(el.getAttribute('data-vault-play'));
+        });
 
         // WebSockets for real-time updates
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1021,6 +1232,8 @@ button:disabled { opacity:.6; }
             const msg = JSON.parse(e.data);
             if (msg.type === 'folder_changed') {
                 fetchVideos();
+            } else if (msg.type === 'vault_changed') {
+                fetchVault();
             }
         };
 
@@ -1042,6 +1255,7 @@ button:disabled { opacity:.6; }
         checkHealth();
 
         fetchVideos();
+        fetchVault();
     </script>
 </body>
 </html>

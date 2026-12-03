@@ -98,7 +98,11 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     getEnhanceStatus: () => ipcRenderer.invoke("video:getEnhanceStatus"),
     setEnhance: (on) => ipcRenderer.invoke("video:setEnhance", on),
     reportStutter: (info) => ipcRenderer.invoke("video:reportStutter", info),
-    onEnhanceChanged: subscribe("video:enhance-changed")
+    onEnhanceChanged: subscribe("video:enhance-changed"),
+    // enhance-live.js stutter guard: GPU load samples while a video is being enhanced, and its decisions (logged).
+    watchGpu: (on) => ipcRenderer.invoke("video:watchGpu", on),
+    onGpuLoad: subscribe("video:gpu-load"),
+    guardEvent: (info) => ipcRenderer.invoke("video:guardEvent", info)
   },
   upscale: {
     getState: () => ipcRenderer.invoke("upscale:getState"),
@@ -123,6 +127,47 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     onJob: subscribe("upscale:job"),
     onCompareProgress: subscribe("upscale:compare-progress"),
     onCloseRequest: subscribe("app:close-request")
+  },
+  // Vault / "Kho riêng" (vault-ipc.js). Every call resolves to { ok, ...result } or { ok: false, error }.
+  // Media: <video src="visubly-vault://media/<id>">, thumbnails: <img src="visubly-vault://thumb/<id>">.
+  vault: {
+    getState: () => ipcRenderer.invoke("vault:getState"),
+    reload: () => ipcRenderer.invoke("vault:reload"),
+    selectFolder: () => ipcRenderer.invoke("vault:selectFolder"),
+    inspectFolder: (dir) => ipcRenderer.invoke("vault:inspectFolder", { dir }),
+    setFolder: (dir, mode) => ipcRenderer.invoke("vault:setFolder", { dir, mode }),
+    forgetKnown: (dir) => ipcRenderer.invoke("vault:forgetKnown", { dir }),
+    updatePrefs: (prefs) => ipcRenderer.invoke("vault:updatePrefs", prefs),
+    unlock: (pin) => ipcRenderer.invoke("vault:unlock", { pin }),
+    unlockRecovery: (code, newPin) => ipcRenderer.invoke("vault:unlockRecovery", { code, newPin }),
+    lock: (force) => ipcRenderer.invoke("vault:lock", { force }),
+    enableLock: (pin) => ipcRenderer.invoke("vault:enableLock", { pin }),
+    disableLock: (pin) => ipcRenderer.invoke("vault:disableLock", { pin }),
+    changePin: (oldPin, newPin) => ipcRenderer.invoke("vault:changePin", { oldPin, newPin }),
+    newRecoveryCode: (pin) => ipcRenderer.invoke("vault:newRecoveryCode", { pin }),
+    list: () => ipcRenderer.invoke("vault:list"),
+    prepareImport: (paths, group) => ipcRenderer.invoke("vault:prepareImport", { paths, group }),
+    encoders: (force) => ipcRenderer.invoke("vault:encoders", { force }),
+    pickSources: (folders) => ipcRenderer.invoke("vault:pickSources", { folders }),
+    importFiles: (files, options = {}) => ipcRenderer.invoke("vault:import", { files, ...options }),
+    selectExportDir: () => ipcRenderer.invoke("vault:selectExportDir"),
+    exportItems: (ids, destDir, removeFromVault) => ipcRenderer.invoke("vault:export", { ids, destDir, removeFromVault }),
+    deleteItems: (ids) => ipcRenderer.invoke("vault:deleteItems", { ids }),
+    rename: (id, title) => ipcRenderer.invoke("vault:rename", { id, title }),
+    setResume: (id, position) => ipcRenderer.invoke("vault:setResume", { id, position }),
+    readSubtitle: (id, index) => ipcRenderer.invoke("vault:readSubtitle", { id, index }),
+    jobs: () => ipcRenderer.invoke("vault:jobs"),
+    cancelJob: (id) => ipcRenderer.invoke("vault:cancelJob", { id }),
+    retryJob: (id) => ipcRenderer.invoke("vault:retryJob", { id }),
+    removeJob: (id) => ipcRenderer.invoke("vault:removeJob", { id }),
+    clearFinishedJobs: () => ipcRenderer.invoke("vault:clearFinishedJobs"),
+    pauseJobs: () => ipcRenderer.invoke("vault:pauseJobs"),
+    resumeJobs: () => ipcRenderer.invoke("vault:resumeJobs"),
+    setPlayback: (active) => ipcRenderer.invoke("vault:setPlayback", { active }),
+    touch: () => ipcRenderer.invoke("vault:touch"),
+    onState: subscribe("vault:state"),
+    onJobs: subscribe("vault:jobs"),
+    onLocked: subscribe("vault:locked")
   },
   relaunch: () => ipcRenderer.invoke("app:relaunch"),
   app: {

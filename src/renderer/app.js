@@ -83,6 +83,7 @@ const screenTitles = {
   folder: "Thư viện",
   player: "Trình phát",
   upscale: "Nâng cấp video",
+  vault: "Kho riêng",
   settings: "Cài đặt"
 };
 const systemDarkQuery = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -104,7 +105,7 @@ const state = {
     actionError: ""
   },
   paste: { home: "", download: "", busy: "", error: "", errorFor: "" },
-  capture: { queue: [], handled: 0, name: "", quality: "", busy: false, error: "" },
+  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, busy: false, error: "" },
   pairing: { code: "", expiresAt: 0, loading: false, error: "", confirmRevoke: false, notice: "" },
   recent: [],
   player: {
@@ -128,6 +129,7 @@ const state = {
     activeCueIndex: -1,
     subtitleOn: true,
     folderContext: null,
+    vault: null, // { id, title } while a Kho riêng video plays (vault.js); never saved to recents
     style: {
       fontSize: 19,
       bottom: 58,
@@ -223,7 +225,17 @@ const iconPaths = {
   rewind: '<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4.6h4.6"/>',
   forward: '<path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/><path d="M20.5 4.5v4.6h-4.6"/>',
   skipPrev: '<path d="M6 5v14"/><path d="M19 5 9 12l10 7z"/>',
-  skipNext: '<path d="M18 5v14"/><path d="M5 5l10 7-10 7z"/>'
+  skipNext: '<path d="M18 5v14"/><path d="M5 5l10 7-10 7z"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  unlock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>',
+  vault: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M12 8.8V7M12 17v-1.8M15.2 12H17M7 12h1.8M7 20v1M17 20v1"/>',
+  trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
+  out: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>'
 };
 
 function icon(name, options = {}) {
@@ -252,9 +264,12 @@ function setScreen(screen) {
     cancelFolderRender();
   }
   const leavingUpscale = state.screen === "upscale" && screen !== "upscale";
+  const leavingVault = state.screen === "vault" && screen !== "vault";
   state.screen = screen;
   if (leavingUpscale && typeof upscaleLeave === "function") upscaleLeave();
   if (screen === "upscale" && typeof upscaleEnter === "function") upscaleEnter();
+  if (leavingVault && typeof vaultLeave === "function") vaultLeave();
+  if (screen === "vault" && typeof vaultEnter === "function") vaultEnter();
   if (screen === "download") refreshDiskSpace();
   if (screen === "settings") {
     state.pairing.confirmRevoke = false;
@@ -302,6 +317,7 @@ function render(options = {}) {
       ${renderCaptureDialog()}
       ${renderRemoteModal()}
       ${typeof renderUpscaleModals === "function" ? renderUpscaleModals() : ""}
+      ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}
       ${state.intro ? renderIntro() : ""}
     </div>
   `;
@@ -337,7 +353,7 @@ function focusSelector(element) {
   if (!element || element === document.body) return "";
   if (element.id) return `#${CSS.escape(element.id)}`;
   const parts = [];
-  for (const attr of ["data-screen", "data-action", "data-id", "data-value", "data-path"]) {
+  for (const attr of ["data-screen", "data-action", "data-vault", "data-id", "data-value", "data-path"]) {
     const value = element.getAttribute(attr);
     if (value !== null) parts.push(`[${attr}="${CSS.escape(value)}"]`);
   }
@@ -364,7 +380,9 @@ function modalKey() {
   if (capture) return `capture:${capture.captureId}`;
   if (state.remote.pairingActive) return `pair:${state.remote.pairingRequestId || state.remote.pairingPin}`;
   if (state.remote.qrUrl || state.remote.loading) return "qr";
-  if (typeof upscaleModalKey === "function") return upscaleModalKey();
+  const upKey = typeof upscaleModalKey === "function" ? upscaleModalKey() : "";
+  if (upKey) return upKey;
+  if (typeof vaultModalKey === "function") return vaultModalKey();
   return "";
 }
 
@@ -475,6 +493,7 @@ function renderSidebar() {
           <span class="soon-badge">Sắp có</span>
         </button>
         <div class="nav-divider" role="separator"></div>
+        ${typeof renderVaultNavItem === "function" ? `${renderVaultNavItem()}<div class="nav-divider" role="separator"></div>` : ""}
         ${navItem("settings", "Cài đặt", "sliders")}
       </nav>
       ${renderChromeCard()}
@@ -516,6 +535,7 @@ function renderScreen() {
   if (state.screen === "folder") return renderFolderPlayer();
   if (state.screen === "settings") return renderSettings();
   if (state.screen === "upscale" && typeof renderUpscale === "function") return renderUpscale();
+  if (state.screen === "vault" && typeof renderVault === "function") return renderVault();
   return renderHome();
 }
 
@@ -708,6 +728,7 @@ function renderDownloadRow(item) {
   const isCanceled = status === "canceled";
   const percent = progressPercent(item);
   const failure = isFailed ? describeItemFailure(item) : null;
+  const vaultRow = typeof vaultDownloadStatus === "function" ? vaultDownloadStatus(item) : null;
   let statusText = "";
   let statusClass = "";
   if (status === "muxing") {
@@ -719,6 +740,9 @@ function renderDownloadRow(item) {
     statusText = [`${percent}%`, item.speed, etaShort(item.eta)].filter(Boolean).join(" · ");
   } else if (isQueued) {
     statusText = `Chờ · vị trí ${queuePosition(item)}`;
+  } else if (isDone && vaultRow) {
+    statusText = vaultRow.text;
+    statusClass = vaultRow.cls;
   } else if (isDone) {
     statusText = item.finishedAt ? `Xong · ${formatTimeOfDay(item.finishedAt)}` : "Xong";
     statusClass = "is-ok";
@@ -729,11 +753,15 @@ function renderDownloadRow(item) {
     statusText = "Đã hủy";
   }
 
-  const metaParts = isDone
-    ? [pathBaseName(item.output), qualityText(item), sizeText(item)]
-    : [item.host, qualityText(item), sizeText(item)];
+  const metaParts = vaultRow && vaultRow.pending
+    ? ["Kho riêng", qualityText(item), sizeText(item)]
+    : isDone
+      ? [pathBaseName(item.output), qualityText(item), sizeText(item)]
+      : [item.host, item.toVault ? "→ Kho riêng" : "", qualityText(item), sizeText(item)];
   const meta = isFailed
     ? `<span class="row-meta is-danger">${escapeHtml(failure.message)}</span>`
+    : vaultRow && vaultRow.error
+      ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)} File đã lưu ở thư mục tải.</span>`
     : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>`;
   const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued ? progressBar(0) : "";
   const logOpen = state.download.expandedLogId === item.id;
@@ -741,6 +769,8 @@ function renderDownloadRow(item) {
   let actions = "";
   if (isActive || isQueued) {
     actions = `<button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy" title="Hủy">${icon("x", { size: 16 })}</button>`;
+  } else if (vaultRow && vaultRow.pending) {
+    actions = `<button type="button" class="btn secondary" data-action="open-vault">${icon("lock", { size: 15 })}<span>Mở Kho riêng</span></button>`;
   } else if (isDone) {
     actions = `
       <button type="button" class="btn primary" data-action="play-download" data-id="${escapeAttr(item.id)}">${playGlyph(14)}<span>Xem</span></button>
@@ -800,6 +830,7 @@ function renderCaptureDialog() {
   const fromChrome = capture.origin !== "manual";
   const failure = capture.error ? describeFailure(capture.error) : null;
   const dir = currentDownloadDir();
+  const toVault = captureGoesToVault();
   const duration = captureDuration(capture);
   const sourceMeta = [
     capture.host,
@@ -840,10 +871,12 @@ function renderCaptureDialog() {
             </div>
           </fieldset>
         ` : ""}
+        ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy) : ""}
+        ${toVault ? "" : `
         <div class="save-row">
           <span class="save-dir">Lưu vào <strong title="${escapeAttr(dir)}">${escapeHtml(dir || "thư mục mặc định")}</strong></span>
           <button type="button" class="btn outline small" data-action="change-download-dir" ${c.busy ? "disabled" : ""}>Đổi thư mục</button>
-        </div>
+        </div>`}
         ${c.error ? `<div class="inline-error" role="alert">${escapeHtml(c.error)}</div>` : ""}
         <div class="dialog-actions">
           <button type="button" class="btn ghost" data-action="capture-skip" ${c.busy ? "disabled" : ""}>Bỏ qua</button>
@@ -943,6 +976,7 @@ function renderSettings() {
           </section>
         </div>
       </div>
+      ${typeof renderVaultSettings === "function" ? renderVaultSettings() : ""}
     </section>
   `;
 }
@@ -956,7 +990,8 @@ function renderEnhanceSettings() {
   else if (!e.supported) status = e.reason || "Máy này chưa hỗ trợ, nên video được phát ở chất lượng gốc.";
   else if (!on) status = "Đang tắt: video được phát ở chất lượng gốc.";
   else if (e.needsRestart) status = "Sẽ bật sau khi khởi động lại ViSUBLY.";
-  else status = `Đang hoạt động: ${e.techLabel}. Video được nâng nét khi hiển thị lớn hơn độ phân giải gốc (cửa sổ lớn, theater, toàn màn hình).`;
+  else if (e.onBattery) status = `Đang bật: ${e.techLabel}, nhưng máy đang chạy pin nên tạm nghỉ (Chromium tắt khi dùng pin). Cắm sạc là chạy lại.`;
+  else status = `Đang bật: ${e.techLabel}. Video từ 360p được nâng nét khi hiển thị lớn hơn độ phân giải gốc (cửa sổ lớn, theater, toàn màn hình); ở đúng độ phân giải màn hình thì card khử vết nén. Nhãn trên trình phát cho biết lúc nào card thật sự đang xử lý. Nếu GPU chạy hết sức làm video giật, ViSUBLY tự tạm nghỉ cho video đó.`;
   return `
     <section class="card settings-card">
       <div class="setting-row">
@@ -1269,6 +1304,7 @@ function renderPlayerStudio() {
       <div class="top-row">
         <h1 class="h1">Trình phát</h1>
         <div class="top-actions">
+          ${p.vault && typeof renderVaultPlayerActions === "function" ? renderVaultPlayerActions() : ""}
           ${m.folderIndex >= 0 ? btn("Về thư viện", "back-to-folder-context", "outline", "arrowL") : ""}
           ${m.folderIndex >= 0 ? `<span class="player-now-playing" title="${escapeAttr(m.videoName)}"><span>Đang phát</span><strong>${escapeHtml(m.videoName)}</strong></span>` : ""}
           ${btn("Chọn video", "choose-video", "primary", "folder")}
@@ -1326,9 +1362,10 @@ function playerStageClasses(m) {
     // Re-renders must not pop the hidden overlay bar back up mid-playback.
     m.overlay && playerControlsHidden && m.p.playing ? "is-controls-idle" : "",
     // GPU super resolution only applies to an overlay-eligible video: square corners allow it,
-    // a 1px rounded clip blocks it at once (used when it was switched off during this run).
+    // a 2px rounded clip blocks it at once (switched off during this run, or paused by the stutter guard
+    // in enhance-live.js).
     enhance?.effective ? "is-enhanced" : "",
-    enhance?.launchActive && !enhance?.setting ? "is-enhance-blocked" : ""
+    (enhance?.launchActive && !enhance?.setting) || (typeof enhanceGuardPaused === "function" && enhanceGuardPaused()) ? "is-enhance-blocked" : ""
   ].filter(Boolean).join(" ");
 }
 
@@ -1379,7 +1416,7 @@ function renderPlayerFrameLayer(m) {
 
   return `
     <div class="player-frame-layer" data-player-layer>
-      ${m.hasVideo ? `<div class="player-frame-title" title="${escapeAttr(m.videoName)}"><span>${escapeHtml(titleLabel)}${state.enhance?.effective ? ` · <em class="enhance-chip" title="${escapeAttr(state.enhance.techLabel)}">Nâng nét ${escapeHtml(state.enhance.shortLabel || "")}</em>` : ""}</span><strong>${escapeHtml(m.videoName)}</strong></div>` : ""}
+      ${m.hasVideo ? `<div class="player-frame-title" title="${escapeAttr(m.videoName)}"><span>${escapeHtml(titleLabel)}${typeof renderEnhanceChip === "function" ? renderEnhanceChip() : ""}</span><strong>${escapeHtml(m.videoName)}</strong></div>` : ""}
       ${m.hasSubtitles && p.subtitleOn ? `<div class="${overlayClasses}" style="${overlayStyle}"><span class="main-subtitle-text">${escapeHtml(subtitleText)}</span></div>` : ""}
       ${m.hasVideo && p.mediaError ? renderPlayerMediaError(m) : ""}
       ${m.showFolderRail ? renderPlayerFolderRail(m.folderIndex) : ""}
@@ -1434,7 +1471,8 @@ function renderPlayerConsole(m) {
 
 function renderPlayerMediaError(m) {
   const error = m.p.mediaError;
-  const canOpenExternally = typeof desktop.openInSystemPlayer === "function";
+  // A Kho riêng video has no file another player could open (it may be encrypted).
+  const canOpenExternally = !m.p.vault && typeof desktop.openInSystemPlayer === "function";
   const hasNext = m.folderIndex >= 0 && m.folderIndex < m.folderCount - 1;
   const isWarning = error.kind === "warning";
   return `
@@ -1841,6 +1879,11 @@ document.addEventListener("click", async (event) => {
     return render();
   }
   if (action === "change-download-dir") return changeDownloadDir();
+  if (action === "toggle-capture-vault") {
+    state.capture.toVault = !state.capture.toVault;
+    return render();
+  }
+  if (action === "open-vault") return setScreen("vault");
 
   // Downloads
   if (action === "filter-downloads") {
@@ -2279,6 +2322,10 @@ function initDownloadBridge() {
     syncDownloadState(snapshot);
     scheduleDownloadRender();
   });
+  desktop.download?.onEvent?.((event) => {
+    if (!event || event.event !== "to-vault") return;
+    showToast(event.status === "done" ? "Đã chuyển video vào Kho riêng" : "Chưa chuyển được vào Kho riêng · file đã lưu ở thư mục tải");
+  });
   refreshDownloadState();
 }
 
@@ -2454,8 +2501,14 @@ function enqueueCaptureDialog(payload) {
   render();
 }
 
+/** The capture dialog's "Lưu thẳng vào Kho riêng" switch is on and the vault can take downloads now. */
+function captureGoesToVault() {
+  return Boolean(state.capture.toVault) && typeof vaultAcceptsDownloads === "function" && vaultAcceptsDownloads();
+}
+
 function primeCaptureForm() {
   const capture = state.capture.queue[0];
+  state.capture.toVault = Boolean(state.settings && state.settings.downloadToVault);
   state.capture.name = capture ? String(capture.name || "") : "";
   state.capture.quality = capture ? defaultVariantKey(capture) : "";
   state.capture.error = "";
@@ -2488,6 +2541,7 @@ async function confirmCurrentCapture(start) {
       captureId: capture.captureId,
       name: state.capture.name.trim() || capture.name,
       quality: state.capture.quality,
+      toVault: captureGoesToVault(),
       start
     });
   } catch (error) {
@@ -2496,7 +2550,8 @@ async function confirmCurrentCapture(start) {
   state.capture.busy = false;
   if (result?.ok) {
     if (result.state) syncDownloadState(result.state);
-    showToast(start ? "Đã thêm và bắt đầu tải" : "Đã thêm vào hàng đợi");
+    const intoVault = Boolean(result.item && result.item.toVault);
+    showToast(intoVault ? (start ? "Đang tải · xong sẽ chuyển vào Kho riêng" : "Đã thêm · tải xong sẽ chuyển vào Kho riêng") : start ? "Đã thêm và bắt đầu tải" : "Đã thêm vào hàng đợi");
     advanceCaptureQueue();
     return;
   }
@@ -2829,6 +2884,11 @@ async function refreshRecent() {
 
 function rememberPlayback(video) {
   const p = state.player;
+  // Kho riêng videos never go to the recents list; their position is kept inside the vault instead.
+  if (p.vault) {
+    if (video && typeof vaultRememberPlayback === "function") vaultRememberPlayback(video);
+    return;
+  }
   if (!p.videoPath || !video) return;
   const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : p.duration;
   if (!duration) return;
@@ -2993,6 +3053,10 @@ function showToast(message) {
     toast.setAttribute("aria-live", "polite");
     document.body.appendChild(toast);
   }
+  // In fullscreen only the fullscreen element is drawn: show the toast inside it (no backdrop-filter, so it
+  // does not take the video off the overlay path).
+  const host = getFullscreenElement() || document.body;
+  if (toast.parentElement !== host) host.appendChild(toast);
   toast.textContent = message;
   toast.classList.add("is-visible");
   if (toastTimer) window.clearTimeout(toastTimer);
@@ -3297,9 +3361,11 @@ function dragHasFiles(event) {
 function setDropActive(active) {
   if (!dropOverlay) return;
   if (active) {
-    dropOverlay.querySelector("[data-drop-text]").textContent = state.screen === "folder"
-      ? "Thả thư mục để mở trong Thư viện"
-      : "Thả thư mục, video hoặc phụ đề để mở";
+    dropOverlay.querySelector("[data-drop-text]").textContent = state.screen === "vault"
+      ? "Thả video hoặc thư mục để chuyển vào Kho riêng"
+      : state.screen === "folder"
+        ? "Thả thư mục để mở trong Thư viện"
+        : "Thả thư mục, video hoặc phụ đề để mở";
   }
   document.body.classList.toggle("is-dropping", active);
 }
@@ -3347,6 +3413,8 @@ function initDropBridge() {
 
 async function handleDroppedPaths(paths) {
   if (!paths.length) return;
+  // On the vault screen everything dropped goes to the transfer dialog (folders, videos, subtitles).
+  if (state.screen === "vault" && typeof vaultOnDrop === "function" && vaultOnDrop(paths)) return;
   const kinds = typeof desktop.fileKinds === "function"
     ? await desktop.fileKinds(paths)
     : paths.map((p) => ({ path: p, kind: pathExtension(p) ? "file" : "folder" }));
@@ -3472,6 +3540,7 @@ function stepFolderVideo(delta) {
 }
 
 async function openVideoExternally() {
+  if (state.player.vault) return;
   const videoPath = state.player.videoPath;
   if (!videoPath || typeof desktop.openInSystemPlayer !== "function") return;
   document.getElementById("mainPlayerVideo")?.pause();
@@ -4078,6 +4147,8 @@ function setVideoPath(pathValue, options = {}) {
   const parts = pathValue.split(/[\\/]/);
   const fileName = parts[parts.length - 1] || "video.mkv";
   const displayFileName = displayNameWithExtension(options.displayName, fileName);
+  if (state.player.vault && typeof vaultOnPlayerReplaced === "function") vaultOnPlayerReplaced();
+  state.player.vault = null;
   state.player.videoPath = pathValue;
   state.player.displayName = displayFileName;
   state.player.videoUrl = localPathToFileUrl(pathValue);

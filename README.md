@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.2.2-D7FF61?labelColor=1A1620">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.3.0-D7FF61?labelColor=1A1620">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-1A1620">
   <img alt="Electron" src="https://img.shields.io/badge/Electron-31-1A1620">
   <img alt="Chrome extension" src="https://img.shields.io/badge/Chrome-MV3%20extension-1A1620">
@@ -36,6 +36,7 @@
 - **Player built for subtitles.** SRT and VTT files (UTF‑8, UTF‑16 and Windows‑1258) load automatically, and the folder becomes a playlist. Theater and fullscreen modes have an auto-hiding control bar, and there are keyboard shortcuts.
 - **Open with ViSUBLY.** Set it as the default app for `.mp4 .m4v .mkv .webm .mov` and double-click a file to play it.
 - **Drag and drop.** Drop folders onto the window to browse them in **Thư viện** (Library); several folders are merged into one library. Drop a video to play it, or a subtitle file to load it.
+- **Private vault.** **Kho riêng** (Vault) keeps chosen videos in a folder of their own, re-encoded to HEVC or AV1 so they take less space, and optionally locked with a 4-digit PIN (AES-256 encryption). Downloads can go straight into it.
 - **Watch on iPhone.** Pair once by scanning a QR code or tapping **Cho phép** ("Allow") on the PC. After that the phone reconnects on its own.
 - **Dark and light themes.** Dark is the default. You can choose **Tối** (Dark), **Sáng** (Light) or **Theo Windows** (follow Windows).
 
@@ -72,6 +73,7 @@
 - **Fast, IDM-style downloading.** Each video uses several connections at once: HLS segments (TS, fMP4, AES-128) are fetched in parallel and joined locally, and large MP4 files are split into byte ranges. On a test server capped at 2 MB/s per connection, AES-128 HLS downloaded 5× faster and a 148 MB MP4 7× faster than in 1.2.1. When a site limits connections (HTTP 429/403), ViSUBLY backs off automatically. **Số kết nối mỗi video** (Connections per video) in Settings: Tự động / Ít / Nhiều (Auto / Few / Many).
 - Failures get a readable reason and a fix, for example: *"Link expired, reopen the page in Chrome and grab it again"*. The raw log is one click away.
 - Windows notification when a download finishes. Finished items stay in the list until you clear them.
+- **Lưu thẳng vào Kho riêng** (Save straight to the Vault), a switch in the download dialog, sends the finished video into the vault with its usual format and quality. No copy is left in the download folder, and its history row and log are removed. If the vault can't take it, the file goes to the download folder instead. The switch remembers your last choice.
 - The bundled engine and ffmpeg handle everything, and HLS output is muxed to MP4.
 
 ### Player
@@ -91,9 +93,11 @@
 - **Live video enhancement** (setting **Nâng chất lượng video**, on by default):
   - **NVIDIA RTX 20-series or newer** uses RTX Video Super Resolution. Turn on *RTX Video Enhancement → Super Resolution* in the NVIDIA App.
   - **Intel Arc / Iris Xe** uses Intel Video Super Resolution (experimental).
-  - It kicks in whenever the video is shown larger than its resolution: a big window, theater mode or fullscreen. The player then shows a **"Nâng nét RTX"** ("RTX sharpening") badge.
+  - It kicks in whenever the video is shown larger than its resolution: a big window, theater mode or fullscreen.
+  - **Live status in the player title.** **"Nâng nét RTX · 720p→1080p"** while it upscales, **"Khử nhiễu RTX"** when the video fills the screen at 1:1 and the GPU cleans compression artifacts, **"RTX nghỉ"** when there is nothing to do (window smaller than the video, source under 360p or above 1440p, on battery). The tooltip says why.
   - Before enabling, ViSUBLY checks the GPU and its driver. On any other hardware, the video plays at its original quality.
   - Turning it off takes effect immediately.
+  - **Stutter guard.** If the GPU runs flat out and frames are missed (for example 1080p60 at 1:1), enhancement pauses for that video right away and the badge reads **"RTX tạm nghỉ"**.
   - If it causes trouble, it switches itself off and tells you why. That covers a crash at startup, a GPU process crash, or sustained dropped frames.
 
 | Key | Action |
@@ -133,6 +137,15 @@ One video at a time. The original file is never touched: the new copy is saved n
   - Windows doesn't go to sleep while a video is being upscaled, and the taskbar shows the progress.
 - **Closing the app** while a video is being upscaled asks first: **Tiếp tục nâng cấp** (keep going) or **Dừng và thoát** (stop and quit; the partial file is deleted).
 
+### Private vault (Kho riêng)
+
+- **Your own folder.** Pick any folder (an external drive works too). Videos are moved in with **Chuyển vào Kho riêng**, by drag and drop, or straight from a download. Subtitles next to a video come along, and subtitles inside the file are kept as `.srt`.
+- **Smaller files at the same quality.** Choose **Giữ nguyên** (keep as is), **HEVC (H.265)** or **AV1**, and **Như bản gốc** (looks like the original, VMAF 95) or **Nhỏ gọn hơn** (more compact, VMAF 92). Before encoding, ViSUBLY tries a few short clips and measures them with VMAF to pick the smallest setting that still reaches the target. It uses the best encoder this PC has (NVENC in its 10-bit "uhq" mode on RTX cards, QSV, AMF, or SVT-AV1 / x265 tuned to the CPU). Typical 1080p H.264 web video ends up about 30–40 % smaller with HEVC and 45–55 % with AV1. If the target can't be reached, or the saving is under 10 %, the original is kept.
+- **Lock with a PIN.** Turning the lock on encrypts videos, thumbnails, subtitles and titles with AES-256-GCM. The 4-digit PIN works together with a key that Windows protects on this PC (DPAPI), so the vault folder alone is not enough to guess it. A recovery code opens the vault on another PC or after reinstalling Windows. Wrong PINs make you wait longer each time. Nothing decrypted is ever written to disk: videos play straight from the encrypted files, seeking included.
+- **Locks itself** after 5, 15 or 30 minutes without use (or only when you quit), when Windows sleeps and when you lock the screen.
+- **Tiến trình** (Progress) tab: each job shows its stages (quality analysis → encoding → verification), speed, the expected size, and the result. The original goes to the Recycle Bin only if you ask, and only after the vault copy has been read back and checked.
+- **Take videos out** again, rename, delete, search, resume where you stopped, and move the whole vault to another folder (verified before the old copy is removed).
+
 ### Drag and drop
 
 Drop items anywhere in the window:
@@ -140,6 +153,7 @@ Drop items anywhere in the window:
 - **Folders** open in **Thư viện** (Library), and subfolders are scanned too. Dropping several folders merges them into one library, grouped by folder.
 - **Videos** play right away, with the rest of their folder as the playlist.
 - **`.srt` or `.vtt` files** load onto the video that is playing.
+- On the **Kho riêng** (Vault) screen, dropped videos and folders open the **Chuyển vào Kho riêng** (Move into the vault) dialog.
 
 ### Open videos straight from Windows
 
@@ -171,6 +185,7 @@ The installer registers ViSUBLY for **`.mp4 .m4v .mkv .webm .mov`**. Right-click
 - **Auto-start.** Once a phone is paired, the Remote server starts with the app, so you don't have to turn it on by hand.
 - **Device management.** See every paired phone with its last-seen time, and remove one or all of them from Settings.
 - Streams over your local Wi‑Fi only. MP4 files play directly, and other formats are converted to HLS on the fly. The PC is kept awake while a phone is streaming.
+- **Vault videos** show up in their own group while the vault is open on the PC and **Hiện trên iPhone** (Show on iPhone) is on. The PC decrypts them on the fly. Every link changes when the vault locks.
 
 > A Home Screen web app on iOS has its own storage. The first time you launch it from the Home Screen, tap **Kết nối** once more.
 

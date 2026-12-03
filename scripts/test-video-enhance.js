@@ -73,6 +73,66 @@ for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
 }
 check("no backdrop-filter / mix-blend-mode over the player (keeps RTX VSR on)", blockers.length === 0, blockers.join(" | "));
 
+// nvidia-smi load lines (main.js "video:watchGpu")
+check("nvidia-smi line parsed", JSON.stringify(ve.parseGpuLoad("92, 168.73, 170.00")) === JSON.stringify({ util: 92, power: 168.73, limit: 170 }));
+check("laptop without power reading", JSON.stringify(ve.parseGpuLoad("13, [N/A], [N/A]")) === JSON.stringify({ util: 13, power: null, limit: null }));
+check("junk line ignored", ve.parseGpuLoad("") === null && ve.parseGpuLoad("No devices were found") === null);
+
+// Live status in the player (src/renderer/enhance-live.js): thresholds measured on an RTX 3060 (HANDOFF §6)
+const live = require("../src/renderer/enhance-live.js");
+const base = { effective: true, tech: "nvidia-vsr", shortLabel: "RTX", techLabel: "NVIDIA RTX Video Super Resolution", playing: true, dpr: 1 };
+const at = (srcW, srcH, boxW, boxH, extra = {}) => live.enhanceLiveState({ ...base, srcW, srcH, boxW, boxH, ...extra });
+check("feature off -> no chip", !live.enhanceLiveState({ ...base, effective: false }).show);
+let st = at(1280, 720, 1920, 1080);
+check("720p fullscreen on 1080p -> upscale, active", st.mode === "upscale" && st.active && st.label === "Nâng nét RTX · 720p→1080p" && st.scale === 1.5, JSON.stringify(st));
+st = at(1280, 720, 1614, 428);
+check("720p in a small window (761x428) -> idle, says why", st.mode === "idle" && !st.active && st.label === "RTX nghỉ" && /nhỏ hơn độ phân giải gốc/.test(st.detail) && /761×428/.test(st.detail), JSON.stringify(st));
+st = at(1920, 1080, 1920, 1080);
+check("1080p at 1:1 -> native cleanup, active", st.mode === "native" && st.active && st.label === "Khử nhiễu RTX");
+check("1918 px for a 1920 px source still counts as 1:1", at(1920, 1080, 1918, 1079).mode === "native");
+check("90 % of the source -> idle (measured: idle clocks)", at(1920, 1080, 1728, 972).mode === "idle");
+check("240p upscaled -> idle (driver ignores < 360p, measured)", at(426, 240, 1920, 1080).mode === "idle" && /360p/.test(at(426, 240, 1920, 1080).detail));
+check("360p upscaled -> upscale", at(640, 360, 1920, 1080).mode === "upscale");
+check("4K source on a 4K screen -> idle (> 1440p)", at(3840, 2160, 3840, 2160).mode === "idle" && /1440p/.test(at(3840, 2160, 3840, 2160).detail));
+check("devicePixelRatio counts: 720p in 1280 css px at 150 % -> upscale", at(1280, 720, 1280, 720, { dpr: 1.5 }).mode === "upscale");
+check("paused -> same mode, not active", at(1280, 720, 1920, 1080, { playing: false }).mode === "upscale" && !at(1280, 720, 1920, 1080, { playing: false }).active);
+check("on battery -> idle", at(1280, 720, 1920, 1080, { onBattery: true }).mode === "idle" && /pin/.test(at(1280, 720, 1920, 1080, { onBattery: true }).detail));
+check("guard paused -> idle 'tạm nghỉ'", at(1920, 1080, 1920, 1080, { guardPaused: true }).label === "RTX tạm nghỉ");
+check("Intel at 1:1 -> idle (super resolution only)", at(1920, 1080, 1920, 1080, { tech: "intel-vsr", shortLabel: "Intel" }).mode === "idle");
+check("no picture yet -> idle", at(0, 0, 1920, 1080).mode === "idle");
+check("line labels", live.enhLinesLabel(1918, 1079) === "1080p" && live.enhLinesLabel(761, 428) === "428p" && live.enhLinesLabel(720, 1280) === "720p");
+
+// Stutter guard: 5 s windows
+const win = (extra = {}) => ({ active: true, frames: 290, missed: 0, util: 40, powerRatio: 0.3, ...extra });
+const run = (samples, g = live.enhanceGuardFresh()) => {
+  const actions = [];
+  for (const sample of samples) {
+    const r = live.enhanceGuardStep(g, sample);
+    g = r.g;
+    actions.push(r.action);
+  }
+  return { g, actions };
+};
+let r = run([win(), win(), win(), win()]);
+check("720p upscale load (37 %, 26 % power) -> never pauses", r.actions.every((a) => a === null) && r.g.phase === "watch");
+r = run([win({ util: 92, powerRatio: 0.99 }), win({ util: 89, powerRatio: 0.99 })]);
+check("1080p60 1:1 at the power limit -> pause after two windows", JSON.stringify(r.actions) === JSON.stringify([null, "pause"]) && r.g.reason === "gpu");
+r = run([win({ util: 92, powerRatio: 0.99 }), win(), win({ util: 92, powerRatio: 0.99 })]);
+check("one hot window alone does not pause", r.actions.every((a) => a === null));
+r = run([win({ util: 95, powerRatio: 0.99 }), win({ util: 95, powerRatio: 0.99 }), win({ active: false, util: null, powerRatio: null }), win({ active: false, util: null, powerRatio: null })]);
+check("paused for GPU load -> held after the check windows", JSON.stringify(r.actions) === JSON.stringify([null, "pause", null, "hold"]) && r.g.phase === "held");
+r = run([win({ util: null, powerRatio: null, missed: 15 }), win({ util: null, powerRatio: null, missed: 12 })]);
+check("missed frames >= 2 % without GPU readings -> pause", r.actions[1] === "pause" && r.g.reason === "miss");
+let missPaused = r.g;
+r = run([win({ active: false, util: null, powerRatio: null, missed: 1 }), win({ active: false, util: null, powerRatio: null, missed: 0 })], missPaused);
+check("missed frames gone without it -> hold", r.actions[1] === "hold");
+r = run([win({ active: false, util: null, powerRatio: null, missed: 12 }), win({ active: false, util: null, powerRatio: null, missed: 14 })], missPaused);
+check("still missing frames without it -> not its fault: resume, stop judging by missed frames", r.actions[1] === "resume" && r.g.phase === "watch" && r.g.noMissTrigger);
+const afterResume = run([win({ util: null, powerRatio: null, missed: 20 }), win({ util: null, powerRatio: null, missed: 20 })], r.g);
+check("after that, missed frames alone no longer pause", afterResume.actions.every((a) => a === null));
+r = run([win({ frames: 30, util: 99, powerRatio: 1 }), win({ frames: 30, util: 99, powerRatio: 1 })]);
+check("too few frames (paused / seeking) -> no verdict", r.actions.every((a) => a === null));
+
 console.log(results.join("\n"));
 const failed = results.filter((r) => r.startsWith("FAIL")).length;
 console.log(failed ? `${failed} FAILED` : `ALL PASSED (${results.length})`);

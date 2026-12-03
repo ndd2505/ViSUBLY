@@ -701,17 +701,24 @@ function renderUpscaleModals() {
   return "";
 }
 
+/** Shared "quit while busy" dialog: kind "upscale" (this tab) or "vault" (Kho riêng jobs, vault.js). */
 function renderUpscaleCloseDialog() {
   const r = up.closeRequest || {};
+  const vault = r.kind === "vault";
+  const eta = r.etaSec ? `, còn khoảng ${upDuration(r.etaSec)}` : "";
+  const tag = vault ? `KHO RIÊNG ${r.percent || 0}%` : `ĐANG NÂNG CẤP ${r.percent || 0}%`;
+  const text = vault
+    ? `${r.count > 1 ? `${r.count} việc` : "Một việc"} trong Kho riêng đang chạy${eta}. Nếu thoát, việc đang làm dở sẽ bị huỷ (video gốc vẫn còn nguyên) và lần sau phải làm lại.`
+    : `${escapeHtml(r.name || "Video")} đang được nâng cấp${eta}. Nếu thoát, phần đã làm sẽ bị xoá và lần sau phải chạy lại từ đầu.`;
   return `
     <div class="dialog-overlay" role="presentation">
       <section class="dialog is-narrow up-close" role="alertdialog" aria-labelledby="upCloseTitle" aria-describedby="upCloseText">
-        <span class="up-tag is-warn">ĐANG NÂNG CẤP ${r.percent || 0}%</span>
+        <span class="up-tag is-warn">${tag}</span>
         <h2 class="h2" id="upCloseTitle">Thoát ViSUBLY bây giờ?</h2>
-        <p class="muted" id="upCloseText">${escapeHtml(r.name || "Video")} đang được nâng cấp${r.etaSec ? `, còn khoảng ${upDuration(r.etaSec)}` : ""}. Nếu thoát, phần đã làm sẽ bị xoá và lần sau phải chạy lại từ đầu.</p>
+        <p class="muted" id="upCloseText">${text}</p>
         <div class="up-dialog-actions">
           <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Dừng và thoát</button>
-          <button type="button" class="btn primary" data-up="close-stay" autofocus>Tiếp tục nâng cấp</button>
+          <button type="button" class="btn primary" data-up="close-stay" autofocus>${vault ? "Tiếp tục" : "Tiếp tục nâng cấp"}</button>
         </div>
       </section>
     </div>

@@ -1,3 +1,13 @@
+## What's new in 1.3.0
+
+- **Kho riêng (Vault).** A private folder for videos you want to keep apart.
+  - Re-encodes to **HEVC** or **AV1** with the picture practically unchanged (VMAF-checked): typical 1080p web video ends up about 30–40 % smaller with HEVC, 45–55 % with AV1. If it can't stay that good, or saves under 10 %, the original is kept.
+  - Optional **4-digit PIN lock** with AES-256 encryption, a recovery code for other PCs, and auto-lock when idle, asleep or when Windows locks.
+  - Plays right away in the app and on your iPhone (Remote page), with no decrypted copy on disk.
+  - **Lưu thẳng vào Kho riêng** in the download dialog sends a download straight into the vault, with no copy left in the download folder.
+- **Live RTX status in the player.** The badge now lights up only while the GPU is really enhancing: *Nâng nét RTX · 720p→1080p*, *Khử nhiễu RTX* at 1:1, or *RTX nghỉ* with the reason in the tooltip.
+- **Smoother playback.** If RTX Video runs the GPU flat out and frames are missed (for example 1080p60 in fullscreen), enhancement pauses for that video on its own.
+
 ## What's new in 1.2.2
 
 - **Faster downloads.** Each video now uses several connections at once, like IDM.

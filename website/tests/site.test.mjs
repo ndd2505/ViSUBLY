@@ -36,7 +36,28 @@ test('home pages link the download, GitHub, Privacy Policy and Terms (Google che
     assert.match(html, /application\/ld\+json/, file);
     assert.match(html, /data-hole="grab"/, file);
     assert.match(html, /data-hole="phone"/, file);
+    assert.match(html, /data-hole="vault"/, file);
+    assert.match(html, /data-anc="vault"/, file);
+    assert.match(html, /"featureList":\[/, file);
   }
+});
+
+test('chapters are numbered 0..9 in page order for the WebGL stage, the vault right after the iPhone', opts, () => {
+  for (const file of ['index.html', 'en/index.html']) {
+    const html = read(file);
+    const stages = [...html.matchAll(/data-stage="(\d+)"/g)].map((m) => Number(m[1]));
+    assert.deepEqual(stages, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], file);
+    assert.match(html, /id="iphone" data-stage="5"[\s\S]*id="vault" data-stage="6"/, file);
+  }
+});
+
+test('privacy pages and terms cover the Vault (encryption, recovery code, iPhone, deletion)', opts, () => {
+  const vi = read('privacy/index.html'), en = read('en/privacy/index.html');
+  for (const [html, words] of [[vi, ['Kho riêng', 'AES-256-GCM', 'mã khôi phục', 'Hiện trên iPhone', 'xoá thư mục Kho']], [en, ['Vault', 'AES-256-GCM', 'recovery code', 'Show on iPhone', 'delete the Vault folder']]]) {
+    for (const w of words) assert.ok(html.includes(w), w);
+  }
+  assert.match(read('terms/index.html'), /mã khôi phục/);
+  assert.match(read('en/terms/index.html'), /recovery code/);
 });
 
 test('privacy pages carry the Google Limited Use statement, revoke link and policies', opts, () => {

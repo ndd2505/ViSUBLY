@@ -15,6 +15,9 @@ export default function Icons() {
         <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" strokeWidth="1.6" /><path fill="currentColor" d="M12 4a8 8 0 0 1 0 16z" /></symbol>
         <symbol id="i-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" d="M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6zM8.8 12l2.3 2.3 4.3-4.6" /></symbol>
         <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.7" /><path stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" d="M11 17.5h2" /></symbol>
+        <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></g></symbol>
+        <symbol id="i-unlock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 7.5-2" /></g></symbol>
+        <symbol id="i-vault" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="12" cy="12" r="3.2" /><path d="M12 8.8V7M12 17v-1.8M15.2 12H17M7 12h1.8M7 20v1M17 20v1" /></g></symbol>
         <symbol id="cursor" viewBox="0 0 24 24"><path d="M5 2.5l14.5 9.2-6.4 1.3 3.6 6.6-2.6 1.4-3.6-6.6L5.6 19z" fill="#FFFFFF" stroke="#0E0C12" strokeWidth="1.4" strokeLinejoin="round" /></symbol>
       </defs>
     </svg>

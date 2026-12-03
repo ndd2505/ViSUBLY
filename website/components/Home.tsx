@@ -10,6 +10,7 @@ import Story from './Story';
 import DownloadScene from './scenes/DownloadScene';
 import GrabScene from './scenes/GrabScene';
 import PhoneScene from './scenes/PhoneScene';
+import VaultScene from './scenes/VaultScene';
 
 // Trusted site copy that contains <b>, <code> or <a>.
 const Html = ({ s, as: Tag = 'span' }: { s: string; as?: 'span' | 'p' }) => <Tag dangerouslySetInnerHTML={{ __html: s }} />;
@@ -34,6 +35,7 @@ export default function Home({ lang }: { lang: Lang }) {
     downloadUrl: `${SITE}${LINKS.downloadWindows}`,
     image: `${SITE}/og.png`,
     inLanguage: lang,
+    featureList: t.meta.features,
     offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
     sameAs: [LINKS.repo],
   };
@@ -51,7 +53,7 @@ export default function Home({ lang }: { lang: Lang }) {
         <span className="hint">{t.sharpen.cmpHint}</span>
       </div>
       <div className="ovl pui" id="pui" aria-hidden="true">
-        <div className="pt">Wild Coast · Tập 3<em>Nâng nét RTX</em></div>
+        <div className="pt">Wild Coast · Tập 3<em>Nâng nét RTX · 480p→1080p</em></div>
         <div className="pb"><div className="pbar"><i /></div><div className="prow"><span>▶ 01:05 / 24:18</span><span className="sp" /><b>CC Tiếng Việt</b><span>⛶</span></div></div>
       </div>
 
@@ -75,7 +77,7 @@ export default function Home({ lang }: { lang: Lang }) {
                 <OsNote lang={lang} />
                 <p className="fine">{t.hero.fine}</p>
                 <ul className="proof">
-                  {t.hero.proof.map((p, i) => <li key={p}><i style={{ '--c': `var(--t-${['lime', 'mint', 'yellow', 'coral'][i]})` } as React.CSSProperties} />{p}</li>)}
+                  {t.hero.proof.map((p, i) => <li key={p}><i style={{ '--c': `var(--t-${['lime', 'mint', 'yellow', 'ink', 'coral'][i % 5]})` } as React.CSSProperties} />{p}</li>)}
                 </ul>
               </div>
               <div className="scene free" aria-hidden="true" />
@@ -159,7 +161,22 @@ export default function Home({ lang }: { lang: Lang }) {
             </div>
           </section>
 
-          <section className="sec more snap" id="more" data-stage="6" data-chapter={c.more}>
+          <section className="sec chapter snap" id="vault" data-stage="6" data-chapter={c.vault}>
+            <div className="wrap">
+              <div className="card">
+                <Kicker label={c.vault} />
+                <h2>{t.vault.h2}</h2>
+                <p>{t.vault.p}</p>
+                <div className="stats vstats">{t.vault.stats.map(([v, l]) => <div className="stat" key={l}><b>{v}</b><span>{l}</span></div>)}</div>
+                <p className="footnote">{t.vault.statNote}</p>
+                <ul className="ticks">{t.vault.ticks.map((x) => <li key={x}>{x}</li>)}</ul>
+                <p className="footnote">{t.vault.replica}</p>
+              </div>
+              <VaultScene note={t.vault.note} />
+            </div>
+          </section>
+
+          <section className="sec more snap" id="more" data-stage="7" data-chapter={c.more}>
             <div className="wrap">
               <div>
                 <h2>{t.more.h2}</h2>
@@ -172,7 +189,7 @@ export default function Home({ lang }: { lang: Lang }) {
             </div>
           </section>
 
-          <section className="sec chapter snap" id="soon" data-stage="7" data-chapter={c.soon}>
+          <section className="sec chapter snap" id="soon" data-stage="8" data-chapter={c.soon}>
             <div className="wrap">
               <div className="card">
                 <Kicker label={c.soon} />
@@ -184,7 +201,7 @@ export default function Home({ lang }: { lang: Lang }) {
             </div>
           </section>
 
-          <section className="sec chapter snap" id="install" data-stage="8" data-chapter={c.install}>
+          <section className="sec chapter snap" id="install" data-stage="9" data-chapter={c.install}>
             <div className="wrap">
               <div className="card">
                 <Kicker label={c.install} />

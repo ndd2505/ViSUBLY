@@ -1,7 +1,7 @@
 // Shared, mutable state between the scroll controller (Story), the WebGL stage and the app-replica scenes.
 // Plain module state on purpose: it changes every frame and must not cause React re-renders.
 export const story = {
-  /** Smoothed chapter index target (0..8) derived from scroll; fractional while moving between chapters. */
+  /** Smoothed chapter index target (0..9) derived from scroll; fractional while moving between chapters. */
   stageTarget: 0,
   /** Linear chapter position (chapter index + progress through it). */
   stageLin: 0,

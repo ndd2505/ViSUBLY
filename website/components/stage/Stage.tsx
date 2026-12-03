@@ -21,12 +21,13 @@ const D: Layout[] = [
   { ...BASE, x: 4.2, y: 0.2, z: 1, w: 10.8, ry: -0.05, sub: 1, suby: 0.17, pui: 1 },
   { ...BASE, x: 4.1, y: 0, z: 1.5, w: 11.2, split: 1 },
   { ...BASE, hole: 'phone', bz: 0 },
+  { ...BASE, hole: 'vault', op: 0, bz: 0 },
   { ...BASE, x: 0, y: 4.4, z: -9, w: 7, dim: 0.55 },
   { ...BASE, x: 5, y: 1.6, z: -1, w: 7.4, ry: -0.18, dim: 0.35, sub: 1 },
   { ...BASE, hole: 'dlcard', op: 0, bz: 0 },
 ];
 const KEYS = ['x', 'y', 'z', 'w', 'a', 'ry', 'dim', 'split', 'rad', 'sub', 'op', 'al', 'suby', 'pui', 'bz'] as const;
-const ANC_NAME: Record<number, string> = { 1: 'browser', 2: 'dlwin', 5: 'phone', 8: 'dlcard' };
+const ANC_NAME: Record<number, string> = { 1: 'browser', 2: 'dlwin', 5: 'phone', 6: 'vault', 9: 'dlcard' };
 const PK = ['dim', 'ink', 'lime', 'mint', 'yellow', 'coral'];
 const TW = 0.32, TH = 0.18;
 const TANH = Math.tan(THREE.MathUtils.degToRad(17.5));
@@ -132,8 +133,8 @@ function World({ mobileAtStart }: { mobileAtStart: boolean }) {
       const top = st.VH * 0.24, w = Math.min(st.VW * 0.88, 7.2);
       const m = { ...d, x: 0, y: top, z: 0, ry: 0, w };
       if (k === 3 || k === 4) m.w = Math.min(st.VW * 0.94, 7.6);
-      if (k === 6) { m.y = top + 1.4; m.z = -8; }
-      if (k === 7) m.w = w * 0.8;
+      if (k === 7) { m.y = top + 1.4; m.z = -8; }
+      if (k === 8) m.w = w * 0.8;
       return m;
     };
     const layoutFor = (k: number): Layout => {
@@ -219,6 +220,20 @@ function World({ mobileAtStart }: { mobileAtStart: boolean }) {
           return;
         }
         case 6: {
+          // Segments stream into the vault window and pass a "gate": smaller (re-encoded) and ink (encrypted).
+          const An = ANC[6];
+          if (r5 > 0.6 || !An) return backdrop(i, o);
+          const u = (r1 + t * 0.05) % 1, xStart = -VW * 0.5 - 2, xEnd = An.x - An.w * 0.5 + 0.4;
+          const g = sstep(0.5, 0.75, u);
+          o.x = xStart + (xEnd - xStart) * u;
+          o.y = An.y + (r2 - 0.5) * (st.mobile ? 2.4 : 4.2) * (1 - 0.75 * g);
+          o.z = -1.4 - (r3 - 0.5) * 1.6 * (1 - g);
+          o.sx = o.sy = (0.95 + r4 * 0.4) * (1 - 0.55 * g) * (1 - sstep(0.93, 1, u));
+          o.r = (r3 - 0.5) * 0.5 * (1 - g);
+          o.c = g > 0.5 ? 1 : r4 < 0.4 ? 3 : r4 < 0.7 ? 2 : 4;
+          return;
+        }
+        case 7: {
           const cols = 40, col = i % cols, row = Math.floor(i / cols);
           o.x = (col - (cols - 1) / 2) * (VW * 1.4 / cols); o.z = 2 - row * 1.05;
           o.y = -VH * 0.42 + Math.sin(col * 0.35 + t * 0.8) * 0.22 + Math.cos(row * 0.45 + t * 0.6) * 0.22;
@@ -226,7 +241,7 @@ function World({ mobileAtStart }: { mobileAtStart: boolean }) {
           const hh = hash2(col, row); o.c = hh < 0.05 ? 2 : hh < 0.08 ? 3 : 0;
           return;
         }
-        case 7: {
+        case 8: {
           const cols = st.mobile ? 34 : 56;
           if (i >= cols * 14) return backdrop(i, o);
           const col = i % cols, row = Math.floor(i / cols), level = row >> 1, up = row & 1 ? -1 : 1;
@@ -239,7 +254,7 @@ function World({ mobileAtStart }: { mobileAtStart: boolean }) {
           return;
         }
         default: {
-          const An = ANC[8];
+          const An = ANC[9];
           if (r5 > 0.7 || !An) return backdrop(i, o);
           const ang = r1 * 6.2832 + t * 0.08, rx = An.w * 0.62 + r2 * 1.4, ry = An.h * 0.75 + r2 * 0.8;
           o.x = An.x + Math.cos(ang) * rx; o.y = An.y + Math.sin(ang) * ry * 0.6 + (r3 - 0.5) * 0.4; o.z = -1.5 + Math.sin(ang) * 1.2;
@@ -269,7 +284,7 @@ function World({ mobileAtStart }: { mobileAtStart: boolean }) {
     const cueFor = (k: number, t: number) => {
       if (k === 0) return 'Grab · Sub · Watch';
       if (k === 3 && story.cues.length) return story.cues[Math.floor(t / 3.2) % story.cues.length];
-      if (k === 7 && story.aiCue) {
+      if (k === 8 && story.aiCue) {
         if (!story.motion) return story.aiCue;
         const n = Math.floor((t * 12) % (story.aiCue.length + 20));
         return story.aiCue.slice(0, Math.min(n, story.aiCue.length)) || ' ';
@@ -307,7 +322,7 @@ function World({ mobileAtStart }: { mobileAtStart: boolean }) {
       const dt = Math.min(0.05, Math.max(0, delta));
       if (story.motion) { st.stage += (story.stageTarget - st.stage) * (1 - Math.exp(-dt * 3.6)); st.time += dt; }
       else st.stage = Math.round(story.stageTarget);
-      const s = clamp(st.stage, 0, 8), a = Math.floor(s), b = Math.min(8, a + 1), f = s - a, fe = ease(f);
+      const s = clamp(st.stage, 0, 9), a = Math.floor(s), b = Math.min(9, a + 1), f = s - a, fe = ease(f);
       LAY[a] = layoutFor(a); LAY[b] = layoutFor(b);
       ANC[a] = ANC_NAME[a] ? ancRect(ANC_NAME[a]) : null; ANC[b] = ANC_NAME[b] ? ancRect(ANC_NAME[b]) : null;
       for (const k of KEYS) L[k] = LAY[a][k] + (LAY[b][k] - LAY[a][k]) * fe;

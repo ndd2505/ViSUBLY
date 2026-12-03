@@ -6,7 +6,8 @@ export type Lang = 'vi' | 'en';
 const vi = {
   meta: {
     title: 'ViSUBLY · Tải video từ Chrome, xem kèm phụ đề',
-    description: 'ViSUBLY bắt luồng video HLS, DASH, MP4 khi bạn xem trên Chrome, tải nhanh bằng nhiều kết nối, phát kèm phụ đề và nâng nét bằng GPU. Miễn phí cho Windows.',
+    description: 'ViSUBLY bắt luồng video HLS, DASH, MP4 khi bạn xem trên Chrome, tải nhanh bằng nhiều kết nối, phát kèm phụ đề, nâng nét bằng GPU và cất vào Kho riêng có khoá. Miễn phí cho Windows.',
+    features: ['Bắt luồng HLS, DASH, MP4 từ Chrome', 'Tải song song nhiều kết nối', 'Trình phát kèm phụ đề .srt và .vtt', 'Nâng nét bằng RTX Video Super Resolution', 'Kho riêng: nén HEVC/AV1 và khoá bằng mã PIN', 'Xem trên iPhone qua Wi‑Fi'],
     privacyTitle: 'Chính sách quyền riêng tư · ViSUBLY',
     privacyDesc: 'ViSUBLY lưu gì trên máy bạn, extension Chrome đọc gì, và cách chúng tôi xử lý dữ liệu Google trong tương lai.',
     termsTitle: 'Điều khoản sử dụng · ViSUBLY',
@@ -17,16 +18,16 @@ const vi = {
   hero: {
     h1a: 'Video trên web, về máy bạn.',
     h1b: 'Kèm phụ đề.',
-    lead: 'ViSUBLY tìm luồng video khi bạn lướt Chrome, tải về bằng nhiều kết nối cùng lúc, rồi phát kèm phụ đề và làm nét bằng GPU. Miễn phí cho Windows.',
+    lead: 'ViSUBLY tìm luồng video khi bạn lướt Chrome, tải về bằng nhiều kết nối cùng lúc, phát kèm phụ đề, làm nét bằng GPU và cất riêng vào Kho có khoá. Miễn phí cho Windows.',
     dlWin: 'Tải cho Windows',
     dlMeta: 'v{v} · Bộ cài · {size}',
     portable: 'Bản portable',
     osNote: 'ViSUBLY chạy trên Windows. Gửi link tải sang máy tính của bạn:',
     copyLink: 'Sao chép link',
     fine: 'Windows 10/11 64-bit · Cần Chrome để bắt link · Bộ cài chưa ký số',
-    proof: ['HLS · DASH · MP4', 'Tải nhanh tới 7×', 'RTX Video Super Resolution', 'Xem trên iPhone qua Wi‑Fi'],
+    proof: ['HLS · DASH · MP4', 'Tải nhanh tới 7×', 'RTX Video Super Resolution', 'Kho riêng khoá bằng PIN', 'Xem trên iPhone qua Wi‑Fi'],
   },
-  chapters: { hero: 'Mở đầu', grab: 'Bắt link', download: 'Tải nhanh', watch: 'Xem', sharpen: 'Nâng nét', iphone: 'iPhone', more: 'Tiện ích', soon: 'Sắp có', install: 'Cài đặt', faq: 'Hỏi đáp' },
+  chapters: { hero: 'Mở đầu', grab: 'Bắt link', download: 'Tải nhanh', watch: 'Xem', sharpen: 'Nâng nét', iphone: 'iPhone', vault: 'Kho riêng', more: 'Tiện ích', soon: 'Sắp có', install: 'Cài đặt', faq: 'Hỏi đáp' },
   grab: {
     h2: 'Đang xem video trên Chrome? Một chạm là gửi sang app.',
     p: 'Extension ViSUBLY Grabber nhận ra luồng HLS, DASH và MP4 ngay khi video phát, kể cả playlist bị giấu. Chọn chất lượng trong popup, app mở hộp thoại “Tải video này?” với đúng chất lượng đó.',
@@ -56,7 +57,7 @@ const vi = {
   },
   sharpen: {
     h2: '480p mờ thành 1080p nét, ngay khi đang phát.',
-    p: 'Trên card NVIDIA RTX, ViSUBLY bật RTX Video Super Resolution mỗi khi video được phóng to. Không xử lý trước, không tạo file mới. Cần bản nét để giữ lại? Tab Nâng cấp video xuất file 720p đến 4K bằng GPU.',
+    p: 'Trên card NVIDIA RTX, ViSUBLY bật RTX Video Super Resolution mỗi khi video được phóng to, và nhãn trong trình phát cho biết lúc nào nó đang thật sự làm việc. Không xử lý trước, không tạo file mới. Cần bản nét để giữ lại? Tab Nâng cấp video xuất file 720p đến 4K bằng GPU.',
     levelsLabel: 'Danh sách mức nâng cấp và độ phù hợp với máy',
     thermal: 'Tự tạm dừng khi GPU vượt 85 °C, chạy lại khi xuống dưới 75 °C.',
     cmpL: '480p gốc', cmpR: 'Nâng nét RTX · 1080p', cmpHint: 'Kéo để so sánh · minh hoạ, độ vỡ hình được phóng đại', cmpAria: 'Kéo để so sánh',
@@ -72,13 +73,26 @@ const vi = {
     replica: 'Hình bên cạnh dựng lại từ giao diện thật của app và trang Remote.',
     arc: 'Wi‑Fi · chỉ trong mạng nhà bạn',
   },
+  vault: {
+    h2: 'Kho riêng: nhỏ hơn, có khoá.',
+    p: 'Kéo video vào Kho: ViSUBLY nén lại sang HEVC hoặc AV1 mà hình gần như không đổi, rồi khoá bằng mã PIN 4 số nếu bạn muốn. Xem ngay trong app hoặc trên iPhone.',
+    stats: [['30–40 %', 'nhỏ hơn · HEVC'], ['45–55 %', 'nhỏ hơn · AV1'], ['AES‑256', 'khi bật khoá']],
+    statNote: 'Ước tính với video web H.264 1080p ở VMAF 95. Bớt được dưới 10 % thì ViSUBLY giữ bản gốc.',
+    ticks: [
+      'Bật “Lưu thẳng vào Kho riêng” khi tải: không để lại file trong thư mục tải hay dòng lịch sử.',
+      'Mã PIN đi kèm khoá của máy do Windows bảo vệ; mã khôi phục mở Kho trên máy khác.',
+      'Tự khoá khi không dùng, khi máy ngủ hoặc khoá màn hình.',
+    ],
+    replica: 'Hình bên cạnh dựng lại từ giao diện thật của app.',
+    note: 'HEVC · nhỏ hơn 38 % · đã mã hoá',
+  },
   more: {
     h2: 'Những thứ nhỏ làm app dễ dùng.',
     items: [
       ['drop', 'Kéo thả', 'Thả thư mục vào cửa sổ để thành Thư viện, thả video để phát, thả .srt để nạp phụ đề.'],
       ['open', 'Mở bằng ViSUBLY', 'Đặt làm app mặc định cho .mp4 .m4v .mkv .webm .mov. Nhấp đúp là phát, cả thư mục thành playlist.'],
       ['theme', 'Tối và sáng', 'Chọn Tối, Sáng hoặc Theo Windows. Giao diện tối là mặc định.'],
-      ['shield', 'Tự bảo vệ', 'Nếu GPU gặp sự cố hoặc rớt khung, nâng nét tự tắt và cho bạn biết lý do.'],
+      ['shield', 'Tự bảo vệ', 'GPU chạy hết sức làm video giật thì nâng nét tự tạm nghỉ; GPU gặp sự cố thì tự tắt và cho bạn biết lý do.'],
     ],
   },
   soon: {
@@ -111,6 +125,9 @@ const vi = {
       ['Máy nào dùng được nâng nét RTX?', 'Card NVIDIA GeForce RTX 20 trở lên, driver 531.18 trở lên, và bật RTX Video Enhancement → Super Resolution trong NVIDIA App. Intel Arc / Iris Xe đang thử nghiệm. Máy khác vẫn phát video ở chất lượng gốc.'],
       ['Vì sao Windows cảnh báo khi cài?', 'Bộ cài chưa được ký số nên SmartScreen chưa nhận ra. Chọn More info → Run anyway. Bạn có thể đối chiếu mã SHA256 ở trên với file SHA256SUMS.txt trên GitHub.'],
       ['Dữ liệu của tôi có bị gửi đi đâu không?', 'Không. App không có tài khoản hay thống kê sử dụng, và extension chỉ gửi link sang app trên chính máy bạn. Chi tiết trong <a href="/privacy/">Chính sách quyền riêng tư</a>.'],
+      ['Kho riêng khác gì một thư mục bình thường?', 'Video trong Kho được nén lại cho nhỏ hơn (HEVC hoặc AV1) và phát được ngay trong app hay trên iPhone qua trang Remote. Khi bật khoá, video, ảnh thu nhỏ, phụ đề và cả tên video đều được mã hoá AES-256, chỉ ViSUBLY mở được sau khi bạn nhập mã PIN.'],
+      ['Quên mã PIN Kho riêng thì sao?', 'Dùng mã khôi phục (hiện ra khi bạn bật khoá) để mở Kho và đặt mã PIN mới. Mã này cũng mở được Kho trên máy khác hoặc sau khi cài lại Windows. Chúng tôi không giữ bản sao nào, nên nếu mất cả mã PIN lẫn mã khôi phục thì không ai mở lại được video đã khoá.'],
+      ['Nén lại có làm video xấu đi không?', 'Trước khi nén, ViSUBLY thử vài đoạn ngắn và đo bằng VMAF, rồi chọn mức nhỏ nhất mà mắt thường không thấy khác. Nếu không giữ được chất lượng đó hoặc chỉ bớt dưới 10 %, video được giữ nguyên. Bản gốc chỉ bị xoá khi bạn chọn, và chỉ sau khi bản trong Kho đã được kiểm tra.'],
       ['Có bản cho Mac không?', 'Chưa. Bản macOS và app iPhone nằm trong kế hoạch. Hiện bạn đã xem được trên iPhone qua trang Remote.'],
     ],
   },
@@ -129,7 +146,8 @@ const vi = {
 const en: typeof vi = {
   meta: {
     title: 'ViSUBLY · Grab videos from Chrome, watch with subtitles',
-    description: 'ViSUBLY grabs HLS, DASH and MP4 streams while you watch in Chrome, downloads them over several connections, plays them with subtitles and sharpens them on your GPU. Free for Windows.',
+    description: 'ViSUBLY grabs HLS, DASH and MP4 streams while you watch in Chrome, downloads them over several connections, plays them with subtitles, sharpens them on your GPU and keeps them in a locked Vault. Free for Windows.',
+    features: ['Grabs HLS, DASH and MP4 streams from Chrome', 'Parallel multi-connection downloads', 'Player with .srt and .vtt subtitles', 'Sharpening with RTX Video Super Resolution', 'Vault: HEVC/AV1 re-encoding and PIN lock', 'Watch on iPhone over Wi‑Fi'],
     privacyTitle: 'Privacy Policy · ViSUBLY',
     privacyDesc: 'What ViSUBLY stores on your PC, what the Chrome extension reads, and how future Google sign-in data would be handled.',
     termsTitle: 'Terms of Service · ViSUBLY',
@@ -140,16 +158,16 @@ const en: typeof vi = {
   hero: {
     h1a: 'Web videos, saved to your PC.',
     h1b: 'With subtitles.',
-    lead: 'ViSUBLY finds video streams while you browse in Chrome, downloads them over several connections at once, then plays them with subtitles and sharpens them on your GPU. Free for Windows.',
+    lead: 'ViSUBLY finds video streams while you browse in Chrome, downloads them over several connections at once, plays them with subtitles, sharpens them on your GPU and keeps the private ones in a locked Vault. Free for Windows.',
     dlWin: 'Download for Windows',
     dlMeta: 'v{v} · Installer · {size}',
     portable: 'Portable',
     osNote: 'ViSUBLY runs on Windows. Send the download link to your PC:',
     copyLink: 'Copy link',
     fine: 'Windows 10/11 64-bit · Chrome needed to grab links · Installer not code-signed yet',
-    proof: ['HLS · DASH · MP4', 'Up to 7× faster downloads', 'RTX Video Super Resolution', 'Watch on iPhone over Wi‑Fi'],
+    proof: ['HLS · DASH · MP4', 'Up to 7× faster downloads', 'RTX Video Super Resolution', 'PIN-locked Vault', 'Watch on iPhone over Wi‑Fi'],
   },
-  chapters: { hero: 'Intro', grab: 'Grab', download: 'Download', watch: 'Watch', sharpen: 'Sharpen', iphone: 'iPhone', more: 'Extras', soon: 'Soon', install: 'Install', faq: 'FAQ' },
+  chapters: { hero: 'Intro', grab: 'Grab', download: 'Download', watch: 'Watch', sharpen: 'Sharpen', iphone: 'iPhone', vault: 'Vault', more: 'Extras', soon: 'Soon', install: 'Install', faq: 'FAQ' },
   grab: {
     h2: 'Watching a video in Chrome? One click sends it to the app.',
     p: 'The ViSUBLY Grabber extension spots HLS, DASH and MP4 streams as soon as a video plays, even hidden playlists. Pick a quality in the popup and the app opens its “Download this video?” dialog with that quality selected.',
@@ -179,7 +197,7 @@ const en: typeof vi = {
   },
   sharpen: {
     h2: 'Blurry 480p turns into sharp 1080p, while it plays.',
-    p: 'On NVIDIA RTX cards, ViSUBLY turns on RTX Video Super Resolution whenever the video is shown larger than its size. Nothing is processed in advance and no file is created. Want a sharp copy to keep? The Upscale tab renders a 720p to 4K file on your GPU.',
+    p: 'On NVIDIA RTX cards, ViSUBLY turns on RTX Video Super Resolution whenever the video is shown larger than its size, and a label in the player shows when it is actually working. Nothing is processed in advance and no file is created. Want a sharp copy to keep? The Upscale tab renders a 720p to 4K file on your GPU.',
     levelsLabel: 'Upscale levels and how well each fits this PC',
     thermal: 'Pauses itself when the GPU passes 85 °C and resumes below 75 °C.',
     cmpL: 'Original 480p', cmpR: 'RTX sharpened · 1080p', cmpHint: 'Drag to compare · illustration, blockiness exaggerated', cmpAria: 'Drag to compare',
@@ -195,13 +213,26 @@ const en: typeof vi = {
     replica: 'The picture is rebuilt from the real app and Remote page.',
     arc: 'Wi‑Fi · your home network only',
   },
+  vault: {
+    h2: 'The Vault: smaller, and locked.',
+    p: 'Drag videos into the Vault: ViSUBLY re-encodes them to HEVC or AV1 with the picture practically unchanged, then locks them with a 4-digit PIN if you like. Watch them in the app or on your iPhone.',
+    stats: [['30–40 %', 'smaller · HEVC'], ['45–55 %', 'smaller · AV1'], ['AES‑256', 'when locked']],
+    statNote: 'Estimated for 1080p H.264 web video at VMAF 95. Under 10 % saved? The original is kept.',
+    ticks: [
+      'Turn on “Lưu thẳng vào Kho riêng” (Save to the Vault) when downloading: no file in your download folder, no history entry.',
+      'The PIN works with a key Windows protects on this PC; a recovery code opens the Vault on another PC.',
+      'Locks itself when idle, when the PC sleeps or when you lock Windows.',
+    ],
+    replica: 'The picture is rebuilt from the real app screens (the app UI is in Vietnamese).',
+    note: 'HEVC · 38 % smaller · encrypted',
+  },
   more: {
     h2: 'Small things that make it easy.',
     items: [
       ['drop', 'Drag and drop', 'Drop a folder to browse it in the Library, a video to play it, or an .srt file to load it.'],
       ['open', 'Open with ViSUBLY', 'Make it the default app for .mp4 .m4v .mkv .webm .mov. Double-click to play, with the folder as a playlist.'],
       ['theme', 'Dark and light', 'Choose Dark, Light or follow Windows. Dark is the default.'],
-      ['shield', 'Fails safe', 'If the GPU crashes or drops frames, sharpening turns itself off and tells you why.'],
+      ['shield', 'Fails safe', 'If the GPU is maxed out and playback stutters, sharpening pauses itself; if the GPU crashes, it turns off and tells you why.'],
     ],
   },
   soon: {
@@ -234,6 +265,9 @@ const en: typeof vi = {
       ['Which PCs can use RTX sharpening?', 'NVIDIA GeForce RTX 20 or newer with driver 531.18 or later, with RTX Video Enhancement → Super Resolution turned on in the NVIDIA App. Intel Arc / Iris Xe is experimental. Other PCs play the original quality.'],
       ['Why does Windows warn me when installing?', 'The installer is not code-signed yet, so SmartScreen does not recognise it. Choose More info → Run anyway. You can compare the SHA256 above with SHA256SUMS.txt on GitHub.'],
       ['Does my data leave my PC?', 'No. The app has no account and no usage tracking, and the extension sends links only to the app on your own PC. Details are in the <a href="/en/privacy/">Privacy Policy</a>.'],
+      ['How is the Vault different from a normal folder?', 'Videos in the Vault are re-encoded to be smaller (HEVC or AV1) and play right away in the app or on your iPhone through the Remote page. When the lock is on, the videos, thumbnails, subtitles and even the titles are encrypted with AES-256, and only ViSUBLY can open them after you enter your PIN.'],
+      ['What if I forget my Vault PIN?', 'Use the recovery code (shown when you turn the lock on) to open the Vault and set a new PIN. It also opens the Vault on another PC or after reinstalling Windows. We keep no copy, so if you lose both the PIN and the recovery code, nobody can open the locked videos again.'],
+      ['Does re-encoding make videos look worse?', 'Before encoding, ViSUBLY tries a few short clips and measures them with VMAF, then picks the smallest setting that looks the same to the eye. If it cannot keep that quality, or would save less than 10 %, the video is kept as it is. The original is deleted only if you ask, and only after the copy in the Vault has been verified.'],
       ['Is there a Mac version?', 'Not yet. A macOS build and an iPhone app are planned. You can already watch on iPhone through the Remote page.'],
     ],
   },

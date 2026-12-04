@@ -30,4 +30,14 @@
     <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/terms/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/terms/"/>
   </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/remote/</loc><lastmod>2026-12-04</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/remote/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/remote/"/>
+  </url>
+  <url>
+    <loc>https://visubly.duytheegg.xyz/en/remote/</loc><lastmod>2026-12-04</lastmod>
+    <xhtml:link rel="alternate" hreflang="vi" href="https://visubly.duytheegg.xyz/remote/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://visubly.duytheegg.xyz/en/remote/"/>
+  </url>
 </urlset>

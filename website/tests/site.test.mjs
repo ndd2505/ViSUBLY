@@ -96,3 +96,16 @@ test('404, sitemap, robots, favicon and social images exist', opts, () => {
   assert.equal(png.readUInt32BE(16), 1200);
   assert.equal(png.readUInt32BE(20), 630);
 });
+
+test('remote pages exist for both languages, with manifest, Home Screen meta, and a footer link from the home pages', opts, () => {
+  for (const [file, lang, pre] of [['remote/index.html', 'vi', ''], ['en/remote/index.html', 'en', '/en']]) {
+    const html = read(file);
+    assert.match(html, new RegExp(`<html lang="${lang}"`), file);
+    assert.match(html, /<title>ViSUBLY Remote/, file);
+    assert.match(html, /rel="manifest"/, file);
+    assert.match(html, /apple-mobile-web-app-capable/, file);
+    assert.match(html, new RegExp(`<link rel="canonical" href="https://visubly\.duytheegg\.xyz${pre}/remote/"`), file);
+    assert.match(read(pre ? 'en/index.html' : 'index.html'), new RegExp(`href="${pre}/remote/"`), file);
+  }
+  assert.match(read('_headers'), /camera=\(self\)/);
+});

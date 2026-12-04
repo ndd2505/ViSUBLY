@@ -1,0 +1,33 @@
+/* /remote/: iPhone entry page. Built on the shared tokens; .legal gives the solid header offset and footer spacing. */
+.remote .rm-wrap { max-width: 640px; margin-inline: auto; padding-block: 40px 80px; display: grid; gap: 18px; }
+.remote h1 { font: 800 clamp(34px, 8vw, 48px)/1.15 var(--f-display); letter-spacing: -0.03em; margin: 0; }
+.remote h1::after { content: ""; display: block; width: 56px; height: 17px; margin-top: 18px; background: linear-gradient(var(--lime), var(--lime)) 0 0 / 56px 6px no-repeat, linear-gradient(var(--ink), var(--ink)) 12px 12px / 32px 5px no-repeat; }
+.remote .rm-lead { margin: 0; color: var(--muted); font-size: 17px; }
+.remote .rm-priv { margin: 0; display: flex; gap: 10px; align-items: flex-start; font-size: 15px; }
+.remote .rm-priv .i { flex: none; width: 20px; height: 20px; margin-top: 3px; color: var(--accent-text); }
+.remote .rm-hint { margin: 0; display: flex; gap: 10px; align-items: center; padding: 12px 14px; border: var(--edge); border-radius: 12px; background: var(--surface); font-size: 14px; }
+.remote .rm-hint .i { flex: none; width: 20px; height: 20px; color: var(--accent-text); }
+.remote .rm-card { background: var(--surface); border: var(--edge); box-shadow: var(--hard); border-radius: 16px; padding: 20px; display: grid; gap: 12px; }
+.remote .rm-card h2 { margin: 0; font: 700 20px/1.3 var(--f-display); letter-spacing: -0.015em; }
+.remote .rm-card p { margin: 0; }
+.remote .rm-empty, .remote .rm-note, .remote .rm-help { color: var(--muted); font-size: 14px; }
+.remote .rm-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.remote .rm-list li { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 14px; border: var(--edge); border-radius: 12px; background: var(--surface-2); }
+.remote .rm-pc { display: grid; gap: 2px; min-width: 0; flex: 1 1 200px; font-size: 14px; color: var(--muted); }
+.remote .rm-pc strong { color: var(--ink); font-size: 16px; overflow-wrap: anywhere; }
+.remote .rm-pc code { font: 500 13px var(--f-mono); color: var(--ink); overflow-wrap: anywhere; }
+.remote .rm-act { display: flex; gap: 8px; }
+.remote .btn { min-height: 48px; justify-content: center; box-shadow: none; }
+.remote .btn.primary { min-height: 48px; }
+.remote .rm-open { background: var(--lime); color: var(--on-lime); border-color: transparent; }
+.remote .rm-cam { position: relative; border-radius: 14px; overflow: hidden; background: #000; aspect-ratio: 4 / 3; }
+.remote .rm-cam[hidden] { display: none; }
+.remote .rm-cam video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.remote .rm-frame { position: absolute; inset: 18% 18%; border: 3px solid var(--lime); border-radius: 18px; pointer-events: none; }
+.remote .rm-msg { min-height: 1.4em; font-size: 14px; color: var(--muted); }
+.remote .rm-msg.err { color: var(--coral, #ff8a6b); }
+.remote form { display: grid; gap: 8px; }
+.remote label { font: 600 14px/1.3 var(--f-body); }
+.remote input[type="text"] { min-height: 48px; padding: 0 14px; border-radius: 12px; border: var(--edge-strong); background: var(--bg); color: var(--ink); font: 500 16px var(--f-mono); width: 100%; box-sizing: border-box; }
+.remote input[type="text"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.remote .rm-go { justify-self: start; }

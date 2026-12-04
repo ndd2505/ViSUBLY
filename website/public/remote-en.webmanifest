@@ -1,0 +1,17 @@
+{
+  "name": "ViSUBLY Remote",
+  "short_name": "ViSUBLY",
+  "lang": "en",
+  "start_url": "/en/remote/",
+  "scope": "/en/remote/",
+  "display": "standalone",
+  "background_color": "#0E0C12",
+  "theme_color": "#0E0C12",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

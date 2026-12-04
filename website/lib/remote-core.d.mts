@@ -1,0 +1,10 @@
+export const STORE_KEY: string;
+export const MAX_PCS: number;
+export type SavedPc = { id: string; name: string; base: string; lastUsed: string };
+export type ParsedPc = { id: string; name: string; base: string; host: string; port: string };
+export function isLanHost(host: string): boolean;
+export function parseScan(text: string): { ok: true; pc: ParsedPc; url: string } | { ok: false };
+export function parseManual(input: string): { ok: true; pc: ParsedPc } | { ok: false };
+export function upsertPc(list: SavedPc[], entry: ParsedPc, now?: Date): SavedPc[];
+export function sanitizePcs(raw: unknown): SavedPc[];
+export function relativeTime(iso: string, lang: string, now?: Date): string;

@@ -7,6 +7,7 @@ const PATHS = {
   home: ['/', '/en/'],
   privacy: ['/privacy/', '/en/privacy/'],
   terms: ['/terms/', '/en/terms/'],
+  remote: ['/remote/', '/en/remote/'],
 } as const;
 export type PageKind = keyof typeof PATHS;
 
@@ -16,8 +17,8 @@ export function pathFor(page: PageKind, lang: Lang) {
 
 export function pageMeta(lang: Lang, page: PageKind): Metadata {
   const m = DICT[lang].meta;
-  const title = page === 'home' ? m.title : page === 'privacy' ? m.privacyTitle : m.termsTitle;
-  const description = page === 'home' ? m.description : page === 'privacy' ? m.privacyDesc : m.termsDesc;
+  const title = { home: m.title, privacy: m.privacyTitle, terms: m.termsTitle, remote: m.remoteTitle }[page];
+  const description = { home: m.description, privacy: m.privacyDesc, terms: m.termsDesc, remote: m.remoteDesc }[page];
   const url = pathFor(page, lang);
   return {
     metadataBase: new URL(SITE),
@@ -30,6 +31,8 @@ export function pageMeta(lang: Lang, page: PageKind): Metadata {
     },
     twitter: { card: 'summary_large_image', title, description, images: ['/og.png'] },
     icons: { icon: '/favicon.svg', apple: '/apple-touch-icon.png' },
+    // Home Screen app (iPhone Safari): only this route opts in, so the other pages are unchanged.
+    ...(page === 'remote' ? { manifest: lang === 'en' ? '/remote-en.webmanifest' : '/remote.webmanifest', appleWebApp: { capable: true, title: 'ViSUBLY Remote', statusBarStyle: 'black-translucent' as const }, other: { 'apple-mobile-web-app-capable': 'yes' } } : {}),
   };
 }
 

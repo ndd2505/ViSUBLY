@@ -17,6 +17,7 @@ export default function Footer({ lang }: { lang: Lang }) {
       <nav aria-label={t.links}>
         <a href={`${p}/privacy/`}>{t.privacy}</a>
         <a href={`${p}/terms/`}>{t.terms}</a>
+        <a href={`${p}/remote/`}>{t.remote}</a>
         <a href={LINKS.repo} target="_blank" rel="noopener">GitHub</a>
         <a href={LINKS.main} target="_blank" rel="noopener">duytheegg.xyz</a>
       </nav>

@@ -43,6 +43,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           npm run check
           node scripts/test-capture-bridge.js
+          node scripts/test-after-all.js
+          node scripts/test-download-dups.js
           node scripts/test-extension-streams.mjs
           node scripts/test-extension-page-image.mjs
           node scripts/test-lan-address.js

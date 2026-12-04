@@ -59,6 +59,7 @@ const desktop = window.visublyDesktop || {
     onIncoming: noopSubscribe,
     confirm: desktopOnly,
     dismiss: async () => ({ ok: true }),
+    duplicates: async () => ({ ok: false, matches: [] }),
     prepareManual: desktopOnly,
     createPairingCode: desktopOnly,
     info: async () => null,
@@ -72,7 +73,7 @@ const playerControlsIdleMs = 2500;
 const playerPrefsKey = "visubly.player.prefs";
 const recentKey = "visubly.recent.v1";
 const introKey = "visubly.intro.seenVersion";
-const maxRecentEntries = 12;
+const maxRecentEntries = 3; // "Xem tiếp" keeps the last 3 videos only
 const recentSaveIntervalMs = 5000;
 const chromePollMs = 4000;
 const introDurationMs = 1200;
@@ -91,6 +92,8 @@ const systemDarkQuery = typeof window.matchMedia === "function" ? window.matchMe
 
 const state = {
   screen: "home",
+  sidebarCollapsed: false, // session only: never saved, so each launch starts expanded
+  afterAll: { action: "none", waiting: false, pending: null }, // "Khi xong tất cả" (main after-all.js, session only)
   intro: false,
   theme: { mode: "dark", resolved: "dark" },
   info: null,
@@ -106,7 +109,7 @@ const state = {
     actionError: ""
   },
   paste: { home: "", download: "", busy: "", error: "", errorFor: "" },
-  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, cover: true, busy: false, error: "" },
+  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, cover: true, vaultGroup: "", vaultNewName: "", lastVaultGroup: "", dups: [], replaceOn: null, busy: false, error: "" },
   pairing: { code: "", expiresAt: 0, loading: false, error: "", confirmRevoke: false, notice: "" },
   recent: [],
   player: {
@@ -234,6 +237,11 @@ const iconPaths = {
   trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
   chevronRight: '<path d="m9 5 7 7-7 7"/>',
+  power: '<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
+  moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
+  panelRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+  chevronsLeft: '<path d="M11 17l-5-5 5-5M18 17l-5-5 5-5"/>',
+  chevronsRight: '<path d="M13 17l5-5-5-5M6 17l5-5-5-5"/>',
   more: '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
   folderMove: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 13h6"/><path d="m13 10.5 2.5 2.5-2.5 2.5"/>',
   folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6"/><path d="M9 13h6"/>',
@@ -318,7 +326,7 @@ function render(options = {}) {
     html = `
     <div class="shell">
       ${renderTitlebar()}
-      <div class="app" ${dialogOpen ? "inert" : ""}>
+      <div class="app ${state.sidebarCollapsed ? "is-side-collapsed" : ""}" ${dialogOpen ? "inert" : ""}>
         ${renderSidebar()}
         <main class="main">${renderScreen()}</main>
       </div>
@@ -326,6 +334,7 @@ function render(options = {}) {
       ${renderRemoteModal()}
       ${typeof renderUpscaleModals === "function" ? renderUpscaleModals() : ""}
       ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}
+      ${renderAfterAllBanner()}
       ${state.intro ? renderIntro() : ""}
     </div>
   `;
@@ -416,7 +425,7 @@ function renderPlayerWhileFullscreen() {
 }
 
 function captureScrollSnapshot() {
-  const selectors = [".main", ".screen", ".player-transcript", ".folder-screen", ".dl-log", ".vault-imp-list", ".dialog.vault-import"];
+  const selectors = [".main", ".screen", ".player-transcript", ".pv-side-body", ".folder-screen", ".dl-log", ".vault-imp-list", ".dialog.vault-import"];
   return selectors
     .map((selector) => {
       const element = document.querySelector(selector);
@@ -483,7 +492,7 @@ function renderSidebar() {
   const pending = state.download.items.filter((item) => item.status === "queued" || activeStatuses.has(item.status)).length;
   const version = state.info?.version || desktop.boot?.version || "";
   return `
-    <aside class="sidebar" data-sidebar>
+    <aside class="sidebar ${state.sidebarCollapsed ? "is-collapsed" : ""}" data-sidebar>
       <div class="brand">
         <img class="brand-logo" src="./assets/brand/visubly-logo-small.svg" width="32" height="32" alt="">
         <span class="brand-word">ViSUBLY</span>
@@ -495,7 +504,7 @@ function renderSidebar() {
         ${navItem("folder", "Thư viện", "library")}
         ${navItem("player", "Trình phát", "player")}
         ${typeof renderUpscaleNavItem === "function" ? renderUpscaleNavItem() : ""}
-        <button type="button" class="nav-item is-soon" disabled aria-disabled="true">
+        <button type="button" class="nav-item is-soon" disabled aria-disabled="true" title="Phụ đề AI · Sắp có">
           ${icon("subtitleAi", { size: 20, stroke: 2 })}
           <span>Phụ đề AI</span>
           <span class="soon-badge">Sắp có</span>
@@ -504,6 +513,7 @@ function renderSidebar() {
         ${typeof renderVaultNavItem === "function" ? `${renderVaultNavItem()}<div class="nav-divider" role="separator"></div>` : ""}
         ${navItem("settings", "Cài đặt", "sliders")}
       </nav>
+      ${renderSidebarToggle()}
       ${renderChromeCard()}
     </aside>
   `;
@@ -512,12 +522,35 @@ function renderSidebar() {
 function navItem(screen, label, iconName, count = 0) {
   const active = state.screen === screen;
   return `
-    <button type="button" class="nav-item ${active ? "active" : ""}" data-screen="${screen}" ${active ? 'aria-current="page"' : ""}>
+    <button type="button" class="nav-item ${active ? "active" : ""}" data-screen="${screen}" title="${label}" ${active ? 'aria-current="page"' : ""}>
       ${icon(iconName, { size: 20, stroke: 2 })}
       <span>${label}</span>
       ${count ? `<span class="nav-count" aria-label="${count} video đang chờ">${count}</span>` : ""}
     </button>
   `;
+}
+
+// Collapsed = icons only (72 px). Kept for this run of the app only: every launch starts expanded.
+function renderSidebarToggle() {
+  const collapsed = Boolean(state.sidebarCollapsed);
+  const label = collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên";
+  return `
+    <button type="button" class="nav-item side-toggle" data-action="toggle-sidebar" aria-expanded="${collapsed ? "false" : "true"}" aria-label="${label}" title="${label}">
+      ${icon(collapsed ? "chevronsRight" : "chevronsLeft", { size: 18, stroke: 2 })}
+      <span>Thu gọn</span>
+    </button>`;
+}
+
+function toggleSidebar() {
+  state.sidebarCollapsed = !state.sidebarCollapsed;
+  // Patch in place (no full render): the player's <video> and scroll positions stay untouched.
+  document.querySelector(".app")?.classList.toggle("is-side-collapsed", state.sidebarCollapsed);
+  requestAnimationFrame(syncPlayerWidthLayout); // more or less room for the player
+  const sidebar = document.querySelector("[data-sidebar]");
+  if (sidebar) {
+    sidebar.outerHTML = renderSidebar();
+    document.querySelector('[data-action="toggle-sidebar"]')?.focus();
+  }
 }
 
 function chromeConnected() {
@@ -532,7 +565,7 @@ function renderChromeCard() {
       <div class="side-card-text">${connected
         ? "Bấm “Tải bằng ViSUBLY” ngay trên video đang xem."
         : `Ghép nối tiện ích Chrome trong <button type="button" class="text-link" data-screen="settings">Cài đặt</button> để tải video bằng một nút bấm.`}</div>
-      <button type="button" class="btn secondary side-card-btn" data-action="start-remote">${icon("phone", { size: 16, stroke: 2 })}<span>Remote iPhone</span></button>
+      <button type="button" class="btn secondary side-card-btn" data-action="start-remote" title="Remote iPhone · ${connected ? "Chrome đã kết nối" : "Chưa kết nối Chrome"}">${icon("phone", { size: 16, stroke: 2 })}<span>Remote iPhone</span><span class="side-card-dot status-dot ${connected ? "is-ok" : "is-off"}" aria-hidden="true"></span></button>
     </div>
   `;
 }
@@ -552,7 +585,8 @@ function renderScreen() {
 function renderHome() {
   const counts = downloadCounts();
   const active = state.download.items.filter((item) => activeStatuses.has(item.status)).slice(0, 2);
-  const recent = state.recent.slice(0, 3);
+  const resumeOn = state.settings?.saveResume !== false;
+  const recent = resumeOn ? state.recent.slice(0, maxRecentEntries) : [];
   return `
     <section class="screen home-screen">
       <header class="page-head">
@@ -582,7 +616,9 @@ function renderHome() {
           </div>
           ${recent.length
             ? `<div class="recent-list">${recent.map(renderRecentRow).join("")}</div>`
-            : `<p class="empty-text">Chưa có video nào. Video bạn mở trong Trình phát sẽ hiện ở đây để xem tiếp.</p>`}
+            : resumeOn
+              ? `<p class="empty-text">Chưa có video nào. Video bạn mở trong Trình phát sẽ hiện ở đây để xem tiếp.</p>`
+              : `<p class="empty-text">Đang tắt lưu vị trí xem tiếp. Bật lại trong <button type="button" class="text-link" data-screen="settings">Cài đặt</button>.</p>`}
         </section>
       </div>
       ${renderSoonCard("Phụ đề tiếng Việt bằng AI", "Đang hoàn thiện. Trong lúc chờ, bạn vẫn nạp được file .srt ở Trình phát.", true)}
@@ -702,6 +738,7 @@ function renderDownload() {
         </div>
         <div class="head-actions">
           ${idleQueue ? `<button type="button" class="btn primary" data-action="start-queue">${icon("download")}<span>Tải hàng đợi</span></button>` : ""}
+          ${renderAfterAllSelect("dl")}
           <button type="button" class="btn outline" data-action="open-download-dir">${icon("library", { size: 16, stroke: 2 })}<span>Mở thư mục</span></button>
           <button type="button" class="btn outline" data-action="clear-finished-downloads" ${counts.done ? "" : "disabled"}>Xóa mục đã xong</button>
         </div>
@@ -868,6 +905,7 @@ function renderCaptureDialog() {
           </div>
         </div>
         ${failure ? `<div class="note is-danger" role="alert"><strong>${escapeHtml(failure.code)}.</strong> ${escapeHtml(failure.message)} Bạn vẫn có thể bấm Tải để ViSUBLY thử lại.</div>` : ""}
+        <div data-capture-dup>${renderCaptureDup(capture)}</div>
         <div class="field">
           <label for="capName">Tên file</label>
           <input id="capName" class="input" type="text" data-bind="capture.name" value="${escapeAttr(c.name)}" autocomplete="off" spellcheck="false" ${c.busy ? "readonly" : ""}>
@@ -880,7 +918,7 @@ function renderCaptureDialog() {
             </div>
           </fieldset>
         ` : ""}
-        ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy, c.cover) : ""}
+        ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy, c.cover, c.vaultGroup, c.vaultNewName) : ""}
         ${toVault ? "" : `
         <div class="save-row">
           <span class="save-dir">Lưu vào <strong title="${escapeAttr(dir)}">${escapeHtml(dir || "thư mục mặc định")}</strong></span>
@@ -890,12 +928,123 @@ function renderCaptureDialog() {
         <div class="dialog-actions">
           <button type="button" class="btn ghost" data-action="capture-skip" ${c.busy ? "disabled" : ""}>Bỏ qua</button>
           <button type="button" class="btn secondary" data-action="capture-queue" ${c.busy ? "disabled" : ""}>Thêm vào hàng đợi</button>
-          <button type="button" class="btn primary" data-action="capture-now" ${c.busy ? "disabled" : ""}>${c.busy ? '<span class="spinner" aria-hidden="true"></span>' : icon("download", { size: 16 })}<span>Tải ngay</span></button>
+          <button type="button" class="btn primary" data-action="capture-now" ${c.busy ? "disabled" : ""}>${c.busy ? '<span class="spinner" aria-hidden="true"></span>' : icon("download", { size: 16 })}<span data-capture-now-label>${captureNowLabel(capture)}</span></button>
         </div>
       </section>
     </div>
   `;
 }
+
+// ---------- duplicate downloads (main: capture:duplicates, download-dups.js) ----------
+function captureHeightOf(text) {
+  const value = String(text || "");
+  const wh = /(\d{3,5})\s*[x×]\s*(\d{3,5})/i.exec(value);
+  if (wh) return Number(wh[2]);
+  const p = /(\d{3,4})\s*p?\b/i.exec(value);
+  return p ? Number(p[1]) : 0;
+}
+
+/** Height of the quality picked in the dialog; 0 when the source has no choice (direct MP4: unknown). */
+function captureSelectedHeight(capture) {
+  const variant = sortedVariants(capture.variants).find((v) => variantKey(v) === state.capture.quality);
+  return variant ? Number(variant.height) || captureHeightOf(variant.resolution) : 0;
+}
+
+/** The strongest match and how the picked quality compares: { m, rel: higher | lower | same | unknown, newH, replace }. */
+function captureDupInfo(capture) {
+  const m = (state.capture.dups || [])[0];
+  if (!m) return null;
+  const newH = captureSelectedHeight(capture);
+  const oldH = Number(m.height) || 0;
+  const rel = newH && oldH ? (newH > oldH ? "higher" : newH < oldH ? "lower" : "same") : "unknown";
+  const replaceOn = state.capture.replaceOn == null ? m.strength === "strong" : state.capture.replaceOn;
+  return { m, rel, newH, oldH, replace: rel === "higher" && replaceOn };
+}
+
+function captureNowLabel(capture) {
+  const info = captureDupInfo(capture);
+  if (!info) return "Tải ngay";
+  return info.replace ? "Tải và thay bản cũ" : "Vẫn tải";
+}
+
+function captureDupWhere(m) {
+  if (m.state === "active") return "đang tải ở Tải xuống";
+  if (m.state === "vault-pending") return "đang chờ chuyển vào Kho riêng";
+  if (m.state === "done") return "đã tải về, còn trong Tải xuống";
+  if (m.state === "file") return "có trong thư mục tải";
+  if (m.state === "in-vault") return `trong Kho riêng${m.group ? ` › ${m.group}` : ""}`;
+  return "";
+}
+
+function captureDupReplaceHint(m, toVault) {
+  if (m.state === "active") return "Bản cũ đang tải sẽ bị huỷ ngay.";
+  if (m.state === "vault-pending") return "Bản cũ đang chờ vào Kho riêng sẽ bị huỷ ngay.";
+  if (m.state === "in-vault") return toVault ? "Bản cũ bị xoá khỏi Kho riêng khi bản mới đã vào Kho." : "Bản cũ bị xoá khỏi Kho riêng khi bản mới tải xong (Kho cần đang mở).";
+  return "File cũ vào Thùng rác khi bản mới tải xong.";
+}
+
+function renderCaptureDup(capture) {
+  const info = captureDupInfo(capture);
+  if (!info) return "";
+  const { m, rel, newH, oldH } = info;
+  const head = rel === "higher" ? "Bản này nét hơn bản đã có"
+    : rel === "lower" ? "Đã có bản nét hơn"
+    : m.strength === "strong" ? "Video này đã tải rồi"
+    : m.strength === "medium" ? "Có thể đã tải rồi (cùng trang web)"
+    : "Có thể đã tải rồi (trùng tên)";
+  let when = "";
+  if (m.at) {
+    const date = new Date(m.at);
+    if (!Number.isNaN(date.getTime())) when = date.toDateString() === new Date().toDateString() ? "hôm nay" : date.toLocaleDateString("vi-VN");
+  }
+  const detail = [`“${m.name}”`, oldH ? `${oldH}p` : "", captureDupWhere(m), when].filter(Boolean).join(" · ");
+  const more = state.capture.dups.length > 1 ? `<span class="capture-dup-more">và ${state.capture.dups.length - 1} bản khác giống vậy</span>` : "";
+  let extra = "";
+  if (rel === "lower") {
+    const better = sortedVariants(capture.variants).some((v) => (Number(v.height) || captureHeightOf(v.resolution)) >= oldH);
+    extra = `<p class="capture-dup-low">Bạn đang chọn <b>${newH}p</b>, thấp hơn bản <b>${oldH}p</b> đã có.${better ? ` Chọn ${oldH}p trở lên ở mục Chất lượng nếu muốn bản nét hơn.` : ""}</p>`;
+  } else if (rel === "higher") {
+    extra = `
+      <label class="capture-dup-replace">
+        <input type="checkbox" data-action="toggle-capture-replace" ${info.replace ? "checked" : ""} ${state.capture.busy ? "disabled" : ""}>
+        <span><strong>Thay bản cũ ${oldH}p bằng bản ${newH}p</strong><span>${escapeHtml(captureDupReplaceHint(m, captureGoesToVault()))}</span></span>
+      </label>`;
+  }
+  return `
+    <div class="capture-dup is-${rel}" role="status">
+      <span class="capture-dup-icon" aria-hidden="true">${icon("warn", { size: 16 })}</span>
+      <div class="capture-dup-text">
+        <strong>${escapeHtml(head)}</strong>
+        <span class="capture-dup-detail">${escapeHtml(detail)}</span>
+        ${more}
+        ${extra}
+      </div>
+    </div>`;
+}
+
+/** Asks main for earlier copies of the video in the dialog; on name edits too (debounced by the caller). */
+let captureDupSeq = 0;
+async function checkCaptureDuplicates() {
+  const capture = state.capture.queue[0];
+  if (!capture || !desktop.capture.duplicates) return;
+  const seq = ++captureDupSeq;
+  const r = await desktop.capture.duplicates(capture.captureId, state.capture.name).catch(() => null);
+  if (seq !== captureDupSeq || state.capture.queue[0] !== capture) return;
+  const matches = (r && r.ok && Array.isArray(r.matches)) ? r.matches : [];
+  const before = JSON.stringify(state.capture.dups || []);
+  state.capture.dups = matches;
+  if (JSON.stringify(matches) === before) return;
+  // Patch the banner and the button only: the name field may have focus.
+  const slot = root.querySelector("[data-capture-dup]");
+  const label = root.querySelector("[data-capture-now-label]");
+  if (slot && label) {
+    slot.innerHTML = renderCaptureDup(capture);
+    label.textContent = captureNowLabel(capture);
+  } else {
+    render();
+  }
+}
+let captureDupTimer = null;
 
 function renderQualityChip(variant, all, duration) {
   const key = variantKey(variant);
@@ -982,6 +1131,7 @@ function renderSettings() {
         </div>
 
         <div class="settings-col">
+          ${renderPlayerSettings()}
           ${renderChromeSettings()}
           ${renderRemoteSettings()}
           <section class="soon-card is-column">
@@ -1271,6 +1421,7 @@ function renderRemoteModal() {
           ? `<div class="qr-box is-loading"><span class="spinner" aria-hidden="true"></span><span>Đang bật…</span></div>`
           : `<img class="qr-box" src="${escapeAttr(state.remote.qrUrl)}" alt="Mã QR để mở Remote trên điện thoại" width="232" height="232">`}
         ${!state.remote.loading && state.remote.addresses?.length ? `<p class="dialog-note" data-remote-addresses>Không quét được? Mở Safari trên iPhone, gõ <b>${escapeHtml(state.remote.addresses[0])}</b>${state.remote.addresses.length > 1 ? ` (hoặc ${state.remote.addresses.slice(1).map(escapeHtml).join(", ")})` : ""} rồi bấm Kết nối.</p>` : ""}
+        ${!state.remote.loading && state.remote.qrUrl ? `<p class="dialog-note" data-remote-site>Muốn iPhone nhớ máy này cho lần sau? Mở <b>visubly.duytheegg.xyz/remote</b> trên iPhone, bấm Quét mã rồi quét mã trên.</p>` : ""}
         <p class="dialog-note">${state.remote.awake ? "Máy tính đang được giữ thức để phát video; màn hình vẫn có thể tắt." : "Khi phát qua Remote, máy tính được giữ thức; màn hình vẫn có thể tắt."}</p>
         <div class="dialog-actions is-center">
           ${state.remote.loading ? "" : btn("Sao chép link", "copy-remote-link", "secondary")}
@@ -1288,9 +1439,11 @@ function playerViewModel() {
   p.fullscreen = fullscreen;
   const hasVideo = Boolean(p.videoUrl);
   const folderIndex = currentFolderVideoIndex();
+  const theater = hasVideo && p.theater;
   return {
     p,
     hasVideo,
+    theater,
     fullscreen,
     overlay: hasVideo && (fullscreen || p.theater),
     hasSubtitles: hasRealSubtitleTrack(),
@@ -1298,74 +1451,247 @@ function playerViewModel() {
     srtName: p.srtPath ? pathBaseName(p.srtPath) : "",
     folderIndex,
     folderCount: state.folder.videos.length,
-    showFolderPanel: folderIndex >= 0 && !p.theater && !fullscreen,
-    showFolderRail: folderIndex >= 0
+    // The hover rail only appears over the picture (chế độ rạp / toàn màn hình); otherwise the side panel lists the folder.
+    showFolderRail: folderIndex >= 0 && (theater || fullscreen)
   };
 }
 
 function renderPlayerStudio() {
   const m = playerViewModel();
   const p = m.p;
-  const cues = m.hasSubtitles ? p.cues : [];
-  const layoutClasses = [
-    "player-layout",
-    m.hasSubtitles && !m.showFolderPanel ? "" : "no-transcript",
-    m.showFolderPanel ? "has-folder-panel" : "",
-    p.theater ? "theater" : ""
-  ].filter(Boolean).join(" ");
-
+  const side = playerSideModel(m);
+  const narrow = playerIsNarrow();
+  lastPlayerNarrow = narrow;
+  const showSide = Boolean(side) && playerPanelShown(narrow) && !m.theater && !m.fullscreen;
+  const layoutClasses = ["player-layout", showSide ? "has-side" : "", narrow ? "is-narrow" : "", m.theater ? "theater" : ""].filter(Boolean).join(" ");
   return `
-    <section class="screen player-screen ${p.theater ? "is-theater" : ""}">
-      <div class="top-row">
-        <h1 class="h1">Trình phát</h1>
-        <div class="top-actions">
-          ${p.vault && typeof renderVaultPlayerActions === "function" ? renderVaultPlayerActions() : ""}
-          ${m.folderIndex >= 0 ? btn("Về thư viện", "back-to-folder-context", "outline", "arrowL") : ""}
-          ${m.folderIndex >= 0 ? `<span class="player-now-playing" title="${escapeAttr(m.videoName)}"><span>Đang phát</span><strong>${escapeHtml(m.videoName)}</strong></span>` : ""}
-          ${btn("Chọn video", "choose-video", "primary", "folder")}
-          ${btn("Nạp phụ đề", "choose-srt", "secondary", "captions")}
-        </div>
-      </div>
+    <section class="screen player-screen ${m.theater ? "is-theater" : ""} ${p.vault ? "is-vault" : ""}">
+      ${renderPlayerHeader(m, side)}
       <div class="${layoutClasses}">
-        <div class="player-workbench" data-player-workbench>
-          ${renderPlayerStage(m)}
-
-          ${renderPlayerMediaSummary(m.videoName, m.srtName, m.hasSubtitles, m.showFolderPanel)}
-
-          ${m.hasSubtitles ? `<div class="player-style-panel">
-            <div>
-              <div class="eyebrow">KIỂU PHỤ ĐỀ</div>
-              <h3 class="h3">Hiển thị phụ đề</h3>
-            </div>
-            <div class="style-actions">
-              ${btn(p.subtitleOn ? "Phụ đề: bật" : "Phụ đề: tắt", "subtitle-toggle", p.subtitleOn ? "lime" : "", "captions")}
-              ${btn(p.style.background ? "Nền: bật" : "Nền: tắt", "subtitle-bg", p.style.background ? "lime" : "")}
-              ${btn(p.style.outline ? "Viền: bật" : "Viền: tắt", "subtitle-outline", p.style.outline ? "lime" : "")}
-              ${btn("A-", "subtitle-size-down", "", "minus")}
-              ${btn("A+", "subtitle-size-up", "", "plus")}
-              ${btn("Hạ xuống", "subtitle-bottom-down", "")}
-              ${btn("Nâng lên", "subtitle-bottom-up", "")}
-            </div>
-          </div>` : ""}
-        </div>
-        ${m.showFolderPanel ? renderPlayerFolderSidebar(m.folderIndex) : ""}
-        ${m.hasSubtitles && !m.showFolderPanel ? `<aside class="player-transcript">
-          <div class="mini-row" style="justify-content:space-between">
-            <h3 class="h3">Lời thoại</h3>
-            <span class="count-badge">${cues.length} câu</span>
-          </div>
-          <div class="queue-list">
-            ${cues.map((cue, index) => `
-              <button class="subtitle-line transcript-line ${isCueActive(cue, p.currentTime) ? "active" : ""}" data-action="seek-cue" data-time="${cue.start}" data-cue-index="${index}" data-cue-start="${cue.start}" data-cue-end="${cue.end}">
-                <div class="mono muted">${formatClock(cue.start)} · ${formatClock(cue.end)}</div>
-                <strong>${escapeHtml(cue.text)}</strong>
-              </button>
-            `).join("")}
-          </div>
-        </aside>` : ""}
+        <div class="player-main">${renderPlayerStage(m)}</div>
+        ${showSide ? renderPlayerSide(m, side) : ""}
       </div>
     </section>
   `;
+}
+
+// Below this width (the main area beside the app sidebar) the side panel would squeeze the picture: it then
+// opens as a drawer over the right edge instead, closed by default. Wide windows keep the saved choice.
+const playerNarrowWidth = 1060;
+let lastPlayerNarrow = null;
+
+function playerIsNarrow() {
+  const main = document.querySelector(".main");
+  const width = main && main.clientWidth ? main.clientWidth : window.innerWidth - (state.sidebarCollapsed ? 72 : 232);
+  return width < playerNarrowWidth;
+}
+
+function playerPanelShown(narrow = playerIsNarrow()) {
+  return narrow ? state.player.panelDrawer === true : state.player.panelOpen !== false;
+}
+
+/** Window resized / sidebar collapsed across the breakpoint: re-render the player (the <video> is kept). */
+function syncPlayerWidthLayout() {
+  if (state.screen !== "player" || lastPlayerNarrow === null || isPlayerStageFullscreen()) return;
+  if (playerIsNarrow() !== lastPlayerNarrow) {
+    state.player.panelDrawer = false;
+    render();
+  }
+}
+
+let playerResizeFrame = 0;
+const schedulePlayerWidthSync = () => {
+  cancelAnimationFrame(playerResizeFrame);
+  playerResizeFrame = requestAnimationFrame(syncPlayerWidthLayout);
+};
+window.addEventListener("resize", schedulePlayerWidthSync);
+// The root element survives every render: its size changes with the window, whatever the cause.
+if (typeof ResizeObserver === "function") new ResizeObserver(schedulePlayerWidthSync).observe(document.documentElement);
+
+/** Breadcrumb + title + format chip on the left, actions on the right (one 56 px row). */
+function renderPlayerHeader(m, side) {
+  const p = m.p;
+  const sep = `<span class="pv-sep" aria-hidden="true">/</span>`;
+  const vaultHead = p.vault && typeof vaultPlayerHeadInfo === "function" ? vaultPlayerHeadInfo() : null;
+  let lead = "";
+  let crumbs = [];
+  if (p.vault) {
+    lead = `<button type="button" class="btn outline pv-back" data-vault="back-to-vault" aria-label="Về Kho riêng" title="Về Kho riêng, cuộn tới video này">${icon("arrowL")}<span>Về Kho riêng</span></button>`;
+    crumbs = [`<span class="pv-crumb">${icon("lock", { size: 14, stroke: 2 })}Kho riêng</span>`, `<span class="pv-crumb">${escapeHtml(vaultHead?.group || "Video lẻ")}</span>`];
+  } else if (m.folderIndex >= 0) {
+    const video = state.folder.videos[m.folderIndex];
+    lead = `<button type="button" class="pv-crumb-link" data-action="back-to-folder-context" title="Về Thư viện">${icon("arrowL", { size: 16, stroke: 2 })}<span>Thư viện</span></button>`;
+    crumbs = [`<span class="pv-crumb">${escapeHtml(groupLabel(video?.groupName))}</span>`];
+  } else {
+    lead = `<span class="pv-crumb">Trình phát</span>`;
+  }
+  const chip = vaultHead?.chip || (m.hasVideo && p.videoHeight ? `${p.videoHeight}p` : "");
+  const title = m.hasVideo ? m.videoName : "Chưa chọn video";
+  const shown = playerPanelShown();
+  const panelLabel = shown ? "Ẩn bảng bên (B)" : "Hiện bảng bên (B)";
+  const panelBtn = side
+    ? `<button type="button" class="btn icon outline pv-panel-btn ${shown ? "is-on" : ""}" data-action="toggle-player-panel" aria-pressed="${shown}" aria-label="${panelLabel}" title="${panelLabel}">${icon("panelRight")}</button>`
+    : "";
+  const actions = p.vault
+    ? `<span class="pv-status" title="Video trong Kho chỉ phát được khi Kho đang mở"><span class="status-dot is-ok" aria-hidden="true"></span>Kho đang mở</span>
+       ${m.hasVideo ? `<button type="button" class="btn outline" data-vault="cover-now" aria-label="Đặt làm ảnh bìa" title="Dùng khung hình đang xem làm ảnh bìa">${icon("image")}<span>Đặt làm ảnh bìa</span></button>` : ""}
+       <button type="button" class="btn icon outline" data-vault="lock-now" aria-label="Khoá Kho ngay (dừng phát)" title="Khoá Kho ngay (dừng phát)">${icon("lock")}</button>`
+    : `${btn("Nạp phụ đề", "choose-srt", "secondary", "captions", 'aria-label="Nạp phụ đề" title="Nạp phụ đề (.srt)"')}${btn("Chọn video", "choose-video", "primary", "folder", 'aria-label="Chọn video" title="Chọn video"')}`;
+  return `
+    <header class="pv-head">
+      <div class="pv-crumbs">
+        ${lead}
+        ${crumbs.map((c) => sep + c).join("")}
+        ${sep}<strong class="pv-title" title="${escapeAttr(title)}">${escapeHtml(title)}</strong>
+        <span class="pv-chip mono" data-player-res ${chip ? "" : "hidden"}>${escapeHtml(chip)}</span>
+      </div>
+      <div class="pv-actions">${actions}${panelBtn}</div>
+    </header>`;
+}
+
+/** Tabs of the side panel: library folder / Kho folder list, dialogue, subtitle style, vault info. null = no panel. */
+function playerSideModel(m) {
+  const p = m.p;
+  const tabs = [];
+  let vaultSide = null;
+  if (p.vault && typeof vaultPlayerSide === "function") {
+    vaultSide = vaultPlayerSide();
+    if (vaultSide) tabs.push({ id: "list", label: vaultSide.listLabel });
+  } else if (m.folderIndex >= 0) {
+    tabs.push({ id: "list", label: `Danh sách ${m.folderCount}` });
+  }
+  if (m.hasSubtitles) tabs.push({ id: "cues", label: "Lời thoại" });
+  if (m.hasSubtitles && !vaultSide) tabs.push({ id: "style", label: "Kiểu phụ đề" });
+  if (vaultSide) tabs.push({ id: "info", label: "Thông tin" });
+  if (!tabs.length) return null;
+  const active = tabs.some((t) => t.id === p.panelTab) ? p.panelTab : tabs[0].id;
+  return { tabs, active, vaultSide };
+}
+
+function renderPlayerSide(m, side) {
+  const p = m.p;
+  let body = "";
+  if (side.active === "list") {
+    if (side.vaultSide) {
+      body = side.vaultSide.listHtml;
+    } else {
+      const video = state.folder.videos[m.folderIndex];
+      body = `
+        <div class="pv-list-head"><span class="muted">${escapeHtml(groupLabel(video?.groupName))} · ${m.folderCount} video</span>${renderAutoNextToggle("Tự phát tiếp")}</div>
+        <div class="player-folder-list pv-list" data-player-folder-list="sidebar">${renderPlayerFolderListItems(m.folderIndex)}</div>`;
+    }
+  } else if (side.active === "cues") {
+    body = `${renderPlayerCues(m)}${side.vaultSide ? `<div class="pv-style-inline"><div class="eyebrow">KIỂU PHỤ ĐỀ</div>${renderPlayerStyleControls(p)}</div>` : ""}`;
+  } else if (side.active === "style") {
+    body = `<div class="pv-style">${renderPlayerStyleControls(p)}</div>`;
+  } else if (side.active === "info" && side.vaultSide) {
+    body = side.vaultSide.infoHtml;
+  }
+  return `
+    <aside class="pv-side" aria-label="Bảng bên trình phát">
+      ${side.vaultSide ? side.vaultSide.headHtml : ""}
+      <div class="pv-tabs" role="tablist" aria-label="Bảng bên">
+        ${side.tabs.map((t) => `<button type="button" class="pv-tab" role="tab" data-action="player-tab" data-value="${t.id}" aria-selected="${t.id === side.active}">${escapeHtml(t.label)}</button>`).join("")}
+      </div>
+      <div class="pv-side-body ${side.active === "cues" ? "is-cues" : ""}" role="tabpanel">${body}</div>
+    </aside>`;
+}
+
+function renderAutoNextToggle(label) {
+  const on = state.player.autoNext !== false;
+  return `<label class="pv-check"><input type="checkbox" data-player-autonext ${on ? "checked" : ""}> ${escapeHtml(label)}</label>`;
+}
+
+function renderPlayerCues(m) {
+  const p = m.p;
+  const cues = m.hasSubtitles ? p.cues : [];
+  return `
+    <div class="player-transcript pv-cues">
+      ${cues.map((cue, index) => `
+        <button class="subtitle-line transcript-line ${isCueActive(cue, p.currentTime) ? "active" : ""}" data-action="seek-cue" data-time="${cue.start}" data-cue-index="${index}" data-cue-start="${cue.start}" data-cue-end="${cue.end}">
+          <span class="mono muted">${formatClock(cue.start)}</span>
+          <strong>${escapeHtml(cue.text)}</strong>
+        </button>`).join("")}
+    </div>`;
+}
+
+function renderPlayerStyleControls(p) {
+  const sw = (action, on, label) => `
+    <div class="pv-style-row"><span>${label}</span><button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="${label}" data-action="${action}"><span class="switch-knob"></span></button></div>`;
+  const range = (key, label, min, max, step, value) => `
+    <label class="pv-style-range"><span>${label} <span class="mono muted" data-player-style-value="${key}">${value}px</span></span><input type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-player-style="${key}" aria-label="${label}"></label>`;
+  return `
+    ${sw("subtitle-toggle", p.subtitleOn, "Hiện phụ đề")}
+    ${sw("subtitle-bg", p.style.background, "Nền sau chữ")}
+    ${sw("subtitle-outline", p.style.outline, "Viền chữ")}
+    ${range("fontSize", "Cỡ chữ", 14, 40, 1, p.style.fontSize)}
+    ${range("bottom", "Vị trí (cách đáy)", 24, 150, 2, p.style.bottom)}`;
+}
+
+/** The neighbours of the current video: library folder, or the Kho folder it belongs to. */
+function playerSiblings() {
+  const p = state.player;
+  if (p.vault) return typeof vaultPlayerSiblings === "function" ? vaultPlayerSiblings() : { inList: false };
+  const index = currentFolderVideoIndex();
+  if (index < 0) return { inList: false };
+  const next = state.folder.videos[index + 1];
+  return { inList: true, hasPrev: index > 0, hasNext: Boolean(next), nextTitle: next ? next.name || pathBaseName(next.path) : "", group: groupLabel(state.folder.videos[index]?.groupName) };
+}
+
+function stepPlayer(delta) {
+  if (state.player.vault) return typeof vaultPlayerStep === "function" ? vaultPlayerStep(delta) : undefined;
+  return stepFolderVideo(delta);
+}
+
+// "Tiếp theo" card: when a video ends inside a list, the next one starts after a short countdown.
+const nextUpSeconds = 8;
+let nextUpTimer = null;
+
+function startNextUp() {
+  const sib = playerSiblings();
+  if (!sib.inList || !sib.hasNext || state.player.autoNext === false) return false;
+  state.player.nextUp = { token: state.player.sourceToken, at: Date.now() + nextUpSeconds * 1000, title: sib.nextTitle, group: sib.group };
+  clearInterval(nextUpTimer);
+  nextUpTimer = setInterval(tickNextUp, 250);
+  patchPlayerStage();
+  return true;
+}
+
+function tickNextUp() {
+  const n = state.player.nextUp;
+  if (!n || n.token !== state.player.sourceToken) return cancelNextUp(false);
+  const left = Math.max(0, Math.ceil((n.at - Date.now()) / 1000));
+  const el = document.querySelector("[data-next-up-count]");
+  if (el) el.textContent = String(left);
+  if (left <= 0) playNextUp();
+}
+
+function cancelNextUp(patch = true) {
+  clearInterval(nextUpTimer);
+  nextUpTimer = null;
+  if (!state.player.nextUp) return;
+  state.player.nextUp = null;
+  if (patch) patchPlayerStage();
+}
+
+function playNextUp() {
+  cancelNextUp(false);
+  return stepPlayer(1);
+}
+
+function renderNextUpCard() {
+  const n = state.player.nextUp;
+  if (!n || n.token !== state.player.sourceToken) return "";
+  const left = Math.max(0, Math.ceil((n.at - Date.now()) / 1000));
+  return `
+    <div class="pv-next" role="status">
+      <span class="pv-next-eyebrow">TIẾP THEO${n.group ? ` TRONG “${escapeHtml(n.group)}”` : ""} · <span data-next-up-count>${left}</span> GIÂY</span>
+      <strong title="${escapeAttr(n.title)}">${escapeHtml(n.title)}</strong>
+      <span class="pv-next-actions">
+        <button type="button" class="btn small primary" data-action="next-up-play">Phát ngay</button>
+        <button type="button" class="btn small outline" data-action="next-up-cancel">Huỷ</button>
+      </span>
+    </div>`;
 }
 
 function playerStageClasses(m) {
@@ -1434,6 +1760,7 @@ function renderPlayerFrameLayer(m) {
       ${m.hasVideo ? `<div class="player-frame-title" title="${escapeAttr(m.videoName)}"><span>${escapeHtml(titleLabel)}${typeof renderEnhanceChip === "function" ? renderEnhanceChip() : ""}</span><strong>${escapeHtml(m.videoName)}</strong></div>` : ""}
       ${m.hasSubtitles && p.subtitleOn ? `<div class="${overlayClasses}" style="${overlayStyle}"><span class="main-subtitle-text">${escapeHtml(subtitleText)}</span></div>` : ""}
       ${m.hasVideo && p.mediaError ? renderPlayerMediaError(m) : ""}
+      ${m.hasVideo ? renderNextUpCard() : ""}
       ${m.showFolderRail ? renderPlayerFolderRail(m.folderIndex) : ""}
     </div>
   `;
@@ -1450,9 +1777,10 @@ function renderPlayerConsole(m) {
   const noVideo = !m.hasVideo;
   const visibleVolume = p.muted ? 0 : p.volume;
   const progress = p.duration ? Math.min(100, Math.max(0, (p.currentTime / p.duration) * 100)) : 0;
-  const inFolder = m.folderIndex >= 0;
-  const hasPrev = inFolder && m.folderIndex > 0;
-  const hasNext = inFolder && m.folderIndex < m.folderCount - 1;
+  const sib = playerSiblings();
+  const inFolder = Boolean(sib.inList);
+  const hasPrev = inFolder && sib.hasPrev;
+  const hasNext = inFolder && sib.hasNext;
   const fullscreenLabel = m.fullscreen ? "Thoát toàn màn hình (F)" : "Toàn màn hình (F)";
   const theaterLabel = p.theater ? "Thoát chế độ rạp (T)" : "Chế độ rạp (T)";
 
@@ -1477,6 +1805,7 @@ function renderPlayerConsole(m) {
       <span class="player-time mono">${formatClock(p.currentTime)} / ${formatClock(p.duration)}</span>
       <div class="player-view-actions">
         ${m.hasSubtitles ? playerControlButton("subtitle-toggle", "captions", p.subtitleOn ? "Ẩn phụ đề" : "Hiện phụ đề", { pressed: p.subtitleOn, className: p.subtitleOn ? "lime" : "" }) : ""}
+        ${p.vault && m.theater && !m.fullscreen ? `<button class="btn icon" type="button" data-vault="back-to-vault" title="Về Kho riêng" aria-label="Về Kho riêng">${icon("arrowL")}</button>` : ""}
         ${m.fullscreen ? "" : playerControlButton("toggle-theater", "theater", theaterLabel, { disabled: noVideo, pressed: p.theater, className: p.theater ? "lime" : "" })}
         ${playerControlButton("toggle-fullscreen", m.fullscreen ? "fullscreenExit" : "fullscreen", fullscreenLabel, { disabled: noVideo, pressed: m.fullscreen, className: m.fullscreen ? "lime" : "" })}
       </div>
@@ -1857,6 +2186,9 @@ document.addEventListener("click", async (event) => {
   if (action === "dismiss-intro") return dismissIntro();
 
   if (action === "start-remote") return startRemote();
+  if (action === "toggle-sidebar") return toggleSidebar();
+  if (action === "after-all-cancel") return desktop.power?.cancelAfterAll().then(applyAfterAll).catch(() => {});
+  if (action === "after-all-now") return desktop.power?.runAfterAllNow().then(applyAfterAll).catch(() => {});
   if (action === "copy-remote-link") {
     if (!state.remote.testUrl) return undefined;
     try {
@@ -1955,11 +2287,19 @@ document.addEventListener("click", async (event) => {
   if (action === "set-connections") return updateSettings({ segmentWorkers: Number(actionEl.dataset.value) });
   if (action === "set-short-videos") return updateSettings({ ignoreShortVideosSec: Number(actionEl.dataset.value) });
   if (action === "toggle-notify") return updateSettings({ notifyOnComplete: !(state.settings?.notifyOnComplete !== false) });
+  if (action === "toggle-capture-replace") {
+    const info = captureDupInfo(state.capture.queue[0] || {});
+    state.capture.replaceOn = !(info && info.replace);
+    render();
+    return undefined;
+  }
   if (action === "toggle-capture-cover") {
     state.capture.cover = !state.capture.cover;
     render();
     return undefined;
   }
+  if (action === "toggle-save-resume") return updateSettings({ saveResume: state.settings?.saveResume === false });
+  if (action === "clear-recent") return clearRecentHistory();
   if (action === "toggle-keep-awake") return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
   if (action === "new-pairing-code") return ensurePairingCode(true);
   if (action === "open-extension-folder") {
@@ -2006,8 +2346,15 @@ document.addEventListener("click", async (event) => {
   if (action === "open-folder-video") {
     return openFolderVideo(Number(actionEl.dataset.videoIndex), actionEl.dataset.videoPath || "");
   }
-  if (action === "player-prev") return stepFolderVideo(-1);
-  if (action === "player-next") return stepFolderVideo(1);
+  if (action === "player-prev") return stepPlayer(-1);
+  if (action === "player-next") return stepPlayer(1);
+  if (action === "next-up-play") return playNextUp();
+  if (action === "next-up-cancel") return cancelNextUp();
+  if (action === "toggle-player-panel") return togglePlayerPanel();
+  if (action === "player-tab") {
+    state.player.panelTab = actionEl.dataset.value || "list";
+    return render();
+  }
   if (action === "dismiss-media-error") {
     state.player.mediaError = null;
     return render();
@@ -2029,37 +2376,67 @@ document.addEventListener("click", async (event) => {
   if (action === "toggle-fullscreen") return togglePlayerFullscreen();
   if (action === "subtitle-toggle") {
     state.player.subtitleOn = !state.player.subtitleOn;
+    savePlayerPrefs();
     return render();
   }
   if (action === "subtitle-bg") {
     state.player.style.background = !state.player.style.background;
+    savePlayerPrefs();
     return render();
   }
   if (action === "subtitle-outline") {
     state.player.style.outline = !state.player.style.outline;
+    savePlayerPrefs();
     return render();
   }
   if (action === "subtitle-size-down") {
     state.player.style.fontSize = Math.max(14, state.player.style.fontSize - 2);
+    savePlayerPrefs();
     return render();
   }
   if (action === "subtitle-size-up") {
-    state.player.style.fontSize = Math.min(30, state.player.style.fontSize + 2);
+    state.player.style.fontSize = Math.min(40, state.player.style.fontSize + 2);
+    savePlayerPrefs();
     return render();
   }
   if (action === "subtitle-bottom-down") {
     state.player.style.bottom = Math.max(24, state.player.style.bottom - 8);
+    savePlayerPrefs();
     return render();
   }
   if (action === "subtitle-bottom-up") {
     state.player.style.bottom = Math.min(150, state.player.style.bottom + 8);
+    savePlayerPrefs();
     return render();
   }
   if (action === "seek-cue") return seekMainPlayer(Number(actionEl.dataset.time || 0));
   return undefined;
 });
 
+document.addEventListener("change", (event) => {
+  if (event.target.matches?.("select[data-after-all]")) {
+    desktop.power?.setAfterAll(event.target.value).then(applyAfterAll).catch(() => {});
+  }
+});
+
 document.addEventListener("input", (event) => {
+  const styleKey = event.target.dataset?.playerStyle;
+  if (styleKey === "fontSize" || styleKey === "bottom") {
+    // Live, without a re-render: only the subtitle overlay and the value label change.
+    const value = Math.round(Number(event.target.value) || 0);
+    state.player.style[styleKey] = value;
+    document.querySelectorAll(".subtitle-overlay").forEach((el) => el.style.setProperty(styleKey === "fontSize" ? "--subtitle-font-size" : "--subtitle-bottom", `${value}px`));
+    const label = document.querySelector(`[data-player-style-value="${styleKey}"]`);
+    if (label) label.textContent = `${value}px`;
+    savePlayerPrefs();
+    return;
+  }
+  if (event.target.matches?.("[data-player-autonext]")) {
+    state.player.autoNext = event.target.checked;
+    if (!state.player.autoNext) cancelNextUp();
+    savePlayerPrefs();
+    return;
+  }
   const bind = event.target.dataset?.bind;
   if (!bind) return;
   const value = event.target.value;
@@ -2072,7 +2449,11 @@ document.addEventListener("input", (event) => {
       event.target.closest(".paste-wrap")?.querySelector(".inline-error")?.remove();
     }
   }
-  if (bind === "capture.name") state.capture.name = value;
+  if (bind === "capture.name") {
+    state.capture.name = value;
+    clearTimeout(captureDupTimer);
+    captureDupTimer = setTimeout(checkCaptureDuplicates, 450);
+  }
 });
 
 document.addEventListener("keydown", (event) => {
@@ -2322,7 +2703,8 @@ function handlePlayerShortcut(event) {
   const toggles = {
     m: () => toggleMainMute(),
     f: () => togglePlayerFullscreen(),
-    t: () => toggleTheaterMode()
+    t: () => toggleTheaterMode(),
+    b: () => togglePlayerPanel()
   };
   if (event.shiftKey && (lower === "n" || lower === "p")) {
     event.preventDefault();
@@ -2338,12 +2720,84 @@ function handlePlayerShortcut(event) {
 }
 
 // ---------- Downloads bridge ----------
+// ---------- "Khi xong tất cả": ngủ / tắt máy ----------
+const afterAllLabels = { none: "Không làm gì", sleep: "Cho máy ngủ", shutdown: "Tắt máy" };
+let afterAllTicker = null;
+
+function renderAfterAllSelect(id, { withLabel = true } = {}) {
+  const a = state.afterAll || { action: "none" };
+  const options = Object.entries(afterAllLabels).map(([value, label]) => `<option value="${value}" ${a.action === value ? "selected" : ""}>${label}</option>`).join("");
+  return `
+    <label class="after-all-select ${a.action !== "none" ? "is-set" : ""}" title="${escapeAttr(afterAllHint())}">
+      ${withLabel ? `<span>Khi xong tất cả</span>` : ""}
+      <select id="afterAll-${id}" data-after-all aria-label="Khi xong tất cả việc (tải xuống, Kho riêng, nâng cấp)">${options}</select>
+    </label>`;
+}
+
+/** Tiến trình: the option next to "Giữ máy chạy tới khi xong" (same look as that card). */
+function renderAfterAllCard() {
+  return `
+    <div class="vault-awake-card after-all-card">
+      <span class="vault-awake-text"><strong>Khi xong tất cả</strong><span class="muted up-small">${escapeHtml(afterAllHint())}</span></span>
+      ${renderAfterAllSelect("jobs", { withLabel: false })}
+    </div>`;
+}
+
+function afterAllHint() {
+  const a = state.afterAll || {};
+  if (a.action === "none" || !a.action) return "Ngủ hoặc tắt máy khi Tải xuống, Kho riêng và Nâng cấp video đều xong. Chỉ áp dụng cho lần mở app này.";
+  const what = a.action === "shutdown" ? "tắt máy" : "cho máy ngủ";
+  if (a.waiting) return `Sẽ ${what} sau khi có việc chạy xong (hiện chưa có việc nào).`;
+  return `Xong hết việc sẽ ${what}, có 60 giây để huỷ.`;
+}
+
+function renderAfterAllBanner() {
+  const pending = state.afterAll && state.afterAll.pending;
+  if (!pending) return "";
+  const left = Math.max(0, Math.ceil((pending.at - Date.now()) / 1000));
+  const shut = pending.action === "shutdown";
+  return `
+    <div class="after-all-banner" role="alertdialog" aria-labelledby="afterAllTitle" aria-describedby="afterAllText">
+      <span class="after-all-icon" aria-hidden="true">${icon(shut ? "power" : "moon", { size: 20, stroke: 2 })}</span>
+      <span class="after-all-text"><strong id="afterAllTitle">Đã xong tất cả việc</strong><span id="afterAllText">Máy sẽ ${shut ? "tắt" : "ngủ"} sau <b data-after-all-count>${left}</b> giây.</span></span>
+      <button type="button" class="btn primary" data-action="after-all-cancel">Huỷ</button>
+      <button type="button" class="btn outline" data-action="after-all-now">${shut ? "Tắt máy ngay" : "Ngủ ngay"}</button>
+    </div>`;
+}
+
+function applyAfterAll(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return;
+  const wasPending = Boolean(state.afterAll && state.afterAll.pending);
+  state.afterAll = { action: snapshot.action || "none", waiting: Boolean(snapshot.waiting), pending: snapshot.pending || null };
+  clearInterval(afterAllTicker);
+  afterAllTicker = null;
+  if (state.afterAll.pending) {
+    afterAllTicker = setInterval(() => {
+      const p = state.afterAll.pending;
+      const el = document.querySelector("[data-after-all-count]");
+      if (p && el) el.textContent = String(Math.max(0, Math.ceil((p.at - Date.now()) / 1000)));
+    }, 500);
+  }
+  render({ preserveScroll: true });
+  if (state.afterAll.pending && !wasPending) document.querySelector('[data-action="after-all-cancel"]')?.focus({ preventScroll: true });
+}
+
+function initAfterAll() {
+  if (!desktop.power) return;
+  desktop.power.getAfterAll().then(applyAfterAll).catch(() => {});
+  desktop.power.onAfterAll(applyAfterAll);
+}
+
 function initDownloadBridge() {
   desktop.download?.onState?.((snapshot) => {
     syncDownloadState(snapshot);
     scheduleDownloadRender();
   });
   desktop.download?.onEvent?.((event) => {
+    if (event && event.event === "replaced") {
+      showToast(event.status === "done" ? "Đã thay bản cũ bằng bản nét hơn" : `Chưa xoá được bản cũ: ${event.message || "lỗi không rõ"}`);
+      return;
+    }
     if (!event || event.event !== "to-vault") return;
     showToast(event.status === "done" ? "Đã chuyển video vào Kho riêng" : "Chưa chuyển được vào Kho riêng · file đã lưu ở thư mục tải");
   });
@@ -2531,10 +2985,17 @@ function primeCaptureForm() {
   const capture = state.capture.queue[0];
   state.capture.toVault = Boolean(state.settings && state.settings.downloadToVault);
   state.capture.cover = !(state.settings && state.settings.coverOnDownload === false);
+  // Folder for "Lưu thẳng vào Kho riêng": the last one used in this session (never saved to disk: vault folder
+  // names are private).
+  state.capture.vaultGroup = state.capture.lastVaultGroup || "";
+  state.capture.vaultNewName = "";
   state.capture.name = capture ? String(capture.name || "") : "";
   state.capture.quality = capture ? defaultVariantKey(capture) : "";
   state.capture.error = "";
   state.capture.busy = false;
+  state.capture.dups = [];
+  state.capture.replaceOn = null;
+  if (capture) checkCaptureDuplicates();
 }
 
 function advanceCaptureQueue() {
@@ -2554,6 +3015,13 @@ function advanceCaptureQueue() {
 async function confirmCurrentCapture(start) {
   const capture = state.capture.queue[0];
   if (!capture || state.capture.busy) return;
+  const toVault = captureGoesToVault();
+  const vaultGroup = toVault && typeof captureVaultGroup === "function" ? captureVaultGroup() : "";
+  if (vaultGroup === null) {
+    state.capture.error = "Nhập tên thư mục mới trong Kho riêng.";
+    render();
+    return;
+  }
   state.capture.busy = true;
   state.capture.error = "";
   render();
@@ -2563,8 +3031,10 @@ async function confirmCurrentCapture(start) {
       captureId: capture.captureId,
       name: state.capture.name.trim() || capture.name,
       quality: state.capture.quality,
-      toVault: captureGoesToVault(),
+      toVault,
+      vaultGroup: vaultGroup || "",
       cover: Boolean(state.capture.cover),
+      replace: (() => { const info = captureDupInfo(capture); return info && info.replace ? { kind: info.m.kind, id: info.m.id } : null; })(),
       start
     });
   } catch (error) {
@@ -2574,6 +3044,7 @@ async function confirmCurrentCapture(start) {
   if (result?.ok) {
     if (result.state) syncDownloadState(result.state);
     const intoVault = Boolean(result.item && result.item.toVault);
+    if (intoVault) state.capture.lastVaultGroup = vaultGroup || "";
     showToast(intoVault ? (start ? "Đang tải · xong sẽ chuyển vào Kho riêng" : "Đã thêm · tải xong sẽ chuyển vào Kho riêng") : start ? "Đã thêm và bắt đầu tải" : "Đã thêm vào hàng đợi");
     advanceCaptureQueue();
     return;
@@ -2873,6 +3344,27 @@ function startRemote() {
 }
 
 // ---------- "Xem tiếp" (recently played, localStorage) ----------
+function renderPlayerSettings() {
+  const on = state.settings?.saveResume !== false;
+  const count = state.recent.length;
+  return `
+    <section class="card settings-card">
+      <h2 class="h2">Trình phát</h2>
+      <div class="setting-row">
+        <div class="setting-text"><span class="setting-label">Lưu vị trí xem tiếp</span><span class="setting-hint">Nhớ chỗ đang xem của ${maxRecentEntries} video gần nhất để mở lại đúng chỗ, trên máy này và Remote iPhone. Video trong Kho riêng luôn được nhớ.</span></div>
+        <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Lưu vị trí xem tiếp" data-action="toggle-save-resume"><span class="switch-knob"></span></button>
+      </div>
+      ${count ? `<button type="button" class="btn secondary" data-action="clear-recent">Xoá lịch sử xem tiếp (${count} video)</button>` : ""}
+    </section>`;
+}
+
+function clearRecentHistory() {
+  try { window.localStorage.removeItem(recentKey); } catch { /* storage unavailable */ }
+  state.recent = [];
+  showToast("Đã xoá lịch sử xem tiếp");
+  render({ preserveScroll: true });
+}
+
 function loadRecentEntries() {
   try {
     const list = JSON.parse(window.localStorage.getItem(recentKey) || "[]");
@@ -2915,6 +3407,7 @@ function rememberPlayback(video) {
     return;
   }
   if (!p.videoPath || !video) return;
+  if (state.settings?.saveResume === false) return; // "Lưu vị trí xem tiếp" is off
   const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : p.duration;
   if (!duration) return;
   const entry = {
@@ -3173,6 +3666,12 @@ function attachMainPlayer() {
       video.currentTime = 0;
       state.player.currentTime = 0;
     }
+    state.player.videoHeight = Number(video.videoHeight) || 0;
+    const resChip = document.querySelector("[data-player-res]");
+    if (resChip && !state.player.vault && state.player.videoHeight) {
+      resChip.textContent = `${state.player.videoHeight}p`;
+      resChip.hidden = false;
+    }
     if (!video.videoWidth && !video.videoHeight && !state.player.mediaError) {
       // Audio decodes but the picture does not (typically HEVC without hardware support).
       state.player.mediaError = describeMissingVideoTrack();
@@ -3199,9 +3698,8 @@ function attachMainPlayer() {
     syncState();
     showPlayerControls();
     if (!isCurrentSource() || playerScrubbing) return;
-    // Folder playlists continue with the next file.
-    const index = currentFolderVideoIndex();
-    if (index >= 0 && index < state.folder.videos.length - 1) openFolderVideo(index + 1);
+    // Lists (library folder, Kho folder) continue with the next video after the "Tiếp theo" countdown.
+    startNextUp();
   };
   video.onerror = () => {
     if (!isCurrentSource() || !video.error) return;
@@ -3592,6 +4090,17 @@ function loadPlayerPrefs() {
     const lastVolume = Number(prefs.lastVolume);
     if (Number.isFinite(lastVolume) && lastVolume > 0) state.player.lastVolume = Math.min(1, lastVolume);
     state.player.muted = Boolean(prefs.muted);
+    if (typeof prefs.theater === "boolean") state.player.theater = prefs.theater;
+    if (typeof prefs.subtitleOn === "boolean") state.player.subtitleOn = prefs.subtitleOn;
+    if (typeof prefs.panelOpen === "boolean") state.player.panelOpen = prefs.panelOpen;
+    if (typeof prefs.autoNext === "boolean") state.player.autoNext = prefs.autoNext;
+    const st = prefs.style && typeof prefs.style === "object" ? prefs.style : {};
+    const size = Number(st.fontSize);
+    if (Number.isFinite(size)) state.player.style.fontSize = Math.min(40, Math.max(14, Math.round(size)));
+    const bottom = Number(st.bottom);
+    if (Number.isFinite(bottom)) state.player.style.bottom = Math.min(150, Math.max(24, Math.round(bottom)));
+    if (typeof st.background === "boolean") state.player.style.background = st.background;
+    if (typeof st.outline === "boolean") state.player.style.outline = st.outline;
   } catch {
     // Preferences are a convenience; defaults are fine.
   }
@@ -3602,7 +4111,12 @@ function savePlayerPrefs() {
     window.localStorage.setItem(playerPrefsKey, JSON.stringify({
       volume: state.player.volume,
       lastVolume: state.player.lastVolume,
-      muted: state.player.muted
+      muted: state.player.muted,
+      theater: state.player.theater,
+      subtitleOn: state.player.subtitleOn,
+      panelOpen: state.player.panelOpen !== false,
+      autoNext: state.player.autoNext !== false,
+      style: { ...state.player.style }
     }));
   } catch {
     // Storage may be unavailable.
@@ -3854,11 +4368,23 @@ function suspendMainPlayerForNavigation() {
   }
 }
 
+function togglePlayerPanel() {
+  if (state.screen !== "player" || getFullscreenElement()) return;
+  if (playerIsNarrow()) {
+    state.player.panelDrawer = !state.player.panelDrawer; // narrow window: a drawer for now, the saved choice is untouched
+  } else {
+    state.player.panelOpen = state.player.panelOpen === false;
+    savePlayerPrefs();
+  }
+  render();
+}
+
 function toggleTheaterMode() {
   if (state.screen !== "player" || !state.player.videoUrl) return;
   // Theater is the layout underneath fullscreen; change it after leaving fullscreen.
   if (getFullscreenElement()) return;
   state.player.theater = !state.player.theater;
+  savePlayerPrefs(); // remembered for the next video, from the library or Kho riêng, and the next launch
   render();
   showPlayerControls();
 }
@@ -4475,6 +5001,7 @@ async function bootstrap() {
   state.intro = shouldShowIntro();
   loadPlayerPrefs();
   initDownloadBridge();
+  initAfterAll();
   initCaptureBridge();
   initSettingsBridge();
   initAirPlayPairingBridge();

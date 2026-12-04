@@ -300,6 +300,14 @@ class AirplayServer extends EventEmitter {
         if (remote) remote.on('changed', (data) => this.broadcastEvent('vault_changed', data || {}));
     }
 
+    setPrefsSource(fn) { this.prefsSource = typeof fn === 'function' ? fn : null; }
+
+    prefs() {
+        try { return (this.prefsSource && this.prefsSource()) || {}; } catch { return {}; }
+    }
+
+    notifyPrefs() { this.broadcastEvent('prefs_changed', this.prefs()); }
+
     setFolder(folderData) {
         this.currentFolder = folderData;
         this.broadcastEvent('folder_changed', { path: folderData.path });
@@ -310,7 +318,8 @@ class AirplayServer extends EventEmitter {
         const addresses = await lanAddresses().catch(() => [{ address: this.getLocalIpAddress(), name: '', virtual: false }]);
         const ip = addresses[0].address;
         const baseUrl = `http://${ip}:${this.port}`;
-        const pairingUrl = `${baseUrl}/?token=${this.qrToken}`;
+        // n = PC name, so visubly.duytheegg.xyz/remote can label the saved PC (the LAN server ignores it).
+        const pairingUrl = `${baseUrl}/?token=${this.qrToken}&n=${encodeURIComponent(os.hostname().slice(0, 40))}`;
         
         let qrDataUrl = '';
         try {
@@ -868,7 +877,7 @@ button:disabled { opacity:.6; }
         } catch {
             return res.status(500).send('ViSUBLY Remote page is missing.');
         }
-        const boot = JSON.stringify({ token: String(token), pc: os.hostname() }).replace(/</g, '\\u003c');
+        const boot = JSON.stringify({ token: String(token), pc: os.hostname(), saveResume: this.prefs().saveResume !== false }).replace(/</g, '\\u003c');
         res.type('html').send(html.replace('"__VISUBLY_BOOT__"', () => boot));
     }
 }

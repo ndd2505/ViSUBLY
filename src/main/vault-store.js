@@ -606,7 +606,9 @@ class Vault {
       tenBit: Boolean(meta.tenBit),
       media: meta.media || null,
       encode: meta.encode || null,
-      source: meta.source ? { size: meta.source.size || 0, videoCodec: meta.source.videoCodec || "" } : null
+      source: meta.source ? { size: meta.source.size || 0, videoCodec: meta.source.videoCodec || "" } : null,
+      // Hashed page / media keys of a download (download-dups.js): duplicate check in the download dialog.
+      srcKeys: meta.srcKeys && typeof meta.srcKeys === "object" ? { page: String(meta.srcKeys.page || ""), media: String(meta.srcKeys.media || "") } : null
     };
   }
 

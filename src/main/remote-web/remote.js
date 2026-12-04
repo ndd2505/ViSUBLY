@@ -4,6 +4,8 @@
   var BOOT = window.__VISUBLY__ || {};
   var TOKEN = String(BOOT.token || '');
   var PC = String(BOOT.pc || 'máy tính');
+  // PC setting "Lưu vị trí xem tiếp" (ordinary videos only; Kho riêng always keeps its position on the PC).
+  var SAVE_RESUME = BOOT.saveResume !== false;
   try { localStorage.setItem('visubly_device_token', TOKEN); } catch (e) {}
 
   function $(sel, root) { return (root || document).querySelector(sel); }
@@ -94,6 +96,7 @@
   // ---- data: one shape for library videos and vault items ---------------------------------------------
   function libThumb(v) { return '/api/thumb/' + enc(TOKEN) + '/' + enc(v.id); }
   function libResume(v) {
+    if (!SAVE_RESUME) return null;
     try { return JSON.parse(ls('vs_r:' + v.relativePath) || 'null'); } catch (e) { return null; }
   }
   function libEntry(v) {
@@ -232,7 +235,7 @@
     if (!S.videosLoaded) return '<div class="empty">Đang tải danh sách…</div>';
     if (!S.videos.length) return '<div class="empty"><strong>Chưa có video</strong>Mở ViSUBLY trên máy tính và chọn thư mục video, danh sách sẽ hiện ở đây.</div>';
     var all = entries('lib');
-    var cont = all.filter(function (e) { return e.resume; }).sort(function (a, b) { return b.resumeAt - a.resumeAt; }).slice(0, 10);
+    var cont = all.filter(function (e) { return e.resume; }).sort(function (a, b) { return b.resumeAt - a.resumeAt; }).slice(0, 3);
     var gs = groups('lib').filter(function (g) { return g.key; });
     var fresh = all.slice().sort(function (a, b) { return b.added - a.added; }).slice(0, 6);
     var html = '';
@@ -569,6 +572,7 @@
   function endGuard(dur) { return Math.min(15, dur * 0.1); }
   var lastSave = 0;
   function rememberDuration(e, d) {
+    if (!SAVE_RESUME) return;
     var r = libResume(e.raw) || {};
     r.d = Math.round(d);
     if (!r.p) r.p = 0;
@@ -588,6 +592,7 @@
     var nearEnd = Boolean(dur) && cur >= dur - endGuard(dur);
     var pos = cur >= 10 && !nearEnd ? Math.round(cur) : null;
     if (e.kind === 'lib') {
+      if (!SAVE_RESUME) return;
       if (pos) ls('vs_r:' + e.raw.relativePath, JSON.stringify({ p: pos, d: Math.round(dur), t: now }));
       else if (nearEnd) ls('vs_r:' + e.raw.relativePath, null);
     } else if (pos || nearEnd) {
@@ -597,6 +602,7 @@
   }
   function markWatched(e) {
     if (e.kind === 'lib') {
+      if (!SAVE_RESUME) return;
       ls('vs_r:' + e.raw.relativePath, null);
       ls('vs_w:' + e.raw.relativePath, '1');
     } else {
@@ -858,6 +864,7 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === 'folder_changed') fetchVideos();
       else if (msg.type === 'vault_changed') fetchVault();
+      else if (msg.type === 'prefs_changed') { SAVE_RESUME = !(msg.data && msg.data.saveResume === false); fetchVideos(); }
     };
     ws.onclose = function () { S.online = false; updateStatus(); retry(); };
   }

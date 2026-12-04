@@ -248,11 +248,24 @@ class VaultJobs extends EventEmitter {
         size: Number(file.size) || 0,
         duration: Number(file.duration) > 0 ? Number(file.duration) : 0, // for the queue's time estimate
         options: { deleteOriginal: Boolean(deleteOriginal || discardSource), discardSource: Boolean(discardSource), format, quality },
-        source: { path: file.path, subtitles: (file.subtitles || []).filter(Boolean), group: file.group || "", title: file.title || "" },
+        source: {
+          path: file.path, subtitles: (file.subtitles || []).filter(Boolean), group: file.group || "", title: file.title || "",
+          ...(file.srcKeys && typeof file.srcKeys === "object" ? { srcKeys: { page: String(file.srcKeys.page || ""), media: String(file.srcKeys.media || "") } } : {})
+        },
         ...(file.origin ? { origin: String(file.origin) } : {})
       }));
     }
     return this._add(jobs);
+  }
+
+  /** Fills in the size / duration of a job once known (a download is probed after it is queued): the queue's estimate. */
+  setJobInfo(id, { size, duration } = {}) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job) return false;
+    if (Number(size) > 0) job.size = Number(size);
+    if (Number(duration) > 0) job.duration = Number(duration);
+    this._emit(true);
+    return true;
   }
 
   /** items: [{ id, title, size }] */
@@ -751,6 +764,7 @@ class VaultJobs extends EventEmitter {
           : { container: (probe && probe.container) || "", fragmented: false, videoTag: (probe && probe.videoTag) || "", audio: audio.map((a) => a.codec) },
         addedAt: new Date(this.o.now()).toISOString(),
         group: src.group || "",
+        ...(src.srcKeys && (src.srcKeys.page || src.srcKeys.media) ? { srcKeys: src.srcKeys } : {}),
         format: encodeIt ? plan.format : "keep",
         ...(encodeIt
           ? {

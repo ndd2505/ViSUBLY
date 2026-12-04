@@ -391,6 +391,32 @@ img {
   font-size: 13px;
 }
 
+/* Thu gọn thanh bên: icon only, same order and colours; badges turn into dots.
+   Session only (state.sidebarCollapsed), so every launch starts expanded. */
+.app.is-side-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
+.side-toggle { height: 36px; margin-top: auto; font-size: 13px; }
+.side-toggle + .side-card { margin-top: 6px; }
+.side-card-dot { display: none; }
+.sidebar.is-collapsed { align-items: center; overflow-x: hidden; }
+.sidebar.is-collapsed .brand { justify-content: center; padding: 4px 0 18px; }
+.sidebar.is-collapsed .brand-word,
+.sidebar.is-collapsed .version-pill,
+.sidebar.is-collapsed .soon-badge,
+.sidebar.is-collapsed .side-card-status,
+.sidebar.is-collapsed .side-card-text,
+.sidebar.is-collapsed .nav-item > span:not([class]),
+.sidebar.is-collapsed .side-card-btn > span:not([class]) { display: none; }
+.sidebar.is-collapsed .nav { align-items: center; }
+.sidebar.is-collapsed .nav-item { position: relative; width: 48px; padding: 0; justify-content: center; }
+.sidebar.is-collapsed .nav-item.is-soon { opacity: 0.6; }
+.sidebar.is-collapsed .nav-divider { width: 32px; margin: 10px 0; }
+.sidebar.is-collapsed .nav-count,
+.sidebar.is-collapsed .up-nav-badge { position: absolute; top: 7px; right: 8px; width: 8px; height: 8px; min-width: 0; margin: 0; padding: 0; border-radius: 50%; font-size: 0; overflow: hidden; box-shadow: 0 0 0 2px var(--side); }
+.sidebar.is-collapsed .vault-nav-lock { position: absolute; right: 4px; bottom: 5px; margin: 0; padding: 2px; border-radius: 50%; background: var(--side); }
+.sidebar.is-collapsed .side-card { margin-top: 6px; padding: 0; border: 0; background: none; box-shadow: none; }
+.sidebar.is-collapsed .side-card-btn { position: relative; width: 48px; height: 44px; padding: 0; justify-content: center; }
+.sidebar.is-collapsed .side-card-dot { display: block; position: absolute; top: 6px; right: 7px; box-shadow: 0 0 0 2px var(--surface-2); }
+
 .status-dot {
   flex: 0 0 auto;
   width: 8px;
@@ -1661,6 +1687,34 @@ img {
   color: var(--muted);
   font-size: 12px;
 }
+
+/* “Tải video này?”: an earlier copy of the same video (duplicate check). */
+.capture-dup { display: flex; gap: 10px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 12px; background: var(--surface-2); font-size: 13px; line-height: 1.45; }
+.capture-dup-icon { flex: none; color: var(--warn); padding-top: 1px; }
+.capture-dup-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.capture-dup-text > strong { font-size: 14px; }
+.capture-dup-detail { color: var(--muted); overflow-wrap: anywhere; }
+.capture-dup-more { color: var(--muted); font-size: 12px; }
+.capture-dup.is-higher { border-color: var(--accent); }
+.capture-dup.is-higher .capture-dup-icon { color: var(--accent); }
+.capture-dup-low { margin: 4px 0 0; padding: 6px 10px; border-radius: 8px; background: var(--danger-soft); color: var(--text); }
+.capture-dup-low b { color: var(--danger); }
+.capture-dup-replace { display: flex; gap: 10px; align-items: flex-start; margin-top: 6px; cursor: pointer; }
+.capture-dup-replace input { margin-top: 3px; accent-color: var(--accent); }
+.capture-dup-replace > span { display: flex; flex-direction: column; gap: 2px; }
+.capture-dup-replace > span > span { color: var(--muted); font-size: 12px; }
+
+/* Folder for a download into the vault (shown while the vault switch is on). */
+.capture-folder { display: flex; flex-basis: 100%; flex-direction: column; gap: 8px; padding: 10px 0 2px 28px; border-top: 1px solid var(--line); font-size: 13px; }
+.capture-folder-row { display: flex; align-items: center; gap: 10px; }
+.capture-folder-row > span { flex: none; font-weight: 600; }
+.capture-folder-row select { flex: 1 1 auto; min-width: 0; }
+.capture-folder-note { color: var(--muted); font-size: 12px; }
+/* Tiến trình: total time next to “Hàng đợi”; one-shot buttons while their action runs. */
+.vault-qtotal { margin-left: 10px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.vault-qtotal:empty { display: none; }
+.vault-plain-left.is-busy .spinner { width: 14px; height: 14px; }
+[data-vault].is-busy { cursor: progress; opacity: 0.7; }
 
 /* “Gắn ảnh bìa”: shown under the vault switch only while it is on. */
 .capture-vault { flex-wrap: wrap; }
@@ -4314,3 +4368,132 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ---------- Trình phát (bản vẽ tổng, trang Trình phát): header 56 px, video lấp đầy, bảng bên có tab ---------- */
+.player-screen { padding: 0; gap: 0; overflow: hidden; }
+.player-screen > .player-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; height: 100%; min-height: 0; }
+.player-screen > .player-layout.has-side { grid-template-columns: minmax(0, 1fr) clamp(300px, 24vw, 380px); }
+.player-main { display: grid; min-width: 0; min-height: 0; background: var(--stage); }
+.player-main .player-stage { height: 100%; gap: 0; }
+.player-main .player-frame { min-height: 0; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
+.player-main .player-stage:not(.is-overlay) .player-console { border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: 10px 20px; }
+.player-screen.is-theater .pv-head { display: none; }
+.player-layout.theater .player-main { height: 100%; min-height: 0; overflow: hidden; background: transparent; }
+
+.pv-head { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.pv-crumbs { display: flex; align-items: center; gap: 8px; flex: 1 1 320px; min-width: 0; color: var(--muted); }
+.pv-crumb { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.pv-crumb-link { display: inline-flex; align-items: center; gap: 6px; margin-left: -6px; padding: 4px 6px; border: 0; border-radius: 8px; background: none; color: var(--muted); font: inherit; font-weight: 500; cursor: pointer; }
+.pv-crumb-link:hover { background: var(--hover); color: var(--text); }
+.pv-sep { color: var(--muted); opacity: 0.5; }
+.pv-title { min-width: 0; overflow: hidden; color: var(--text); font-size: 15px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.pv-chip { flex: none; padding: 3px 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.pv-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.pv-actions .btn { height: 36px; }
+.pv-actions .btn.icon { width: 36px; }
+.pv-back { height: 36px; border-color: var(--accent); color: var(--accent); }
+.pv-status { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 999px; background: rgba(127, 224, 192, 0.12); color: var(--mint); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.pv-panel-btn.is-on { border-color: var(--accent); color: var(--accent); }
+
+.pv-side { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--line); background: var(--side); }
+.pv-folder { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.pv-folder-cover .vault-mosaic { width: 76px; height: 76px; border-radius: 10px; }
+.pv-folder-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.pv-folder-text strong { overflow: hidden; font-family: var(--font-display); font-size: 20px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.pv-tabs { display: flex; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.pv-tab { flex: 1 1 0; min-width: 0; height: 34px; padding: 0 8px; overflow: hidden; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.pv-tab:hover { background: var(--hover); color: var(--text); }
+.pv-tab[aria-selected="true"] { background: var(--surface-2); color: var(--text); }
+.pv-side-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: auto; }
+.pv-side-body.is-cues { overflow: hidden; }
+.pv-list-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px 6px; }
+.pv-check { display: flex; align-items: center; gap: 8px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+.pv-check input { accent-color: var(--fill); }
+.pv-list { display: flex; flex-direction: column; gap: 4px; padding: 4px 8px 12px; }
+.pv-row { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 10px; align-items: center; padding: 6px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.pv-row:hover { background: var(--hover); }
+.pv-row.is-now { border-color: var(--select-border); background: var(--accent-soft); cursor: default; }
+.pv-thumb { position: relative; display: grid; place-items: center; width: 112px; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px; background: var(--thumb); color: var(--muted); }
+.pv-thumb .vault-thumb-img, .pv-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.pv-len { position: absolute; right: 4px; bottom: 4px; padding: 1px 4px; border-radius: 4px; background: rgba(8, 7, 11, 0.8); color: #f7f3ec; font-size: 10px; }
+.pv-row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pv-row-text strong { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.pv-row-meta { color: var(--muted); font-size: 12px; }
+.pv-row.is-now .pv-row-meta { color: var(--text); font-weight: 600; }
+.pv-bar { display: block; height: 3px; overflow: hidden; border-radius: 2px; background: var(--track); }
+.pv-bar > span { display: block; height: 100%; background: var(--mint); }
+.pv-row.is-now .pv-bar > span { background: var(--fill); }
+.pv-more { display: flex; justify-content: space-between; gap: 10px; margin: auto 16px 14px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; background: transparent; color: var(--muted); font: inherit; text-align: left; cursor: pointer; }
+.pv-more:hover { border-color: var(--muted); color: var(--text); }
+.pv-side .player-transcript.pv-cues { flex: 1 1 auto; max-height: none; min-height: 0; gap: 2px; padding: 10px 8px; border: 0; border-radius: 0; background: none; }
+.pv-side .transcript-line { gap: 2px; padding: 8px 10px; border-radius: 8px; background: transparent; }
+.pv-side .transcript-line:hover { border-color: transparent; background: var(--hover); }
+.pv-style { display: flex; flex-direction: column; gap: 14px; padding: 16px; }
+.pv-style-inline { display: flex; flex: none; flex-direction: column; gap: 10px; padding: 12px 16px 16px; border-top: 1px solid var(--line); }
+.pv-style-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pv-style-range { display: flex; flex-direction: column; gap: 6px; }
+.pv-style-range > span { display: flex; justify-content: space-between; gap: 8px; }
+.pv-style-range input { width: 100%; accent-color: var(--fill); }
+.pv-info { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 14px 16px; }
+.pv-info > div { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.pv-info dt, .pv-info dd { margin: 0; }
+.pv-info dd { text-align: right; }
+.pv-info-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 0 16px 16px; }
+
+/* "Tiếp theo": drawn over the picture, so a solid background only (no backdrop-filter: it would switch RTX VSR off). */
+.pv-next { position: absolute; right: 16px; bottom: 16px; z-index: 4; display: flex; flex-direction: column; gap: 6px; width: min(320px, calc(100% - 32px)); padding: 12px; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 12px; background: #131017; color: #f7f3ec; }
+.player-stage.is-overlay .pv-next { bottom: 96px; }
+.pv-next-eyebrow { color: #d7ff61; font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }
+.pv-next strong { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.pv-next-actions { display: flex; gap: 6px; }
+
+/* Kho riêng after "Về Kho riêng": the card you came from. */
+.vault-badge.is-now { background: var(--accent); color: var(--on-accent); }
+.vault-card.is-revealed .vault-thumb { animation: vault-reveal 1.2s ease-out 2; }
+@keyframes vault-reveal { 0% { box-shadow: 0 0 0 0 var(--accent); } 70% { box-shadow: 0 0 0 10px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) { .vault-card.is-revealed .vault-thumb { animation: none; } }
+.vault-now-pill { align-self: center; display: inline-flex; align-items: center; gap: 10px; max-width: 100%; min-height: 36px; margin-bottom: 4px; padding: 0 14px; border: 1px solid var(--select-border); border-radius: 999px; background: var(--surface-2); color: var(--text); font: inherit; cursor: pointer; }
+.vault-now-pill > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-now-pill strong { flex: none; color: var(--accent); }
+
+/* "Khi xong tất cả": select on Tải xuống / Tiến trình, countdown bar at the bottom right. */
+.vault-run-opts { display: flex; flex-wrap: wrap; gap: 12px; }
+.vault-run-opts > .vault-awake-card { flex: 2 1 380px; }
+.vault-run-opts > .after-all-card { flex: 1 1 300px; }
+.after-all-select { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.after-all-select select { height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--input-bg); color: var(--text); font: inherit; font-weight: 500; }
+.after-all-select.is-set select { border-color: var(--select-border); color: var(--accent); }
+.after-all-banner { position: fixed; right: 24px; bottom: 24px; z-index: 60; display: flex; align-items: center; gap: 12px; max-width: min(560px, calc(100vw - 48px)); padding: 14px 16px; border: 1px solid var(--select-border); border-radius: 14px; background: var(--surface); box-shadow: var(--modal-shadow); color: var(--text); }
+.after-all-icon { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); }
+.after-all-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-right: 6px; }
+.after-all-text b { font-family: var(--font-mono); }
+
+/* Kho riêng: bulk actions for ticked videos float at the bottom of the screen (sticky inside the scrolling screen). */
+.vault-selbar { position: sticky; bottom: 16px; z-index: 6; align-self: center; flex-wrap: nowrap; max-width: 100%; margin-top: auto; padding: 8px 10px 8px 16px; border: 1px solid var(--select-border); border-radius: 14px; background: var(--surface); box-shadow: var(--modal-shadow); animation: vault-selbar-in 0.18s ease-out; }
+@keyframes vault-selbar-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .vault-selbar { animation: none; } }
+
+/* Trình phát follows the window size (app minimum 1080×720): one-row header that sheds labels, side panel as a drawer when narrow. */
+.pv-head { flex-wrap: nowrap; container: pv-head / inline-size; }
+.pv-crumbs { flex: 1 1 auto; }
+.pv-actions { flex: none; flex-wrap: nowrap; }
+@container pv-head (max-width: 980px) {
+  .pv-actions .btn:not(.pv-back) > span, .pv-status { display: none; }
+  .pv-actions .btn:not(.icon):not(.pv-back) { width: 36px; padding: 0; justify-content: center; }
+  .pv-chip { display: none; }
+}
+@container pv-head (max-width: 760px) {
+  .pv-crumb, .pv-crumbs > .pv-sep:not(:last-of-type) { display: none; }
+  .pv-crumb-link > span, .pv-back > span { display: none; }
+  .pv-back { width: 36px; padding: 0; justify-content: center; }
+}
+.player-screen > .player-layout.is-narrow { position: relative; }
+.player-screen > .player-layout.is-narrow.has-side { grid-template-columns: minmax(0, 1fr); }
+.player-layout.is-narrow .pv-side { position: absolute; top: 0; right: 0; bottom: 0; z-index: 8; width: min(360px, 88%); box-shadow: var(--modal-shadow); animation: pv-drawer-in 0.16s ease-out; }
+@keyframes pv-drawer-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .player-layout.is-narrow .pv-side { animation: none; } }
+.pv-actions .btn { min-height: 36px; }
+
+/* Kho riêng: an open folder's row stays at the top while scrolling through it (each folder only inside its own box). */
+.vault-sec.is-open > .vault-srow { position: sticky; top: -28px; /* .screen padding-top: stick to the very edge */ z-index: 4; border-radius: 15px 15px 0 0; background: var(--surface); }
+.vault-sec.is-open > .vault-srow.is-stuck { border-radius: 0 0 12px 12px; border-bottom: 1px solid var(--line); box-shadow: 0 12px 18px -14px rgba(0, 0, 0, 0.6); }

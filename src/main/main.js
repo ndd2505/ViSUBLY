@@ -11,6 +11,8 @@ const { resolveFfmpegPath, resolveFfprobePath, resolveUpscalerPath } = require("
 const { setupUpscale } = require("./upscale-ipc");
 const { setupVault, SCHEME: VAULT_SCHEME, SCHEME_PRIVILEGES: VAULT_SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings } = require("./vault-ipc");
 const { isVaultFolderSync } = require("./vault-store");
+const dups = require("./download-dups");
+const { createAfterAll, powerCommand } = require("./after-all");
 
 // Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
 // before the app is ready; "stream" lets <video> request byte ranges (seeking).
@@ -27,6 +29,7 @@ let downloadPowerBlockerId = null;
 const downloadBusyStatuses = new Set(["queued", "active", "preparing", "muxing"]);
 let airplayPowerBlockerStopTimer = null;
 let appQuitting = false;
+let afterAll = null; // "Khi xong tất cả" (after-all.js), created once the queues exist
 
 // Runtime data root: VISUBLY_RUNTIME_DIR > packaged userData (%APPDATA%\Visubly Studio) > <projectRoot>/.runtime (dev).
 const runtimeRoot = path.resolve(
@@ -86,6 +89,7 @@ const defaultSettings = Object.freeze({
   notifyOnComplete: true,
   // "Giữ máy chạy tới khi xong": no system sleep while downloads or vault jobs run (screen may turn off / lock).
   keepAwakeUntilDone: true,
+  saveResume: true, // "Lưu vị trí xem tiếp" for ordinary videos (PC + iPhone); Kho riêng always keeps its own
   // Last choice of the capture dialog's “Gắn ảnh bìa” box (shown only with “Lưu thẳng vào Kho riêng”): MP4 downloads
   // into the vault get the page image the Chrome extension sends as cover art, else a representative frame.
   coverOnDownload: true,
@@ -520,11 +524,54 @@ const vaultApi = gotSingleInstanceLock
       log: logMain,
       notificationIcon: notificationIconPath,
       otherProgressActive: () => Boolean(upscale && upscale.isBusy()),
+      onJobsActivity: () => { if (afterAll) afterAll.check(); },
       onDownloadImport: (downloadId, info) => onVaultDownloadUpdate(downloadId, info)
     })
   : null;
 // The vault on the iPhone Remote (only while it is open on the PC; see vault-remote.js).
 if (vaultApi) airplayServer.setVaultRemote(vaultApi.remote);
+// "Khi xong tất cả": sleep / shut down once downloads, Kho riêng jobs and upscales are all done (session only).
+afterAll = createAfterAll({
+  isBusy: () => downloadQueue.items.some((item) => downloadBusyStatuses.has(item.status))
+    || Boolean(vaultApi && vaultApi.isBusy())
+    || Boolean(upscale && upscale.isBusy()),
+  run: runAfterAllAction,
+  notify: (snapshot) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("power:afterAll", snapshot);
+    if (snapshot.pending && (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused()) && Notification.isSupported()) {
+      const n = new Notification({
+        title: "ViSUBLY đã xong tất cả việc",
+        body: `Máy sẽ ${snapshot.pending.action === "shutdown" ? "tắt" : "ngủ"} sau 60 giây. Mở ViSUBLY để huỷ.`
+      });
+      n.on("click", () => { if (mainWindow && !mainWindow.isDestroyed()) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } });
+      n.show();
+    }
+  }
+});
+
+function runAfterAllAction(action) {
+  const dryRun = process.env.VISUBLY_POWER_DRYRUN;
+  if (dryRun) {
+    try { fs.appendFileSync(dryRun, `${new Date().toISOString()} ${action}
+`); } catch {}
+    return;
+  }
+  const cmd = powerCommand(action);
+  if (!cmd) return;
+  try {
+    const child = spawn(cmd.file, cmd.args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", () => {});
+    child.unref();
+  } catch {}
+}
+
+ipcMain.handle("power:getAfterAll", () => afterAll.get());
+ipcMain.handle("power:setAfterAll", (_event, action) => afterAll.set(String(action || "none")));
+ipcMain.handle("power:cancelAfterAll", () => afterAll.cancel());
+ipcMain.handle("power:runAfterAllNow", () => afterAll.runNow());
+
+// Settings the iPhone Remote page follows (read when it loads; pushed live on change).
+airplayServer.setPrefsSource(() => ({ saveResume: settings.saveResume !== false }));
 
 /** Folders the vault may never live in (or under): Windows, Program Files, ViSUBLY's own install / data. */
 function vaultProtectedDirs() {
@@ -583,6 +630,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  if (afterAll) afterAll.dispose();
   setGpuLoadWatch(false);
   if (upscale) upscale.shutdown();
   if (vaultApi) vaultApi.shutdown();
@@ -620,6 +668,7 @@ ipcMain.handle("settings:update", async (_event, partial = {}) => {
   const { vaultDir, vaultKnownDirs, ...rest } = partial && typeof partial === "object" ? partial : {};
   const result = await updateSettings(rest);
   if ("keepAwakeUntilDone" in rest) updateDownloadKeepAwake();
+  if ("saveResume" in rest) airplayServer.notifyPrefs();
   return result;
 });
 
@@ -638,6 +687,18 @@ ipcMain.handle("app:getInfo", () => appInfo());
 
 // --- Browser capture API ---
 ipcMain.handle("capture:confirm", async (_event, payload = {}) => confirmCapture(payload));
+
+// Earlier copies of the video in the dialog (downloads, files in the download folder, the vault): see download-dups.js.
+ipcMain.handle("capture:duplicates", async (_event, payload = {}) => {
+  const capture = pendingCaptures.get(String(payload.captureId || ""));
+  if (!capture) return { ok: false, matches: [] };
+  try {
+    return { ok: true, matches: await findDownloadDuplicates(capture, String(payload.name || capture.name || "")) };
+  } catch (error) {
+    logMain("warn", `Duplicate check failed: ${error.message}`);
+    return { ok: false, matches: [] };
+  }
+});
 
 ipcMain.handle("capture:dismiss", (_event, captureId) => {
   const removed = pendingCaptures.delete(String(captureId || ""));
@@ -1610,7 +1671,10 @@ function finishDownloadSuccess(item, { afterCover = false } = {}) {
   markDownloadDone(item);
   if (!afterCover) appendDownloadLog(item, "Download completed.");
   if (item.toVault) handOffToVault(item);
-  else notifyDownloadFinished(item, true);
+  else {
+    notifyDownloadFinished(item, true);
+    if (item.replaces) finishReplacing(item);
+  }
   if (afterCover) {
     item.updatedAt = new Date().toISOString();
     persistAndBroadcastDownloadState();
@@ -1808,7 +1872,7 @@ function handOffToVault(item) {
   }
   item.vault = { state: "handing-off", jobId: "", error: "" };
   try {
-    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, downloadId: item.id });
+    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, group: item.toVault.group || "", srcKeys: item.srcKeys || null, downloadId: item.id });
     if (item.vault && item.vault.state === "handing-off") item.vault.state = "queued"; // the callback may have run already
     if (item.vault) item.vault.jobId = jobId;
     appendDownloadLog(item, "Handed over to the vault.");
@@ -1821,6 +1885,7 @@ function handOffToVault(item) {
 function onVaultDownloadUpdate(downloadId, info = {}) {
   const item = downloadQueue.items.find((entry) => entry.id === downloadId);
   if (info.status === "done") {
+    if (item && item.replaces) finishReplacing(item);
     if (item) {
       downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== downloadId);
       if (item.logPath) fs.promises.rm(item.logPath, { force: true }).catch(() => {});
@@ -1830,6 +1895,14 @@ function onVaultDownloadUpdate(downloadId, info = {}) {
     return;
   }
   if (info.status === "error" || info.status === "cancelled") {
+    if (item && item.replacedBy) {
+      // Dropped for a better copy (see startReplacing): the staged file and the row go, nothing moves out.
+      if (item.output) removeFileWithRetry(item.output);
+      if (item.logPath) fs.promises.rm(item.logPath, { force: true }).catch(() => {});
+      downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== item.id);
+      persistAndBroadcastDownloadState({ immediate: true });
+      return;
+    }
     const message = info.status === "cancelled" ? "Đã huỷ việc chuyển vào Kho riêng." : info.error || "Không chuyển được vào Kho riêng.";
     if (item) vaultHandOffFailed(item, message);
     else moveOutOfVaultStaging(info.path, info.title).catch(() => {});
@@ -1839,6 +1912,150 @@ function onVaultDownloadUpdate(downloadId, info = {}) {
   if (item && info.status) {
     item.vault = { state: info.status, jobId: info.jobId || (item.vault && item.vault.jobId) || "", error: "" };
     persistAndBroadcastDownloadState({ deferred: true });
+  }
+}
+
+// ---- duplicate downloads (download-dups.js) ---------------------------------------------------------------------
+// The dialog asks for matches (capture:duplicates) and may send replace: { kind, id } with the confirm. An older copy
+// that is still downloading / waiting to go into the vault is dropped at once (the user picked the better one); a
+// finished copy is removed only after the new one is safely stored: files go to the Recycle Bin, vault items are
+// deleted from the vault.
+
+function captureSrcKeys(capture) {
+  return dups.urlKeys({ pageUrl: capture.pageUrl, url: capture.url });
+}
+
+const heightCache = new Map(); // "path|mtime" -> height
+function probeVideoHeight(file) {
+  let key = "";
+  try {
+    key = `${file}|${fs.statSync(file).mtimeMs}`;
+  } catch {
+    return Promise.resolve(0);
+  }
+  if (heightCache.has(key)) return Promise.resolve(heightCache.get(key));
+  const ffprobe = resolveFfprobePath();
+  if (!ffprobe) return Promise.resolve(0);
+  return new Promise((resolve) => {
+    let out = "";
+    const child = spawn(ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0", file], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 5000);
+    child.stdout.on("data", (d) => { out += d; });
+    child.on("error", () => { clearTimeout(timer); resolve(0); });
+    child.on("close", () => {
+      clearTimeout(timer);
+      const height = Number.parseInt(out, 10) || 0;
+      if (heightCache.size > 200) heightCache.clear();
+      heightCache.set(key, height);
+      resolve(height);
+    });
+  });
+}
+
+const DUP_VIDEO_EXTS = [".mp4", ".mkv", ".ts", ".webm", ".m4v", ".mov"];
+
+/** Matches for a capture, strongest first (at most 3): { kind, id, name, height, state, at, group, reasons, strength }. */
+async function findDownloadDuplicates(capture, name) {
+  const probe = { ...captureSrcKeys(capture), name: dups.usableName(name, capture.host) };
+  const out = [];
+  const outputs = new Set();
+  for (const item of downloadQueue.items) {
+    if (item.replacedBy) continue;
+    if (item.output) outputs.add(path.resolve(item.output).toLowerCase());
+    if (item.status === "failed" || item.status === "canceled") continue;
+    const keys = item.srcKeys || dups.urlKeys({ pageUrl: item.pageUrl, url: item.url });
+    const m = dups.compare(probe, { ...keys, name: dups.usableName(item.name, item.host) });
+    if (!m) continue;
+    const state = item.status !== "done" ? "active" : vaultHandoffPending(item) ? "vault-pending" : "done";
+    const exists = Boolean(item.output) && fs.existsSync(item.output);
+    if (state === "done" && !exists) continue; // the file is gone: nothing to warn about
+    // item.quality defaults to 1080 when the source has no variants: only trust it when there were some.
+    let height = dups.heightOf(item.selectedQuality) || (item.variants && item.variants.length ? dups.heightOf(item.quality) : 0);
+    if (exists && item.status === "done") height = (await probeVideoHeight(item.output)) || height;
+    out.push({ kind: "download", id: item.id, name: item.name, height, state, toVault: Boolean(item.toVault), at: item.finishedAt || item.createdAt || "", group: (item.toVault && item.toVault.group) || "", ...m });
+  }
+  // A file with the same name in the download folder whose row was cleared from "Tải xuống".
+  if (probe.name && settings.downloadDir) {
+    const stem = safeOutputStem(name);
+    for (const ext of DUP_VIDEO_EXTS) {
+      const file = path.join(settings.downloadDir, `${stem}${ext}`);
+      if (outputs.has(path.resolve(file).toLowerCase()) || !fs.existsSync(file)) continue;
+      let at = "";
+      try { at = fs.statSync(file).mtime.toISOString(); } catch {}
+      out.push({ kind: "file", id: file, name: path.basename(file), height: await probeVideoHeight(file), state: "file", at, group: "", reasons: ["name"], strength: "weak" });
+    }
+  }
+  if (vaultApi && typeof vaultApi.findDuplicates === "function") {
+    const found = await vaultApi.findDuplicates(probe).catch(() => null);
+    for (const v of found || []) out.push({ kind: "vault", state: "in-vault", ...v });
+  }
+  return dups.sortMatches(out).slice(0, 3);
+}
+
+/** Right after confirming: an older copy still in progress is dropped now. */
+function startReplacing(item) {
+  const rep = item.replaces;
+  if (!rep || rep.kind !== "download") return;
+  const old = getDownloadItem(rep.id);
+  if (!old || old.id === item.id) return;
+  if (old.status !== "done" || vaultHandoffPending(old)) dropReplacedDownload(old, item);
+}
+
+function dropReplacedDownload(old, by) {
+  appendDownloadLog(by, "Replaces an older copy that was still in progress; it was dropped.");
+  old.replacedBy = by.id;
+  if (vaultHandoffPending(old)) {
+    // Waiting / running in the vault queue: cancel the job; onVaultDownloadUpdate deletes the staged file and the row.
+    const jobId = old.vault && old.vault.jobId;
+    if (jobId && vaultApi && typeof vaultApi.cancelDownloadJob === "function" && vaultApi.cancelDownloadJob(jobId)) return;
+    if (old.output) removeFileWithRetry(old.output);
+  } else {
+    // Still downloading or queued: the same as Huỷ then Xoá in "Tải xuống".
+    old.cancelRequested = true;
+    old.status = "canceled";
+    old.phase = "canceled";
+    const child = downloadQueue.processes.get(old.id);
+    if (child) killProcessTree(child);
+    downloadQueue.activeIds.delete(old.id);
+    downloadQueue.processes.delete(old.id);
+    removePartialOutput(old);
+  }
+  downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== old.id);
+  persistAndBroadcastDownloadState({ immediate: true });
+  pumpDownloadQueue();
+}
+
+/** The new copy is stored (download folder, or in the vault): remove the older one. */
+async function finishReplacing(item) {
+  const rep = item.replaces;
+  item.replaces = null;
+  if (!rep) return;
+  try {
+    if (rep.kind === "download") {
+      const old = getDownloadItem(rep.id);
+      if (!old) return;
+      if (old.status !== "done" || vaultHandoffPending(old)) {
+        dropReplacedDownload(old, item);
+        return;
+      }
+      if (old.output && fs.existsSync(old.output)) {
+        // A copy left in the vault's staging folder is unencrypted: delete it for good rather than keep it in the bin.
+        if (/[\\/]\.incoming[\\/]/.test(old.output)) await fs.promises.rm(old.output, { force: true });
+        else await shell.trashItem(old.output);
+      }
+      downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== old.id);
+      persistAndBroadcastDownloadState({ immediate: true });
+    } else if (rep.kind === "file") {
+      if (fs.existsSync(rep.id)) await shell.trashItem(rep.id);
+    } else if (rep.kind === "vault") {
+      if (!vaultApi || typeof vaultApi.removeReplacedItem !== "function") throw new Error("Kho riêng không dùng được.");
+      await vaultApi.removeReplacedItem(rep.id);
+    }
+    broadcastDownloadEvent({ event: "replaced", status: "done", kind: rep.kind });
+  } catch (error) {
+    logMain("warn", `Could not remove the older copy of a download (${rep.kind}): ${error.message}`);
+    const locked = error && error.code === "locked";
+    broadcastDownloadEvent({ event: "replaced", status: "failed", kind: rep.kind, message: locked ? "Kho riêng đang khoá nên chưa xoá được bản cũ." : error.message });
   }
 }
 
@@ -2028,8 +2245,13 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     pageUrl: String(raw.pageUrl || overrides.pageUrl || ""),
     pageImage: String(raw.pageImage || overrides.pageImage || "").slice(0, 2048),
     // "Lưu thẳng vào Kho riêng": vault format/quality chosen at confirm time; vault = hand-off state
-    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || ""), cover: Boolean(raw.toVault.cover) } : null,
+    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || ""), cover: Boolean(raw.toVault.cover), group: String(raw.toVault.group || "").slice(0, 200) } : null,
     vault: raw.vault && typeof raw.vault === "object" ? { state: String(raw.vault.state || ""), jobId: String(raw.vault.jobId || ""), error: String(raw.vault.error || "") } : null,
+    // Duplicate detection (download-dups.js): hashed page / media keys of the capture; replaces = the older copy this
+    // download takes the place of once it is safely stored; replacedBy = this row is being dropped for a better copy.
+    srcKeys: raw.srcKeys && typeof raw.srcKeys === "object" ? { page: String(raw.srcKeys.page || ""), media: String(raw.srcKeys.media || "") } : null,
+    replaces: raw.replaces && typeof raw.replaces === "object" && raw.replaces.kind ? { kind: String(raw.replaces.kind), id: String(raw.replaces.id || ""), name: String(raw.replaces.name || ""), height: Number(raw.replaces.height) || 0 } : null,
+    replacedBy: String(raw.replacedBy || ""),
     fileSize: Number(raw.fileSize || 0) || 0,
     finishedAt: raw.finishedAt || "",
     createdAt: raw.createdAt || now,
@@ -2183,6 +2405,7 @@ function updateDownloadKeepAwake() {
 
 function broadcastDownloadState() {
   updateDownloadKeepAwake();
+  if (afterAll) afterAll.check();
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send("download:state", downloadSnapshot());
 }
@@ -2460,6 +2683,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   next.segmentWorkers = clampInt(input.segmentWorkers, 1, 32, next.segmentWorkers);
   if (typeof input.notifyOnComplete === "boolean") next.notifyOnComplete = input.notifyOnComplete;
   if (typeof input.keepAwakeUntilDone === "boolean") next.keepAwakeUntilDone = input.keepAwakeUntilDone;
+  if (typeof input.saveResume === "boolean") next.saveResume = input.saveResume;
   if (typeof input.coverOnDownload === "boolean") next.coverOnDownload = input.coverOnDownload;
   if (typeof input.captureBridgeEnabled === "boolean") next.captureBridgeEnabled = input.captureBridgeEnabled;
   next.captureBridgePort = clampInt(input.captureBridgePort, 1024, 65535, next.captureBridgePort);
@@ -2883,7 +3107,8 @@ async function confirmCapture(payload = {}) {
       if (!vaultApi) throw new Error("Kho riêng không dùng được trên máy này.");
       // Hidden folder inside the vault, named by id: no readable title on disk while it downloads.
       item.output = path.join(await vaultApi.downloadStaging(), `${item.id}.mp4`);
-      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality, cover: payload.cover !== false };
+      // group: vault folder chosen in the download dialog ("" = Video lẻ).
+      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality, cover: payload.cover !== false, group: String(payload.vaultGroup || "").trim().slice(0, 200) };
     } else {
       item.output = resolveDownloadOutput({ name });
     }
@@ -2898,12 +3123,20 @@ async function confirmCapture(payload = {}) {
   item.pageUrl = capture.pageUrl || "";
   item.pageImage = capture.pageImage || "";
   item.host = capture.host || item.host;
+  item.srcKeys = captureSrcKeys(capture);
+  // "Thay bản cũ": only an older copy the check finds again now (never a path or id taken from the renderer as is).
+  if (payload.replace && typeof payload.replace === "object") {
+    const matches = await findDownloadDuplicates(capture, name).catch(() => []);
+    const match = matches.find((m) => m.kind === String(payload.replace.kind || "") && m.id === String(payload.replace.id || ""));
+    if (match) item.replaces = { kind: match.kind, id: match.id, name: match.name, height: match.height || 0 };
+  }
   appendDownloadLog(
     item,
     capture.origin === "manual" ? "Added from a pasted link." : `Captured from ${capture.pageUrl || capture.host}.`
   );
   const added = addDownloadItem(item);
   pendingCaptures.delete(captureId);
+  if (item.replaces) startReplacing(item);
   // "Thêm vào hàng đợi" passes start:false; the item then waits for the queue to run.
   if (payload.start !== false) pumpDownloadQueue();
   persistAndBroadcastDownloadState({ immediate: true });

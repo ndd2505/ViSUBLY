@@ -26,6 +26,7 @@ const captureApi = {
   onIncoming: subscribe("capture:incoming"),
   confirm: (payload) => ipcRenderer.invoke("capture:confirm", payload),
   dismiss: (captureId) => ipcRenderer.invoke("capture:dismiss", captureId),
+  duplicates: (captureId, name) => ipcRenderer.invoke("capture:duplicates", { captureId, name }),
   prepareManual: (source) => ipcRenderer.invoke("capture:prepareManual", { source }),
   createPairingCode: () => ipcRenderer.invoke("capture:createPairingCode"),
   info: () => ipcRenderer.invoke("capture:info"),
@@ -74,6 +75,14 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
   },
   fileKinds: (paths) => ipcRenderer.invoke("file:kinds", paths),
   findMatchingSubtitle: (videoPath) => ipcRenderer.invoke("media:findMatchingSubtitle", videoPath),
+  // "Khi xong tất cả" (session only): none | sleep | shutdown, with a 60 s countdown that can be cancelled.
+  power: {
+    getAfterAll: () => ipcRenderer.invoke("power:getAfterAll"),
+    setAfterAll: (action) => ipcRenderer.invoke("power:setAfterAll", action),
+    cancelAfterAll: () => ipcRenderer.invoke("power:cancelAfterAll"),
+    runAfterAllNow: () => ipcRenderer.invoke("power:runAfterAllNow"),
+    onAfterAll: subscribe("power:afterAll")
+  },
   airplay: {
     start: () => ipcRenderer.invoke("airplay:start"),
     stop: () => ipcRenderer.invoke("airplay:stop"),

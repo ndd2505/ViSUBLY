@@ -187,6 +187,7 @@ function applyVaultState(s) {
   if (!s) return;
   const prev = vs.st;
   vs.st = s;
+  vs.encryptSettling = false;
   const wasLocked = Boolean(prev && prev.status === "ready" && prev.hasLock && prev.locked);
   const isLocked = Boolean(s.status === "ready" && s.hasLock && s.locked);
   if (prev && prev.status === "ready" && s.status === "ready" && wasLocked !== isLocked) startVaultAnim(isLocked ? "lock" : "unlock");
@@ -211,11 +212,15 @@ function applyVaultState(s) {
 function applyVaultJobs(list) {
   const prev = vs.jobs;
   vs.jobs = Array.isArray(list) ? list : [];
-  const sig = (arr) => arr.map((j) => `${j.id}:${j.order}:${j.status}:${j.stage}:${j.error ? 1 : 0}:${j.warning ? 1 : 0}:${(j.encode && j.encode.encoder) || ""}:${(j.encode && j.encode.q) || ""}`).join("|");
+  const sig = (arr) => arr.map((j) => `${j.id}:${j.order}:${j.status}:${j.stage}:${j.duration || 0}:${j.size || 0}:${j.error ? 1 : 0}:${j.warning ? 1 : 0}:${(j.encode && j.encode.encoder) || ""}:${(j.encode && j.encode.q) || ""}`).join("|");
   const newlyDone = vs.jobs.some((j) => j.status === "done" && !prev.some((p) => p.id === j.id && p.status === "done"));
+  // "Mã hoá ngay" stays in its busy state from the end of the job until the vault state brings the new counts;
+  // otherwise the button comes back for a moment with the old number.
+  if (vs.jobs.some((j) => j.type === "encrypt-all" && V_FINISHED.has(j.status) && prev.some((p) => p.id === j.id && V_ACTIVE.has(p.status)))) vs.encryptSettling = true;
   if (newlyDone && vaultReady()) loadVaultItems();
   if (sig(prev) !== sig(vs.jobs)) {
-    if (vaultOnScreen()) render();
+    // Settings shows "Mã hoá ngay" / "Đang mã hoá…" from the job list too.
+    if (vaultOnScreen() || state.screen === "settings") render();
     else if (typeof refreshSidebar === "function") refreshSidebar();
   } else {
     patchVaultJobs();
@@ -243,7 +248,7 @@ async function loadVaultItems() {
     vs.reloadItems = false;
     return loadVaultItems();
   }
-  if (state.screen === "vault") render();
+  if (state.screen === "vault" || state.capture.queue.length) render();
 }
 
 function onVaultLocked() {
@@ -287,7 +292,14 @@ if (vaultApi) {
   vaultApi.jobs().then((r) => { if (r && r.ok) applyVaultJobs(r.jobs); }).catch(() => {});
 
   // Thumbnails: one <img> per URL, moved into the fresh placeholder after every render (no reload/flicker).
+  // An open folder's row sticks to the top while you scroll through its videos (CSS sticky, so with several
+  // folders open it is always the one you are in); the class only squares it off and adds a shadow once stuck.
+  document.addEventListener("scroll", (event) => {
+    if (state.screen === "vault" && event.target && event.target.classList && event.target.classList.contains("screen")) scheduleVaultStuckRows();
+  }, true);
+
   new MutationObserver(() => {
+    if (state.screen === "vault") scheduleVaultStuckRows();
     if (document.querySelector("[data-vault-thumb]:empty")) hydrateVaultThumbs();
     // A re-render replaced the card under the mouse: drop its preview video too.
     if (vaultPreview && !vaultPreview.thumb.isConnected) stopVaultPreview();
@@ -302,6 +314,22 @@ if (vaultApi) {
       if (event.target && event.target.id === "mainPlayerVideo") vaultApi.setPlayback(false).catch(() => {});
     }, true);
   }
+}
+
+let vaultStuckFrame = 0;
+function scheduleVaultStuckRows() {
+  if (vaultStuckFrame) return;
+  vaultStuckFrame = requestAnimationFrame(() => {
+    vaultStuckFrame = 0;
+    const screen = document.querySelector(".screen");
+    if (!screen) return;
+    const top = screen.getBoundingClientRect().top;
+    document.querySelectorAll(".vault-sec.is-open > .vault-srow").forEach((row) => {
+      const sec = row.parentElement.getBoundingClientRect();
+      const stuck = sec.top < top - 1 && sec.bottom > top + row.offsetHeight;
+      if (row.classList.contains("is-stuck") !== stuck) row.classList.toggle("is-stuck", stuck);
+    });
+  });
 }
 
 function hydrateVaultThumbs() {
@@ -507,10 +535,129 @@ function vaultUnloadPlayer() {
   return true;
 }
 
-function renderVaultPlayerActions() {
+// ---- Trình phát B: a Kho video plays with its folder beside it ------------------------------------------
+
+function vaultPlayerItem() {
+  const v = state.player.vault;
+  return v ? findVaultItem(v.id) : null;
+}
+
+/** The videos of the item's folder ("" = Video lẻ) in episode order (Tập 1, Tập 2, …). */
+function vaultPlayerGroupItems(item) {
+  const group = item.group || "";
+  return (vs.items || []).filter((i) => !i.broken && (i.group || "") === group).sort((a, b) => vCollator.compare(a.title || "", b.title || ""));
+}
+
+function vaultPlayerHeadInfo() {
+  const item = vaultPlayerItem();
+  if (!item) return null;
+  return { group: item.group || "Video lẻ", chip: [vRes(item), vCodec(item)].filter(Boolean).join(" · ") };
+}
+
+/** Prev / next / "Tiếp theo" only inside a real folder: loose videos are not a series. */
+function vaultPlayerSiblings() {
+  const item = vaultPlayerItem();
+  if (!item || !item.group) return { inList: false };
+  const list = vaultPlayerGroupItems(item);
+  const i = list.findIndex((x) => x.id === item.id);
+  if (i < 0 || list.length < 2) return { inList: false };
+  const next = list[i + 1];
+  return { inList: true, hasPrev: i > 0, hasNext: Boolean(next), nextTitle: next ? next.title : "", group: item.group };
+}
+
+function vaultPlayerStep(delta) {
+  const item = vaultPlayerItem();
+  if (!item || !item.group) return undefined;
+  const list = vaultPlayerGroupItems(item);
+  const target = list[list.findIndex((x) => x.id === item.id) + delta];
+  return target ? vaultPlay(target.id) : undefined;
+}
+
+function vaultPlayerSide() {
+  const item = vaultPlayerItem();
+  if (!item) return null;
+  const folder = Boolean(item.group);
+  const list = vaultPlayerGroupItems(item);
+  const watched = list.filter((i) => i.watched).length;
+  const left = list.reduce((sum, i) => sum + (i.watched ? 0 : Math.max(0, (i.duration || 0) - ((i.resume && i.resume.position) || 0))), 0);
+  const rec = folder ? (vs.folders || {})[item.group] : null;
+  const cover = folder ? vaultFolderCover(item.group, list, rec) : `<span class="vault-mosaic is-loose" aria-hidden="true">${icon("video", { size: 20 })}</span>`;
+  const sib = vaultPlayerSiblings();
+  const nextId = sib.hasNext ? list[list.findIndex((x) => x.id === item.id) + 1].id : "";
+  const label = folder ? item.group : "Video lẻ";
+  const headHtml = `
+    <div class="pv-folder">
+      <span class="pv-folder-cover">${cover}</span>
+      <span class="pv-folder-text">
+        <span class="eyebrow">${folder ? "THƯ MỤC TRONG KHO" : "KHO RIÊNG"}</span>
+        <strong title="${escapeAttr(label)}">${escapeHtml(label)}</strong>
+        <span class="muted up-small">${folder ? `Đã xem ${watched}/${list.length}` : `${list.length} video`}${left >= 60 ? ` · còn khoảng ${vDuration(left)}` : ""}</span>
+        ${folder ? `<span class="vault-watched-bar"><span style="width:${((watched / Math.max(1, list.length)) * 100).toFixed(1)}%"></span></span>` : ""}
+      </span>
+    </div>`;
+  const listHtml = `
+    <div class="pv-list-head"><span class="muted">${folder ? "Theo thứ tự tập" : "Video lẻ trong Kho"}</span>${folder && list.length > 1 ? renderAutoNextToggle("Tự phát tập tiếp") : ""}</div>
+    <div class="pv-list" data-pv-vault-list>${list.map((i) => renderVaultPlayerRow(i, i.id === item.id, i.id === nextId)).join("")}</div>
+    <button type="button" class="pv-more" data-vault="back-to-vault"><span>Thư mục khác và video lẻ trong Kho</span><span aria-hidden="true">›</span></button>`;
+  const saved = item.source && item.source.size > item.size ? Math.round((1 - item.size / item.source.size) * 100) : 0;
+  const added = Date.parse(item.addedAt || "");
+  const info = [
+    ["Định dạng", [vCodec(item), vRes(item)].filter(Boolean).join(" · ") || "Chưa rõ"],
+    ["Dung lượng", `${vBytes(item.size)}${saved > 0 ? ` (gốc ${vBytes(item.source.size)}, −${saved}%)` : ""}`],
+    item.encode && item.encode.vmaf ? ["Chất lượng đo", `VMAF ${vNum(item.encode.vmaf)}`] : null,
+    ["Mã hoá", item.encrypted ? "Có, cần PIN để mở" : "Chưa mã hoá"],
+    Number.isFinite(added) ? ["Thêm vào", new Date(added).toLocaleDateString("vi-VN")] : null
+  ].filter(Boolean);
+  const infoHtml = `
+    <dl class="pv-info">${info.map(([k, v]) => `<div><dt class="muted">${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("")}</dl>
+    <div class="pv-info-actions">
+      <button type="button" class="btn outline small" data-vault="rename" data-id="${escapeAttr(item.id)}">${icon("edit", { size: 15 })}<span>Đổi tên</span></button>
+      <button type="button" class="btn outline small" data-vault="export" data-id="${escapeAttr(item.id)}">${icon("out", { size: 15 })}<span>Lấy ra khỏi Kho</span></button>
+    </div>`;
+  return { listLabel: folder ? `Trong thư mục ${list.length}` : `Video lẻ ${list.length}`, headHtml, listHtml, infoHtml };
+}
+
+function renderVaultPlayerRow(i, now, isNext) {
+  const p = state.player;
+  const prog = now ? (p.duration ? (p.currentTime / p.duration) * 100 : vProgress(i)) : i.watched ? 100 : vProgress(i);
+  const meta = now ? "Đang phát" : isNext ? "Tiếp theo" : i.watched ? "Đã xem" : vIsResume(i) ? vRemain(i) : "Chưa xem";
   return `
-    <button type="button" class="btn outline" data-vault="cover-now" title="Dùng khung hình đang xem làm ảnh bìa">${icon("image")}<span>Đặt làm ảnh bìa</span></button>
-    <button type="button" class="btn outline" data-vault="back-to-vault">${icon("arrowL")}<span>Về Kho riêng</span></button>`;
+    <button type="button" class="pv-row ${now ? "is-now" : ""}" ${now ? 'aria-current="true"' : `data-vault="play" data-id="${escapeAttr(i.id)}"`} title="${escapeAttr(i.title)}">
+      <span class="pv-thumb">${i.thumbUrl ? `<span class="vault-thumb-img" data-vault-thumb="${escapeAttr(i.thumbUrl)}"></span>` : icon("video", { size: 20 })}${i.duration ? `<span class="pv-len mono">${formatClock(i.duration)}</span>` : ""}</span>
+      <span class="pv-row-text">
+        <strong>${escapeHtml(i.title)}</strong>
+        <span class="pv-row-meta">${meta}</span>
+        <span class="pv-bar"><span style="width:${Math.max(0, Math.min(100, prog)).toFixed(1)}%"></span></span>
+      </span>
+    </button>`;
+}
+
+/** "Về Kho riêng": open the video's folder in the grid and scroll to its card. */
+function vaultBackFromPlayer() {
+  const item = vaultPlayerItem();
+  if (item) {
+    if (!vs.groupOpen) vs.groupOpen = {};
+    vs.groupOpen[item.group || ""] = true;
+  }
+  setScreen("vault");
+  if (item) requestAnimationFrame(() => vaultRevealCard(item.id));
+}
+
+function vaultRevealCard(id) {
+  vs.reveal = { id, until: Date.now() + 2600 };
+  const card = [...document.querySelectorAll("[data-vault-drag]")].find((el) => el.dataset.vaultDrag === id);
+  if (!card) return;
+  card.scrollIntoView({ block: "center" });
+  card.classList.add("is-revealed");
+  setTimeout(() => document.querySelectorAll(".vault-card.is-revealed").forEach((el) => el.classList.remove("is-revealed")), 2600);
+}
+
+/** Top of the grid while a Kho video is loaded in the player: where you stopped, one click back. */
+function renderVaultNowPill() {
+  const item = vaultPlayerItem();
+  if (!item || !state.player.videoUrl) return "";
+  const at = state.player.currentTime > 1 ? ` · dừng ở ${formatClock(state.player.currentTime)}` : "";
+  return `<button type="button" class="vault-now-pill" data-screen="player">${icon("play", { size: 14 })}<span>Vừa xem: ${escapeHtml(item.group ? `${item.group} › ` : "")}${escapeHtml(item.title)}${at}</span><strong>Xem tiếp</strong></button>`;
 }
 
 // ---- hover preview ---------------------------------------------------------------------------------------
@@ -1150,7 +1297,7 @@ async function handleVaultAction(action, el) {
     case "play":
       return vaultPlay(id);
     case "back-to-vault":
-      return setScreen("vault");
+      return vaultBackFromPlayer();
     case "rename": {
       const item = findVaultItem(id);
       if (!item) return undefined;
@@ -1428,7 +1575,8 @@ async function handleVaultAction(action, el) {
     case "encrypt-existing": {
       const r = await vaultApi.encryptAll();
       if (!r.ok) return showToast(vError(r));
-      return showToast(r.count ? `Đang mã hoá ${r.count} video (xem trong Tiến trình).` : "Mọi video trong Kho đã được mã hoá.");
+      showToast(r.count ? `Đang mã hoá ${r.count} video (xem trong Tiến trình).` : "Mọi video trong Kho đã được mã hoá.");
+      return render();
     }
     case "lock-enable":
       vs.modal = { type: "pin-new", needsOpen: true, pin1: "", pin2: "", encryptExisting: true, busy: false, error: "" };
@@ -1500,6 +1648,11 @@ async function submitVaultRename() {
 // ---- drag & drop: vault videos onto a folder row; files from Explorer onto a folder row -----------------------
 
 const V_DRAG_TYPE = "application/x-visubly-vault-items";
+// Buttons whose action starts work or waits on the main process: disabled while it runs.
+const V_ONE_SHOT = new Set([
+  "encrypt-existing", "make-previews", "job-cancel", "job-retry", "job-top", "job-now", "job-remove", "jobs-clear",
+  "jobs-pause", "jobs-resume", "lock-now", "drive-move", "folder-remove", "add", "add-folder", "folder-import", "reload", "cover-now"
+]);
 let vaultDragIds = null;
 let vaultDropTimer = null;
 
@@ -1605,7 +1758,23 @@ if (vaultApi) {
       patchVaultItems();
     }
     if (!el || el.disabled) return;
-    handleVaultAction(el.dataset.vault, el).catch((error) => showToast(error.message || String(error)));
+    // One-shot actions: the button stays disabled until the action is done (no double clicks, visible feedback).
+    const oneShot = V_ONE_SHOT.has(el.dataset.vault);
+    if (oneShot) {
+      if (el.dataset.busy) return;
+      el.dataset.busy = "1";
+      el.disabled = true;
+      el.classList.add("is-busy");
+    }
+    handleVaultAction(el.dataset.vault, el)
+      .catch((error) => showToast(error.message || String(error)))
+      .finally(() => {
+        if (oneShot && el.isConnected) {
+          delete el.dataset.busy;
+          el.disabled = false;
+          el.classList.remove("is-busy");
+        }
+      });
   });
 
   document.addEventListener("change", (event) => {
@@ -1645,6 +1814,13 @@ if (vaultApi) {
       m[t.dataset.vaultToggle] = t.checked;
       return render();
     }
+    if (t.matches("[data-capture-vault-group]")) {
+      state.capture.vaultGroup = t.value;
+      state.capture.error = "";
+      render();
+      if (t.value === V_NEW_GROUP) setTimeout(() => { const input = document.getElementById("captureVaultNewName"); if (input) input.focus(); }, 0);
+      return undefined;
+    }
     return undefined;
   });
 
@@ -1669,6 +1845,10 @@ if (vaultApi) {
         if (el) el.textContent = "";
       }
       if (digits.length === 4) vaultUnlock();
+      return;
+    }
+    if (t.matches("[data-capture-vault-newname]")) {
+      state.capture.vaultNewName = t.value;
       return;
     }
     if (t.id === "vaultAddToSearch" && vs.modal && vs.modal.type === "add-to") {
@@ -1788,7 +1968,7 @@ function renderVaultNavItem() {
     const badge = vaultActiveJobs().length ? `<span class="up-nav-badge is-running" data-vault-nav-badge>${vaultNavBadgeText()}</span>` : "";
     const entering = a.phase === "revealing";
     jobsItem = `
-    <button type="button" class="nav-item ${onJobs ? "active" : ""} ${entering ? "is-entering" : ""}" ${entering ? a.style : ""} data-screen="vault-jobs" ${onJobs ? 'aria-current="page"' : ""}>
+    <button type="button" class="nav-item ${onJobs ? "active" : ""} ${entering ? "is-entering" : ""}" ${entering ? a.style : ""} data-screen="vault-jobs" title="Tiến trình" ${onJobs ? 'aria-current="page"' : ""}>
       ${icon("activity", { size: 20, stroke: 2 })}
       <span>Tiến trình</span>
       ${badge}
@@ -1801,7 +1981,7 @@ function renderVaultNavItem() {
     </button>`;
   }
   return `
-    <button type="button" class="nav-item ${onVault ? "active" : ""}" data-screen="vault" ${onVault ? 'aria-current="page"' : ""}>
+    <button type="button" class="nav-item ${onVault ? "active" : ""}" data-screen="vault" title="Kho riêng${locked ? " · đang khoá" : ""}" ${onVault ? 'aria-current="page"' : ""}>
       ${icon("vault", { size: 20, stroke: 2 })}
       <span>Kho riêng</span>
       ${lock}
@@ -1977,9 +2157,11 @@ function renderVaultOpen() {
   }
   return `
     ${renderVaultStrip()}
-    <div class="vault-bar">${renderVaultToolbar()}</div>
     ${banner}
+    ${renderVaultNowPill()}${renderVaultContinue(vs.items || [])}
+    <div class="vault-bar">${renderVaultToolbar()}</div>
     <div class="vault-items" data-vault-items>${renderVaultItemsList()}</div>
+    ${renderVaultSelectionBar()}
   `;
 }
 
@@ -2031,27 +2213,30 @@ function vaultBannerText() {
   return `${running.name} · ${Math.floor(running.percent || 0)}%${active.length > 1 ? ` · còn ${active.length - 1} việc chờ` : ""}`;
 }
 
-const V_FILTERS = [["all", "Tất cả"], ["resume", "Đang xem dở"], ["hevc", "HEVC"], ["av1", "AV1"], ["sub", "Có phụ đề"]];
+const V_FILTERS = [["all", "Tất cả"], ["hevc", "HEVC"], ["av1", "AV1"], ["sub", "Có phụ đề"]]; // "Đang xem dở" is its own section above the bar
 const V_SORTS = [["added", "Mới thêm"], ["name", "Tên"], ["size", "Dung lượng"], ["duration", "Thời lượng"]];
 const V_NEW_MS = 24 * 3600 * 1000; // "Mới": added in the last day and not played yet
 const V_NEW_GROUP = "\u0001new";
 const vCollator = new Intl.Collator("vi", { numeric: true, sensitivity: "base" });
 
-function renderVaultToolbar() {
+/** Bulk actions float at the bottom of the screen while videos are ticked: no scrolling back up to find them. */
+function renderVaultSelectionBar() {
   const sel = vs.selected.length;
-  if (sel) {
-    return `
-      <div class="vault-toolbar">
+  if (!sel) return "";
+  return `
+      <div class="vault-toolbar vault-selbar" role="toolbar" aria-label="Thao tác với ${sel} video đã chọn">
         <span class="vault-selected">Đã chọn ${sel}</span>
         <button type="button" class="btn small" data-vault="move-selected">${icon("folderMove", { size: 15 })}<span>Chuyển thư mục</span></button>
         <button type="button" class="btn small" data-vault="export-selected">${icon("out", { size: 15 })}<span>Lấy ra</span></button>
         <button type="button" class="btn small danger-text" data-vault="delete-selected">${icon("trash", { size: 15 })}<span>Xoá</span></button>
         <button type="button" class="btn small ghost" data-vault="select-all">Chọn tất cả</button>
         <button type="button" class="btn small ghost" data-vault="select-none">Bỏ chọn</button>
-      </div>
-    `;
-  }
-  const filter = vs.filter || "all";
+      </div>`;
+}
+
+function renderVaultToolbar() {
+  if (!V_FILTERS.some(([key]) => key === vs.filter)) vs.filter = "all";
+  const filter = vs.filter;
   const sort = vs.sort || "added";
   return `
     <div class="vault-toolbar">
@@ -2196,7 +2381,7 @@ function renderVaultItemsList() {
   const loose = groups.get("") || [];
   const names = [...groups.keys()].filter((k) => k !== "");
   if (!names.length) {
-    return `${renderVaultContinue(items)}
+    return `
     <div class="vault-list-head"><h2>Video <span class="muted">${loose.length} video</span></h2>${vaultNewFolderButton()}</div>
     <div class="vault-grid">${vaultSortItems(loose).map((i) => renderVaultCard(i)).join("")}</div>`;
   }
@@ -2221,7 +2406,7 @@ function renderVaultItemsList() {
   const justOpened = vs.justOpened;
   vs.justOpened = undefined;
   return `
-    ${renderVaultContinue(items)}
+    
     <div class="vault-list-head">
       <h2>Thư mục <span class="muted">${names.length} thư mục${loose.length ? ` · ${loose.length} video lẻ` : ""}</span></h2>
       <span class="vault-list-actions">
@@ -2317,12 +2502,13 @@ function renderVaultCard(item, { showGroup = false } = {}) {
   const progress = vProgress(item);
   const saved = item.source && item.source.size > item.size ? Math.round((1 - item.size / item.source.size) * 100) : 0;
   return `
-    <article class="vault-card ${selected ? "is-selected" : ""} ${playing ? "is-playing" : ""}" draggable="true" data-vault-drag="${escapeAttr(item.id)}">
+    <article class="vault-card ${selected ? "is-selected" : ""} ${playing ? "is-playing" : ""} ${vs.reveal && vs.reveal.id === item.id && Date.now() < vs.reveal.until ? "is-revealed" : ""}" draggable="true" data-vault-drag="${escapeAttr(item.id)}">
       <button type="button" class="vault-thumb" data-vault="play" data-id="${escapeAttr(item.id)}" aria-label="Phát ${escapeAttr(item.title)}">
         ${item.thumbUrl ? `<span class="vault-thumb-img" data-vault-thumb="${escapeAttr(item.thumbUrl)}"></span>` : `<span class="vault-thumb-empty">${icon("video", { size: 28 })}</span>`}
         <span class="vault-badges">
           ${vCodec(item) ? `<span class="vault-badge ${item.format !== "keep" ? "is-accent" : ""}">${escapeHtml(vCodec(item))}</span>` : ""}
           ${item.encrypted ? `<span class="vault-badge" title="Đã mã hoá">${icon("lock", { size: 12, stroke: 2.4 })}</span>` : ""}
+          ${playing ? `<span class="vault-badge is-now">Vừa xem</span>` : ""}
           ${vIsNew(item) ? `<span class="vault-badge is-new">Mới</span>` : ""}
           ${item.watched && !vIsResume(item) ? `<span class="vault-badge" title="Đã xem">Đã xem</span>` : ""}
         </span>
@@ -2379,6 +2565,32 @@ function vaultJobEta(j) {
   return null;
 }
 
+/** Time until every active job is done: { sec, unknown } (unknown = jobs without an estimate, left out of sec). */
+function vaultJobsRemaining() {
+  let sec = 0;
+  let unknown = 0;
+  for (const j of vaultActiveJobs()) {
+    let part = null;
+    if (j.status === "running") part = vaultJobEta(j);
+    else if (j.status === "paused") {
+      const est = vaultJobEstimateSec(j);
+      part = est == null ? null : est * (1 - Math.min(1, (j.percent || 0) / 100));
+    } else part = vaultJobEstimateSec(j);
+    if (part == null) unknown += 1;
+    else sec += part;
+  }
+  return { sec, unknown };
+}
+
+/** “tổng ≈ 2 giờ 10 phút · xong khoảng 19:40” for the queue heading and the page summary ("" = nothing to say). */
+function vaultJobsTotalText() {
+  const { sec, unknown } = vaultJobsRemaining();
+  if (!(sec > 0)) return "";
+  const paused = Boolean(vs.st && vs.st.jobs && vs.st.jobs.paused); // no clock time while paused: it would keep moving
+  const rest = unknown ? ` (chưa tính ${unknown} việc)` : "";
+  return `tổng ≈ ${sec < 60 ? "dưới 1 phút" : vDuration(sec)}${paused ? "" : ` · xong khoảng ${vClockAt(sec)}`}${rest}`;
+}
+
 /** Seconds until every active job is done, or null when one of them cannot be estimated. */
 function vaultJobsRemainingSec() {
   let total = 0;
@@ -2407,9 +2619,10 @@ function vaultJobsSummary() {
   if (!running && !queued) return "Các việc của Kho riêng: chuyển video vào, lấy ra, mã hoá, đổi thư mục.";
   const parts = [];
   if (running) parts.push(running.status === "paused" || paused ? "1 đang tạm dừng" : "1 đang chạy");
+  else if (paused) parts.push("Đã tạm dừng");
   if (queued) parts.push(`${queued} đang chờ`);
-  const left = paused ? null : vaultJobsRemainingSec();
-  if (left != null && left > 0) parts.push(`xong hết khoảng ${vClockAt(left)}`);
+  const total = vaultJobsTotalText();
+  if (total) parts.push(total.replace(/^tổng/, "còn").replace("xong khoảng", "xong hết khoảng"));
   return parts.join(" · ");
 }
 
@@ -2501,7 +2714,7 @@ function renderVaultQueue(queue) {
   }).join("");
   return `
     <section class="vault-qsec">
-      <h2 class="vault-qhead">Hàng đợi <span class="muted">${queue.length}</span></h2>
+      <h2 class="vault-qhead">Hàng đợi <span class="muted">${queue.length}</span><span class="vault-qtotal" data-vj-qtotal>${escapeHtml(vaultJobsTotalText())}</span></h2>
       <div class="vault-queue">${rows}</div>
     </section>`;
 }
@@ -2599,11 +2812,12 @@ function renderVaultJobs() {
       <span class="vault-awake-text"><strong>Giữ máy chạy tới khi xong</strong><span class="muted up-small">Cho cả Tải xuống và Kho riêng. Máy không tự ngủ, khoá máy hay tắt màn hình vẫn chạy tiếp. Tự tắt khi hết việc.</span></span>
       <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-vault="keep-awake"><span class="switch-knob"></span></button>
     </div>`;
+  const runOpts = `<div class="vault-run-opts">${awake}${typeof renderAfterAllCard === "function" ? renderAfterAllCard() : ""}</div>`;
   if (!vs.jobs.length) {
-    return `${awake}<div class="vault-empty"><strong>Chưa có việc nào</strong><span class="muted">Khi chuyển video vào Kho, lấy ra hoặc đổi thư mục, tiến trình hiện ở đây. Vẫn dùng app bình thường được trong lúc chạy.</span></div>`;
+    return `${runOpts}<div class="vault-empty"><strong>Chưa có việc nào</strong><span class="muted">Khi chuyển video vào Kho, lấy ra hoặc đổi thư mục, tiến trình hiện ở đây. Vẫn dùng app bình thường được trong lúc chạy.</span></div>`;
   }
   return `
-    ${awake}
+    ${runOpts}
     ${running ? renderVaultNowCard(running) : ""}
     ${queue.length ? renderVaultQueue(queue) : ""}
     ${finished.length ? renderVaultDoneFold(finished) : ""}`;
@@ -2649,6 +2863,8 @@ function patchVaultJobs() {
   if (banner) banner.textContent = vaultBannerText();
   const summary = document.querySelector("[data-vj-summary]");
   if (summary && state.screen === "vault-jobs" && vaultReady()) summary.textContent = vaultJobsSummary();
+  const qtotal = document.querySelector("[data-vj-qtotal]");
+  if (qtotal) qtotal.textContent = vaultJobsTotalText();
   const j = vaultRunningJob();
   const card = j && document.querySelector(`.vault-now[data-vault-job="${CSS.escape(j.id)}"]`);
   if (card) {
@@ -2819,7 +3035,9 @@ function renderVaultSettings() {
   else {
     const plainLeft = (stats && stats.plain) || 0;
     lockButtons = `
-      ${plainLeft ? `<span class="vault-plain-left">${icon("warn", { size: 15 })}<span>${plainLeft} video chưa mã hoá, mở được không cần PIN</span><button type="button" class="btn small primary" data-vault="encrypt-existing">Mã hoá ngay</button></span>` : ""}
+      ${plainLeft ? (vs.encryptSettling || vaultActiveJobs().some((j) => j.type === "encrypt-all")
+        ? `<span class="vault-plain-left is-busy"><span class="spinner" aria-hidden="true"></span><span>Đang mã hoá ${plainLeft} video…</span><button type="button" class="btn small ghost" data-screen="vault-jobs">Xem Tiến trình</button></span>`
+        : `<span class="vault-plain-left">${icon("warn", { size: 15 })}<span>${plainLeft} video chưa mã hoá, mở được không cần PIN</span><button type="button" class="btn small primary" data-vault="encrypt-existing">Mã hoá ngay</button></span>`) : ""}
       <button type="button" class="btn small" data-vault="lock-change">Đổi mã PIN</button>
       <button type="button" class="btn small" data-vault="lock-recovery">Mã khôi phục mới</button>
       <button type="button" class="btn small danger-text" data-vault="lock-disable">Tắt khoá</button>`;
@@ -3688,7 +3906,15 @@ function vaultAcceptsDownloads() {
 }
 
 /** The "Lưu thẳng vào Kho riêng" row of the capture dialog; "" when no vault is set up. */
-function renderVaultCaptureSwitch(on, busy, cover) {
+/** Folder chosen in the download dialog: "" = Video lẻ, a name, or null when "Thư mục mới…" has no name yet. */
+function captureVaultGroup() {
+  const c = state.capture;
+  if (c.vaultGroup !== V_NEW_GROUP) return c.vaultGroup || "";
+  const name = String(c.vaultNewName || "").trim().slice(0, 200);
+  return name || null;
+}
+
+function renderVaultCaptureSwitch(on, busy, cover, group = "", newName = "") {
   const st = vs.st;
   if (!st || !st.configured) return "";
   const ready = vaultAcceptsDownloads();
@@ -3707,12 +3933,34 @@ function renderVaultCaptureSwitch(on, busy, cover) {
         <span>${escapeHtml(note)}</span>
       </div>
       <button type="button" class="switch ${value ? "is-on" : ""}" role="switch" aria-checked="${value}" aria-label="Lưu thẳng vào Kho riêng" data-action="toggle-capture-vault" ${busy || !ready ? "disabled" : ""}><span class="switch-knob"></span></button>
+      ${value ? renderVaultCaptureFolder(group, newName, busy, st) : ""}
       ${value ? `
       <label class="capture-cover">
         <input type="checkbox" data-action="toggle-capture-cover" ${cover !== false ? "checked" : ""} ${busy ? "disabled" : ""}>
         <span><strong>Gắn ảnh bìa</strong><span>Ảnh đại diện của trang; không có thì lấy một khung hình trong video. Chỉ với file MP4.</span></span>
       </label>` : ""}
     </div>`;
+}
+
+function renderVaultCaptureFolder(group, newName, busy, st) {
+  // The folder list needs the item list; the dialog may open before the vault screen was ever visited.
+  if (!vs.items && !vs.loadingItems && vaultReady()) setTimeout(loadVaultItems, 0);
+  const names = vaultGroupNames();
+  if (group && group !== V_NEW_GROUP && !names.includes(group)) names.push(group); // chosen earlier this session
+  const value = group;
+  const opt = (v, label) => `<option value="${escapeAttr(v)}" ${value === v ? "selected" : ""}>${escapeHtml(label)}</option>`;
+  return `
+      <div class="capture-folder">
+        <label class="capture-folder-row"><span>Vào thư mục</span>
+          <select class="input" data-capture-vault-group ${busy ? "disabled" : ""}>
+            ${opt("", "Video lẻ (không thuộc thư mục)")}
+            ${names.map((n) => opt(n, n)).join("")}
+            ${opt(V_NEW_GROUP, "Thư mục mới…")}
+          </select>
+        </label>
+        ${value === V_NEW_GROUP ? `<input class="input" id="captureVaultNewName" data-capture-vault-newname placeholder="Tên thư mục mới" value="${escapeAttr(newName)}" maxlength="200" autocomplete="off" ${busy ? "disabled" : ""}>` : ""}
+        ${st.locked ? `<span class="capture-folder-note">Kho đang khoá nên chưa hiện các thư mục có sẵn. Mở khoá Kho để chọn.</span>` : ""}
+      </div>`;
 }
 
 /** Status of a "Tải xuống" row whose video goes to the vault: { text, cls, pending } or null. */

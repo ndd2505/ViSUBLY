@@ -382,7 +382,7 @@ function renderUpscaleNavItem() {
   const running = upJobActive();
   const badge = running ? `${Math.floor(up.job.percent || 0)}%` : "Mới";
   return `
-    <button type="button" class="nav-item ${active ? "active" : ""}" data-screen="upscale" ${active ? 'aria-current="page"' : ""}>
+    <button type="button" class="nav-item ${active ? "active" : ""}" data-screen="upscale" title="Nâng cấp video" ${active ? 'aria-current="page"' : ""}>
       ${icon("sparkle", { size: 20, stroke: 2 })}
       <span>Nâng cấp video</span>
       <span class="up-nav-badge ${running ? "is-running" : ""}" data-up-nav-badge>${badge}</span>

@@ -19,6 +19,7 @@ const encoding = require("./vault-encode");
 const hls = require("./vault-hls");
 const { VaultRemote, parseRange } = require("./vault-remote");
 const { hideVaultFolder } = require("./vault-hide");
+const dups = require("./download-dups");
 
 const { vaultError } = vc;
 const SCHEME = "visubly-vault";
@@ -899,6 +900,7 @@ function setupVault(ctx) {
   // ---- jobs side effects ------------------------------------------------------------------------------
 
   function updateProgressUi() {
+    if (ctx.onJobsActivity) { try { ctx.onJobsActivity(); } catch {} } // "Khi xong tất cả" sees even very short jobs
     const summary = jobs.summary();
     const active = summary.active > 0;
     const keepAwake = active && settings().keepAwakeUntilDone !== false; // "Giữ máy chạy tới khi xong"
@@ -918,10 +920,16 @@ function setupVault(ctx) {
     } catch {}
   }
 
+  let lastPaused = null;
   jobs.on("update", (list) => {
     send("vault:jobs", list);
     updateProgressUi();
     reportDownloadJobs(list);
+    // "Tạm dừng / Tiếp tục" only flips the queue's paused flag (no job changes status) and the renderer reads that
+    // flag from the vault state: send the state too, or the buttons only update after switching screens.
+    const paused = Boolean(jobs.paused);
+    if (lastPaused !== null && paused !== lastPaused) publicState().then((st) => send("vault:state", st)).catch(() => {});
+    lastPaused = paused;
   });
 
   // ---- downloads straight into the vault (main.js) ----------------------------------------------------
@@ -970,7 +978,7 @@ function setupVault(ctx) {
     return dir;
   }
 
-  function importDownload({ file, title = "", format, quality, downloadId }) {
+  function importDownload({ file, title = "", format, quality, downloadId, group = "", srcKeys = null }) {
     requireReadyForDownloads();
     if (!file || !store.isInside(file, path.join(vault.dir, store.INCOMING_DIR))) {
       throw vc.vaultError("bad-source", "File tải về không nằm trong thư mục chờ của Kho riêng.");
@@ -978,13 +986,51 @@ function setupVault(ctx) {
     const s = settings();
     const chosenFormat = FORMATS.includes(format) ? format : s.vaultFormat || "keep";
     const chosenQuality = QUALITIES.includes(quality) ? quality : s.vaultQuality || "visual";
-    const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download" }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch {}
+    const folder = String(group || "").trim().slice(0, 200);
+    const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download", size, group: folder, srcKeys }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
     if (!jobId) throw vc.vaultError("busy", "Video này đang được chuyển vào Kho riêng.");
+    // Duration for the queue's time estimate (the import itself probes again when it runs).
+    probeMedia(file).then((info) => { if (info && info.duration > 0) jobs.setJobInfo(jobId, { duration: info.duration }); }).catch(() => {});
     const job = jobs.list().find((j) => j.id === jobId);
     downloadJobs.set(jobId, { downloadId, status: "", path: file, title });
     if (job) reportDownloadJobs([job]);
     return { jobId };
   }
+  // ---- duplicate downloads (main.js findDownloadDuplicates) ----------------------------------------------------------
+  /** Vault videos matching a capture ({ page, media, name } from download-dups.js); null while the vault is locked. */
+  async function findDuplicates(probe) {
+    let v;
+    try {
+      v = requireOpen();
+    } catch {
+      return null;
+    }
+    const out = [];
+    for (const item of await v.listItems()) {
+      if (item.broken) continue;
+      const keys = item.srcKeys || {};
+      const m = dups.compare(probe, { page: keys.page || "", media: keys.media || "", name: dups.usableName(item.title) });
+      if (m) out.push({ id: item.id, name: item.title, height: item.height || 0, at: item.addedAt || "", group: item.group || "", ...m });
+    }
+    return out;
+  }
+
+  /** "Thay bản cũ": the better copy is in; the older vault video goes (not while it is being exported). */
+  async function removeReplacedItem(id) {
+    const v = requireOpen();
+    if (jobs.list().some((j) => j.type === "export" && j.itemId === id && FINAL_JOB.has(j.status) === false)) throw vc.vaultError("busy", "Bản cũ đang được lấy ra khỏi Kho.");
+    await v.deleteItem(id);
+    statsCache = null;
+    await broadcast();
+  }
+
+  /** Cancels the vault job of a download (it is being replaced by a better copy). */
+  function cancelDownloadJob(jobId) {
+    return downloadJobs.has(jobId) ? jobs.cancel(jobId) : false;
+  }
+
   jobs.on("idle", (counts) => {
     statsCache = null;
     session.onJobsIdle();
@@ -1414,6 +1460,9 @@ function setupVault(ctx) {
     },
     downloadStaging,
     importDownload,
+    findDuplicates,
+    removeReplacedItem,
+    cancelDownloadJob,
     /** For airplay-server.js: list + media routes of the vault on the phone; emits "changed". */
     remote,
     isBusy: () => jobs.isActive(),

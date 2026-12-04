@@ -4,6 +4,7 @@ import {
   buildGroups, isShortGroup, needsProbe, rankGroups, pickBestGroup, describeGroups,
   isSegmentLike, noteSegment, findPlayingGroup,
 } from './lib/streams.js';
+import { readPageImage, pickPageImage } from './lib/page-image.js';
 
 const OWN_PORTS = new Set(['47653', '47654', '47655', '47656']);
 const BADGE_COLOR = '#FF8B6E';
@@ -413,6 +414,15 @@ async function getState(tabId) {
   return { ...view, running: st.running, paired: st.paired, note, drm: d ? d.drm : '', sniff: await sniffEnabled() };
 }
 
+/** The page image the app uses as the download's cover art ('' = none; the app then picks a frame). */
+async function pageImage(tabId) {
+  const read = chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: readPageImage })
+    .then((results) => pickPageImage(results.map((r) => r && r.result)))
+    .catch(() => '');
+  // Never hold the download up: a slow or frozen frame just means no page image.
+  return Promise.race([read, new Promise((resolve) => setTimeout(() => resolve(''), 1500))]);
+}
+
 async function sendGroup(tabId, opts = {}) {
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch { /* ignore */ }
@@ -443,6 +453,8 @@ async function sendGroup(tabId, opts = {}) {
     url: s.url, type: s.type, headers: requestHeaders(s, tab), pageUrl,
     pageTitle: (tab && tab.title) || s.pageTitle || '', detectedAt: s.detectedAt,
   };
+  const image = await pageImage(tabId);
+  if (image) payload.pageImage = image;
   if (opts.variantUrl) payload.preferredVariantUrl = String(opts.variantUrl);
   if (opts.height) payload.preferredHeight = Math.round(Number(opts.height)) || 0;
   return sendCapture(payload);

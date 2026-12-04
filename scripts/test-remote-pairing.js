@@ -35,7 +35,7 @@ const wsOpen = (query, headers = {}) => new Promise((resolve) => {
   // Not paired: connect page, API closed.
   let res = await req("/");
   let html = await res.text();
-  check("unpaired browser gets the connect page", res.status === 200 && html.includes("Kết nối với ViSUBLY"));
+  check("unpaired browser gets the connect page", res.status === 200 && html.includes("Xem video từ máy tính"));
   check("API refuses without a token", (await req("/api/videos")).status === 401);
   check("random token refused", (await req("/api/videos?token=" + "a".repeat(64))).status === 401);
 
@@ -49,7 +49,7 @@ const wsOpen = (query, headers = {}) => new Promise((resolve) => {
   check("cookie opens the Remote page", res.status === 200 && html.includes("ViSUBLY Remote") && html.includes(qrToken));
   check("cookie authorizes the API", (await req("/api/videos", { headers: { cookie: qrCookie } })).status === 200);
   check("device token authorizes the API in the query", (await req("/api/videos?token=" + qrToken)).status === 200);
-  check("wrong QR token falls back to connect page", (await (await req("/?token=deadbeef")).text()).includes("Kết nối với ViSUBLY"));
+  check("wrong QR token falls back to connect page", (await (await req("/?token=deadbeef")).text()).includes("Xem video từ máy tính"));
 
   // Approve on PC.
   res = await req("/api/request-pairing", json({ deviceName: "iPhone của Test" }));
@@ -114,7 +114,9 @@ const wsOpen = (query, headers = {}) => new Promise((resolve) => {
   });
   check("vault change reaches the phone over WebSocket", Boolean(vaultEvent));
   html = await (await req("/", { headers: { cookie: qrCookie } })).text();
-  check("phone page has the Kho riêng list", html.includes("fetchVault") && html.includes("Kho riêng") && html.includes("/api/vault?token="));
+  const script = await (await req("/remote.js")).text();
+  check("phone page loads remote.js with the Kho riêng tab", html.includes('src="/remote.js"') && script.includes("fetchVault") && script.includes("Kho riêng") && script.includes("/api/vault"));
+  check("device token and PC name are put into the page, < escaped", /window.__VISUBLY__ = {"token":"[0-9a-f]+","pc":/.test(html) && !html.includes("__VISUBLY_BOOT__"));
 
   // Restart: devices persist, QR link rotates.
   server.stop();

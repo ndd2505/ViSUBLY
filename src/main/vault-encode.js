@@ -154,6 +154,62 @@ function run(ffmpegPath, args, { input = null, collect = false, timeoutMs = 0, s
   });
 }
 
+/**
+ * Copies src to out (no re-encode) with cover (a JPEG) as embedded cover art. MP4/M4V/MOV only: the mov muxer
+ * writes an attached_pic stream as the 'covr' atom. The cover is mapped first so its disposition index is known;
+ * an older cover art stream in src is dropped (0:V = video streams that are not attached pictures).
+ */
+async function embedCover({ ffmpegPath, src, cover, out, signal = null }) {
+  const args = ["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-i", cover,
+    "-map", "1:v:0", "-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-map_chapters", "0",
+    "-c", "copy", "-disposition:v:0", "attached_pic", "-movflags", "+faststart", "-f", "mp4", out];
+  const r = await run(ffmpegPath, args, { signal, timeoutMs: 30 * 60 * 1000 });
+  if (r.code !== 0) throw encoderError("cover-failed", `Không gắn được ảnh bìa: ${(r.stderr || "").trim().split(String.fromCharCode(10)).pop() || r.code}`);
+  return true;
+}
+
+/**
+ * Plan of the hover preview: `count` clips of `seg` seconds spread over the video (skipping the first and last
+ * 8 %), or one clip from 10 % in when the video is too short to spread.
+ */
+function previewPlan(duration, sec) {
+  const want = Math.max(5, Math.min(60, Number(sec) || 15));
+  const dur = Number(duration) || 0;
+  if (!dur) return [{ start: 0, length: want }];
+  if (dur < want * 1.5) {
+    const start = Math.min(dur * 0.1, 10);
+    return [{ start, length: Math.max(1, Math.min(want, dur - start - 0.2)) }];
+  }
+  const count = Math.max(3, Math.min(10, Math.round(want / 3)));
+  const seg = want / count;
+  const plan = [];
+  for (let k = 0; k < count; k += 1) {
+    const center = dur * (0.08 + (0.84 * k) / (count - 1));
+    plan.push({ start: Math.max(0, Math.min(dur - seg - 0.2, center - seg / 2)), length: seg });
+  }
+  return plan;
+}
+
+/**
+ * The hover preview: clips joined into one silent H.264 MP4 (fragmented, so it can come out of stdout and be
+ * encrypted in memory: no plain copy on disk), at most 480 px high. src may be a path or an http:// URL
+ * (encrypted items are read through a loopback server with range support). Resolves to the MP4 bytes.
+ */
+async function makePreview({ ffmpegPath, src, duration, height, sec, signal = null }) {
+  const plan = previewPlan(duration, sec);
+  let h = Math.min(480, Number(height) || 480);
+  h -= h % 2;
+  const args = ["-hide_banner", "-loglevel", "error", "-y"];
+  for (const part of plan) args.push("-ss", part.start.toFixed(3), "-t", part.length.toFixed(3), "-i", src);
+  const chains = plan.map((_, i) => `[${i}:V:0]scale=-2:${h},fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v${i}]`);
+  const graph = plan.length > 1 ? `${chains.join(";")};${plan.map((_, i) => `[v${i}]`).join("")}concat=n=${plan.length}:v=1:a=0[out]` : chains[0].replace("[v0]", "[out]");
+  args.push("-filter_complex", graph, "-map", "[out]", "-an", "-sn", "-dn", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+    "-maxrate", "1200k", "-bufsize", "2400k", "-g", "60", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1");
+  const r = await run(ffmpegPath, args, { signal, collect: true, maxBytes: 24 * 1024 * 1024, timeoutMs: 5 * 60 * 1000 });
+  if (r.code !== 0 || r.killed || !r.stdout || r.stdout.length < 1024) throw encoderError("preview-failed", `Không tạo được video xem trước: ${(r.stderr || "").trim().split(String.fromCharCode(10)).pop() || r.code}`);
+  return r.stdout;
+}
+
 // ---- encoder detection ---------------------------------------------------------------------------------
 
 let detectCache = null;
@@ -566,6 +622,9 @@ function codecString({ videoCodec, width = 0, height = 0, tenBit = false } = {})
 
 module.exports = {
   ENCODERS,
+  embedCover,
+  makePreview,
+  previewPlan,
   FAMILIES,
   QUALITY_TARGETS,
   KEEP_IF_RATIO,

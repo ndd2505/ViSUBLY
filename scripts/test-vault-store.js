@@ -9,6 +9,7 @@ const path = require("node:path");
 const vc = require("../src/main/vault-crypto");
 const store = require("../src/main/vault-store");
 const { VaultJobs } = require("../src/main/vault-jobs");
+const hide = require("../src/main/vault-hide");
 
 const results = [];
 const check = (name, ok, detail = "") => results.push(`${ok ? "ok  " : "FAIL"} - ${name}${!ok && detail ? "  -> " + detail : ""}`);
@@ -129,6 +130,13 @@ function writeVideo(dir, name, bytes) {
     check("plain item reads back", (await readAll(opened.reader)).equals(bytes1));
     check("subtitle reads back", (await vault.readSubtitle(item1.id, 0)).buffer.toString().includes("Xin chào"));
     check("thumbnail stored", (await vault.readThumb(item1.id)).toString() === "fake-jpeg-bytes");
+    // cover picture ("Đổi ảnh bìa"): plain vault
+    const cover1 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(500)]);
+    const coverItem = await vault.setThumb(item1.id, cover1);
+    check("setThumb replaces the plain cover", (await vault.readThumb(item1.id)).equals(cover1) && fs.existsSync(path.join(vault.itemDir(item1.id), "thumb.jpg")) && coverItem.thumbAt > 0 && coverItem.hasThumb);
+    check("setThumb refuses non-JPEG bytes", (await errorCode(() => vault.setThumb(item1.id, Buffer.from("not a jpeg")))) === "bad-image");
+    check("setThumb refuses oversized pictures", (await errorCode(() => vault.setThumb(item1.id, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(2 * 1024 * 1024)])))) === "bad-image");
+    check("thumbAt is listed", (await vault.listItems()).find((it) => it.id === item1.id).thumbAt === coverItem.thumbAt);
     check("unknown item -> not-found (not 'corrupt')", (await errorCode(() => vault.openVideo("f".repeat(32)))) === "not-found");
     check("no staging leftovers", !fs.existsSync(path.join(vaultDir, ".tmp")) || fs.readdirSync(path.join(vaultDir, ".tmp")).length === 0);
 
@@ -185,6 +193,50 @@ function writeVideo(dir, name, bytes) {
     check("resume runs it", jobsPause.list()[0].status === "done");
     const bigItem = (await vault.listItems()).find((it) => it.size === bigBytes.length);
 
+    // "Đưa lên đầu": the prioritized job runs before the ones queued earlier
+    const prioCount = (await vault.listItems()).length;
+    const startOrder = [];
+    const jobsPrio = makeJobs(() => vault, { forceCopy: true, hooks: { afterCopy: async (job) => { startOrder.push(job.name); } } });
+    jobsPrio.pauseAll();
+    const prioFiles = ["q-a", "q-b", "q-c"].map((n) => writeVideo(src, `${n}.mp4`, crypto.randomBytes(200000)));
+    const prioIds = jobsPrio.enqueueImport(prioFiles.map((p) => ({ path: p })), {});
+    check("prioritize refuses unknown / finished jobs", jobsPrio.prioritize("nope") === false);
+    jobsPrio.prioritize(prioIds[2]);
+    const queuedOrder = jobsPrio.list().filter((j) => j.status === "queued").sort((a, b) => a.order - b.order).map((j) => j.name);
+    check("prioritized job is first in the queue", queuedOrder.join(",") === "q-c,q-a,q-b", queuedOrder.join(","));
+    jobsPrio.resumeAll();
+    await idle(jobsPrio);
+    check("prioritized job ran first", startOrder.join(",") === "q-c,q-a,q-b", startOrder.join(","));
+
+    // "Chạy ngay": the running import stops, the chosen one runs, then the stopped one runs again (no duplicate)
+    let preemptOnce = true;
+    const runOrder = [];
+    let jobsNow = null;
+    const nowFiles = ["now-a", "now-b"].map((n) => writeVideo(src, `${n}.mp4`, crypto.randomBytes(300000)));
+    let nowIds = [];
+    jobsNow = makeJobs(() => vault, {
+      forceCopy: true,
+      hooks: {
+        afterCopy: async (job) => {
+          runOrder.push(job.name);
+          if (preemptOnce && job.name === "now-a") {
+            preemptOnce = false;
+            const r = jobsNow.prioritize(nowIds[1], { now: true });
+            check("run now reports the stopped job", r && r.preempted === nowIds[0]);
+          }
+        }
+      }
+    });
+    nowIds = jobsNow.enqueueImport(nowFiles.map((p) => ({ path: p })), {});
+    await idle(jobsNow);
+    const nowJobs = jobsNow.list();
+    check("run now: stopped job ran again after the chosen one", runOrder.join(",") === "now-a,now-b,now-a", runOrder.join(","));
+    check("run now: both done", nowJobs.every((j) => j.status === "done"), JSON.stringify(nowJobs.map((j) => [j.name, j.status, j.error])));
+    const afterNow = await vault.listItems();
+    check("run now: no duplicate item", afterNow.length === prioCount + 5, `${afterNow.length} vs ${prioCount + 5}`);
+    check("run now leaves no staging", !fs.existsSync(path.join(vaultDir, ".tmp")) || fs.readdirSync(path.join(vaultDir, ".tmp")).length === 0);
+    for (const it of afterNow.filter((x) => /^(q-|now-)/.test(x.title))) await vault.deleteItem(it.id);
+
     // delete original (copy path, forced as if on another drive) -> trash
     const delBytes = crypto.randomBytes(100000);
     const delVideo = writeVideo(src, "delete-me.mp4", delBytes);
@@ -239,10 +291,17 @@ function writeVideo(dir, name, bytes) {
     check("other files inside the vault folder are still refused", jobsDlCopy.list().some((j) => j.detail === elsewhere && j.error && j.error.code === "inside-vault") && fs.existsSync(elsewhere));
     fs.rmSync(elsewhere, { force: true });
 
+    // --- folder records (description / cover): plain while there is no lock --------------------------------
+    await vault.writeFolders({ "Phim A": { desc: "Mùa lúa chín", cover: { kind: "image", jpeg: Buffer.from("jpeg").toString("base64") } }, "": null });
+    check("folders: plain file without a lock", fs.existsSync(path.join(vaultDir, store.FOLDERS_PLAIN)) && (await vault.readFolders())["Phim A"].desc === "Mùa lúa chín" && !("" in (await vault.readFolders())));
+
     // --- enable lock: PIN + recovery ---------------------------------------------------------------------
     check("bad PIN refused", (await errorCode(() => vault.enableLock("12", deviceA))) === "bad-pin");
     const { recoveryCode } = await vault.enableLock("1357", deviceA);
     check("lock enabled, unlocked right after", vault.hasLock && !vault.isLocked && /^[0-9A-Z-]{39}$/.test(recoveryCode));
+    const sealedFolders = path.join(vaultDir, store.FOLDERS_SEALED);
+    check("folders: sealed when the lock is turned on (no name or text in clear)", fs.existsSync(sealedFolders) && !fs.existsSync(path.join(vaultDir, store.FOLDERS_PLAIN))
+      && !fs.readFileSync(sealedFolders).includes(Buffer.from("Phim A")) && (await vault.readFolders())["Phim A"].desc === "Mùa lúa chín");
     check("header holds no key in clear", !fs.readFileSync(path.join(vaultDir, store.HEADER_FILE), "utf8").includes(vault.mk.toString("base64")));
 
     // encrypt everything that is plain
@@ -260,6 +319,11 @@ function writeVideo(dir, name, bytes) {
     check("encrypted item reads back identical", (await readAll(opened.reader)).equals(bytes1));
     check("encrypted subtitle reads back", (await vault.readSubtitle(item1.id, 0)).buffer.toString().includes("Xin chào"));
     check("resume survives encryption", items.find((it) => it.id === item1.id).resume.position === 42.5);
+    check("custom cover survives encryption", (await vault.readThumb(item1.id)).equals(cover1));
+    const cover2 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xdb]), crypto.randomBytes(800)]);
+    await vault.setThumb(item1.id, cover2);
+    check("setThumb on an encrypted item stays encrypted", (await vault.readThumb(item1.id)).equals(cover2)
+      && !fs.readFileSync(path.join(encDir, "thumb.vsb")).includes(cover2.subarray(4, 40)) && !fs.existsSync(path.join(encDir, "thumb.jpg")));
 
     // lock / unlock
     vault.lock();
@@ -408,6 +472,7 @@ function writeVideo(dir, name, bytes) {
     job = jobs.list().find((j) => j.type === "decrypt-all");
     check("decrypt-all + lock removed", job.status === "done" && job.result.lockRemoved && !vault.hasLock && (await vault.listItems()).every((it) => !it.encrypted), JSON.stringify(job.error));
     check("decrypt-all keeps every item", (await vault.listItems()).length === countBefore);
+    check("folders: plain again once the lock is removed", fs.existsSync(path.join(vaultDir, store.FOLDERS_PLAIN)) && !fs.existsSync(path.join(vaultDir, store.FOLDERS_SEALED)) && (await vault.readFolders())["Phim A"].desc === "Mùa lúa chín");
     const plainAgain = (await vault.listItems()).find((it) => it.id === item1.id);
     check("decrypted item has readable names again", fs.existsSync(path.join(vault.itemDir(item1.id), "Phim 1 bản mới.mp4")) && plainAgain.resume.position === 42.5);
 
@@ -428,6 +493,7 @@ function writeVideo(dir, name, bytes) {
     job = moveJobs.list()[0];
     check("same-drive move done", job.status === "done" && store.isVaultFolderSync(target1) && !fs.existsSync(vaultDir), JSON.stringify(job.error));
     check("moved vault has the same items", (await current.stats()).count === stats.count && (await current.listItems()).length === stats.count);
+    check("folders move with the vault", (await current.readFolders())["Phim A"].desc === "Mùa lúa chín" && !fs.existsSync(path.join(vaultDir, store.FOLDERS_PLAIN)));
     check("movedFrom cleared after cleanup", (await store.readHeader(target1)).movedFrom === null);
 
     const target2 = path.join(root, "moved-2");
@@ -441,6 +507,7 @@ function writeVideo(dir, name, bytes) {
     await idle(copyJobs);
     job = copyJobs.list()[0];
     check("cross-drive move (copy + verify) done", job.status === "done" && store.isVaultFolderSync(target2) && !fs.existsSync(target1), JSON.stringify(job.error));
+    check("folders copied with the vault", (await current.readFolders())["Phim A"].desc === "Mùa lúa chín");
     opened = await current.openVideo(item1.id);
     check("item intact after copy move", (await readAll(opened.reader)).equals(bytes1));
 
@@ -474,6 +541,29 @@ function writeVideo(dir, name, bytes) {
     const busyJobs = makeJobs(() => null);
     busyJobs.enqueueImport([{ path: big }], {});
     check("move refused while jobs are queued", (await errorCode(async () => busyJobs.enqueueMove({ targetDir: path.join(root, "x") }))) === "busy");
+    // --- hidden vault folder (vault-hide.js) --------------------------------------------------------------
+    const winCmds = hide.hideCommands("D:\\Kho\\ViSUBLY Vault", { platform: "win32", env: { SystemRoot: "C:\\Windows" } });
+    check("hide: Hidden + System + not indexed on the folder (attrib from System32)", winCmds.length === 2
+      && winCmds[0][0].toLowerCase() === "c:\\windows\\system32\\attrib.exe" && winCmds[0][1].slice(0, 3).join(" ") === "+h +s +i"
+      && winCmds[1][1][0] === "+i" && winCmds[1][1].includes("/s") && winCmds[1][1].includes("/d"), JSON.stringify(winCmds));
+    check("hide: drive roots are never touched", hide.hideCommands("D:\\", { platform: "win32" }).length === 0 && !hide.canHide("C:\\") && !hide.canHide(""));
+    check("hide: macOS uses the Finder hidden flag", hide.hideCommands("/Users/a/Vault", { platform: "darwin" })[0][1][0] === "hidden");
+    const ran = [];
+    check("hide: runs every command", (await hide.hideVaultFolder("D:\\Kho\\V", { platform: "win32", env: {}, run: async (_file, args) => { ran.push(args[0]); } })) && ran.join(",") === "+h,+i");
+    let hideError = null;
+    const hideResult = await hide.hideVaultFolder("D:\\Kho\\V", { platform: "win32", env: {}, run: async () => { throw new Error("denied"); }, onError: (e) => { hideError = e.message; } });
+    check("hide: failures are reported, never thrown", hideResult === false && hideError === "denied");
+    if (process.platform === "win32") {
+      const hidden = path.join(root, "hidden-vault");
+      fs.mkdirSync(path.join(hidden, "items"), { recursive: true });
+      fs.writeFileSync(path.join(hidden, "items", "a.txt"), "x");
+      await hide.hideVaultFolder(hidden);
+      const attrib = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "attrib.exe");
+      const flags = require("node:child_process").execFileSync(attrib, [hidden], { encoding: "utf8" }).slice(0, 18);
+      check("hide: real attrib sets System + Hidden on Windows", flags.includes("S") && flags.includes("H"), flags);
+      const inner = require("node:child_process").execFileSync(attrib, [path.join(hidden, "items", "a.txt")], { encoding: "utf8" }).slice(0, 18);
+      check("hide: files inside are marked not-indexed", inner.includes("I"), inner);
+    }
   } catch (error) {
     check("unexpected error", false, error.stack);
   } finally {

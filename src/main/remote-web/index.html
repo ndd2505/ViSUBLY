@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>ViSUBLY Remote</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ViSUBLY">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0e0c12">
+<meta name="color-scheme" content="dark">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/remote.css">
+</head>
+<body>
+<div id="app">
+  <main id="screen" class="screen"></main>
+  <!-- The one <video>: it stays in the page across screens (player, mini player) so playback never restarts. -->
+  <div id="stage" class="stage" aria-hidden="true">
+    <video id="player" playsinline webkit-playsinline preload="metadata" crossorigin="anonymous"></video>
+    <div id="stage-tap" class="stage-tap"></div>
+    <div id="stage-seek" class="stage-seek"></div>
+    <div id="stage-note" class="stage-note" hidden></div>
+    <div id="stage-tv" class="stage-tv" hidden>
+      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1"></path><path d="m12 15 5 6H7z"></path></svg>
+      <strong>Đang phát trên TV</strong>
+      <span>Điều khiển ngay trên điện thoại này</span>
+    </div>
+  </div>
+  <div id="mini" class="mini" hidden></div>
+  <nav id="tabs" class="tabs" aria-label="Mục chính"></nav>
+</div>
+<script>window.__VISUBLY__ = "__VISUBLY_BOOT__";</script>
+<script src="/remote.js"></script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -23,6 +23,8 @@ const notificationIconPath = path.join(projectRoot, "build", "icon.png");
 
 let mainWindow;
 let airplayPowerBlockerId = null;
+let downloadPowerBlockerId = null;
+const downloadBusyStatuses = new Set(["queued", "active", "preparing", "muxing"]);
 let airplayPowerBlockerStopTimer = null;
 let appQuitting = false;
 
@@ -82,6 +84,11 @@ const defaultSettings = Object.freeze({
   maxParallelDownloads: 2,
   segmentWorkers: 8,
   notifyOnComplete: true,
+  // "Giữ máy chạy tới khi xong": no system sleep while downloads or vault jobs run (screen may turn off / lock).
+  keepAwakeUntilDone: true,
+  // Last choice of the capture dialog's “Gắn ảnh bìa” box (shown only with “Lưu thẳng vào Kho riêng”): MP4 downloads
+  // into the vault get the page image the Chrome extension sends as cover art, else a representative frame.
+  coverOnDownload: true,
   captureBridgeEnabled: true,
   captureBridgePort: 47653,
   // Browser captures shorter than this (previews, ads) are hidden in the extension; 0 = off.
@@ -498,7 +505,7 @@ const upscale = gotSingleInstanceLock
 // Vault / "Kho riêng" (src/main/vault-*.js). protocol + powerMonitor are handed over in start() after ready.
 const vaultApi = gotSingleInstanceLock
   ? setupVault({
-      ipcMain, dialog, shell, powerSaveBlocker, Notification, safeStorage,
+      ipcMain, dialog, shell, powerSaveBlocker, Notification, safeStorage, clipboard,
       userDataDir: runtimePaths.userData,
       ffmpegPath,
       ffprobePath: resolveFfprobePath(),
@@ -611,7 +618,9 @@ ipcMain.on("app:bootInfoSync", (event) => {
 ipcMain.handle("settings:update", async (_event, partial = {}) => {
   // The vault folder is changed only through vault:setFolder (it may move data or need confirmation).
   const { vaultDir, vaultKnownDirs, ...rest } = partial && typeof partial === "object" ? partial : {};
-  return updateSettings(rest);
+  const result = await updateSettings(rest);
+  if ("keepAwakeUntilDone" in rest) updateDownloadKeepAwake();
+  return result;
 });
 
 ipcMain.handle("settings:selectDownloadDir", async () => {
@@ -1546,10 +1555,19 @@ function startDownloadProcess(item) {
       appendDownloadLog(item, "Runner stopped after cancel.");
       removePartialOutput(item);
     } else if (code === 0 && !spawnError) {
-      markDownloadDone(item);
-      appendDownloadLog(item, "Download completed.");
-      if (item.toVault) handOffToVault(item);
-      else notifyDownloadFinished(item, true);
+      if (downloadCoverWanted(item)) {
+        // Cover art step: the row stays "muxing" (phase "cover") until the cover is in the file.
+        item.status = "muxing";
+        item.phase = "cover";
+        item.progress = 100;
+        appendDownloadLog(item, "Download completed. Adding cover art...");
+        embedDownloadCover(item)
+          .then((how) => appendDownloadLog(item, how ? `Cover art added (${how}).` : "No cover art added."))
+          .catch((error) => appendDownloadLog(item, `Cover art skipped: ${error.message}`))
+          .finally(() => finishDownloadSuccess(item, { afterCover: true }));
+      } else {
+        finishDownloadSuccess(item);
+      }
     } else {
       item.status = "failed";
       item.phase = "failed";
@@ -1580,6 +1598,95 @@ function removeFileWithRetry(target, attempt = 0) {
     if (attempt < 3) setTimeout(() => removeFileWithRetry(target, attempt + 1), 1500);
     else logMain("warn", `Could not remove partial output ${target}: ${error.message}`);
   });
+}
+
+function finishDownloadSuccess(item, { afterCover = false } = {}) {
+  if (afterCover && (!downloadQueue.items.some((entry) => entry.id === item.id) || item.status !== "muxing" || item.cancelRequested)) {
+    // Cancelled or removed during the cover step: same as a cancel while muxing, the file this app made goes.
+    removePartialOutput(item);
+    pumpDownloadQueue();
+    return;
+  }
+  markDownloadDone(item);
+  if (!afterCover) appendDownloadLog(item, "Download completed.");
+  if (item.toVault) handOffToVault(item);
+  else notifyDownloadFinished(item, true);
+  if (afterCover) {
+    item.updatedAt = new Date().toISOString();
+    persistAndBroadcastDownloadState();
+  }
+}
+
+// ---- cover art for downloads into the vault (item.toVault.cover) ---------------------------------------------------
+
+const COVER_EXTS = new Set([".mp4", ".m4v", ".mov"]);
+
+// Only downloads that go straight into the vault get a cover; the choice is made per download in the capture dialog.
+function downloadCoverWanted(item) {
+  return Boolean(item.toVault && item.toVault.cover) && Boolean(ffmpegPath) && Boolean(item.output) && COVER_EXTS.has(path.extname(item.output).toLowerCase());
+}
+
+/** Runs ffmpeg with args + a JPEG output; true when out was written. */
+function ffmpegToJpeg(args, out) {
+  return new Promise((resolve) => {
+    const child = spawn(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", ...args, "-q:v", "3", out], { windowsHide: true, stdio: "ignore" });
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 30000);
+    child.on("error", () => { clearTimeout(timer); resolve(false); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      let size = 0;
+      try { size = fs.statSync(out).size; } catch {}
+      resolve(code === 0 && size > 0);
+    });
+  });
+}
+
+/** Downloads the page image (an image/* answer of 512 B - 8 MB) to dest. */
+async function fetchPageImage(item, dest) {
+  try {
+    const headers = { "User-Agent": app.userAgentFallback || "Mozilla/5.0", Accept: "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8" };
+    if (item.pageUrl) headers.Referer = item.pageUrl;
+    const res = await fetch(item.pageImage, { headers, redirect: "follow", signal: AbortSignal.timeout(10000) });
+    if (!res.ok || !/^image[/]/i.test(res.headers.get("content-type") || "")) return false;
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length < 512 || buffer.length > 8 * 1024 * 1024) return false;
+    await fs.promises.writeFile(dest, buffer);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Puts cover art into a finished MP4 download: the page image when the extension sent one, else a
+ * representative frame (ffmpeg's thumbnail filter, ~15 % in). Stream copy only; any failure keeps the file as it
+ * was. Resolves to how the cover was made ("" = none).
+ */
+async function embedDownloadCover(item) {
+  const base = item.output;
+  const imgPath = `${base}.cover.img`;
+  const jpgPath = `${base}.cover.jpg`;
+  const outPath = `${base}.cover.part`;
+  try {
+    let how = "";
+    if (item.pageImage && (await fetchPageImage(item, imgPath)) && (await ffmpegToJpeg(["-i", imgPath, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2"], jpgPath))) how = "page image";
+    if (!how) {
+      const duration = Number(item.durationSec) || 0;
+      const at = duration > 0 ? Math.min(duration * 0.15, 120) : 2;
+      const frame = (await ffmpegToJpeg(["-ss", at.toFixed(2), "-i", base, "-frames:v", "1", "-vf", "thumbnail=40,scale=-2:'min(720,ih)'"], jpgPath))
+        || (await ffmpegToJpeg(["-i", base, "-frames:v", "1", "-vf", "scale=-2:'min(720,ih)'"], jpgPath));
+      if (frame) how = "frame from the video";
+    }
+    if (!how) return "";
+    await require("./vault-encode").embedCover({ ffmpegPath, src: base, cover: jpgPath, out: outPath });
+    const [before, after] = await Promise.all([fs.promises.stat(base), fs.promises.stat(outPath)]);
+    if (after.size < before.size * 0.98) throw new Error("output too small");
+    if (item.status !== "muxing" || item.cancelRequested || !downloadQueue.items.some((entry) => entry.id === item.id)) return "";
+    await fs.promises.rename(outPath, base);
+    return how;
+  } finally {
+    await Promise.all([imgPath, jpgPath, outPath].map((file) => fs.promises.rm(file, { force: true }).catch(() => {})));
+  }
 }
 
 function notifyDownloadFinished(item, ok) {
@@ -1648,7 +1755,17 @@ function applyRunnerEvent(itemId, event) {
     appendDownloadLog(item, item.error);
   } else if (event.event === "done") {
     item.output = event.output || item.output;
-    markDownloadDone(item);
+    if (downloadCoverWanted(item)) {
+      // The file is complete; the cover art step runs when the runner exits. Not "done" yet, so the row
+      // goes straight to "Đang gắn ảnh bìa…" instead of flashing done first.
+      item.status = "muxing";
+      item.phase = "cover";
+      item.progress = 100;
+      item.speed = "";
+      item.eta = null;
+    } else {
+      markDownloadDone(item);
+    }
   } else if (event.event === "failed") {
     item.status = "failed";
     item.phase = "failed";
@@ -1909,8 +2026,9 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     isLive: Boolean(raw.is_live ?? raw.isLive),
     renditions: Array.isArray(raw.renditions) ? raw.renditions.map(String) : [],
     pageUrl: String(raw.pageUrl || overrides.pageUrl || ""),
+    pageImage: String(raw.pageImage || overrides.pageImage || "").slice(0, 2048),
     // "Lưu thẳng vào Kho riêng": vault format/quality chosen at confirm time; vault = hand-off state
-    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || "") } : null,
+    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || ""), cover: Boolean(raw.toVault.cover) } : null,
     vault: raw.vault && typeof raw.vault === "object" ? { state: String(raw.vault.state || ""), jobId: String(raw.vault.jobId || ""), error: String(raw.vault.error || "") } : null,
     fileSize: Number(raw.fileSize || 0) || 0,
     finishedAt: raw.finishedAt || "",
@@ -2029,6 +2147,12 @@ function loadDownloadQueue() {
     downloadQueue.items = Array.isArray(data.items)
       ? data.items.map((item) => {
           const normalized = normalizeDownloadItem(item);
+          if (normalized.status === "muxing" && normalized.phase === "cover") {
+            // The download had finished; only the cover art step was cut short. The file is intact.
+            markDownloadDone(normalized);
+            for (const ext of [".cover.img", ".cover.jpg", ".cover.part"]) fs.rmSync(`${normalized.output}${ext}`, { force: true });
+            appendDownloadLog(normalized, "Recovered: the download was complete (cover art skipped).");
+          }
           if (["active", "preparing", "muxing"].includes(normalized.status)) {
             normalized.status = "queued";
             normalized.phase = "queued";
@@ -2046,7 +2170,19 @@ function loadDownloadQueue() {
   }
 }
 
+/** Downloads waiting or running + "Giữ máy chạy tới khi xong" on -> the system does not go to sleep. */
+function updateDownloadKeepAwake() {
+  const busy = settings.keepAwakeUntilDone !== false && downloadQueue.items.some((item) => downloadBusyStatuses.has(item.status));
+  if (busy && downloadPowerBlockerId === null) {
+    try { downloadPowerBlockerId = powerSaveBlocker.start("prevent-app-suspension"); } catch {}
+  } else if (!busy && downloadPowerBlockerId !== null) {
+    try { powerSaveBlocker.stop(downloadPowerBlockerId); } catch {}
+    downloadPowerBlockerId = null;
+  }
+}
+
 function broadcastDownloadState() {
+  updateDownloadKeepAwake();
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send("download:state", downloadSnapshot());
 }
@@ -2323,6 +2459,8 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   next.maxParallelDownloads = clampInt(input.maxParallelDownloads, 1, maxParallelDownloadProcesses, next.maxParallelDownloads);
   next.segmentWorkers = clampInt(input.segmentWorkers, 1, 32, next.segmentWorkers);
   if (typeof input.notifyOnComplete === "boolean") next.notifyOnComplete = input.notifyOnComplete;
+  if (typeof input.keepAwakeUntilDone === "boolean") next.keepAwakeUntilDone = input.keepAwakeUntilDone;
+  if (typeof input.coverOnDownload === "boolean") next.coverOnDownload = input.coverOnDownload;
   if (typeof input.captureBridgeEnabled === "boolean") next.captureBridgeEnabled = input.captureBridgeEnabled;
   next.captureBridgePort = clampInt(input.captureBridgePort, 1024, 65535, next.captureBridgePort);
   if (ignoreShortVideoChoices.has(Number(input.ignoreShortVideosSec))) next.ignoreShortVideosSec = Number(input.ignoreShortVideosSec);
@@ -2644,6 +2782,8 @@ async function handleCapturedMedia(payload = {}) {
 
   const type = engineLinkTypes[String(payload.type || "").toLowerCase()] || "m3u8";
   const pageUrl = String(payload.pageUrl || "");
+  // Page image (video poster / og:image) sent by extension 1.2.1+, used as the download's cover art.
+  const pageImage = /^https?:/i.test(String(payload.pageImage || "")) ? String(payload.pageImage).slice(0, 2048) : "";
   const host = hostFromUrl(pageUrl) || hostFromUrl(url);
   const title = String(payload.pageTitle || "").trim();
   const name = safeOutputStem(title || host || "video");
@@ -2656,6 +2796,7 @@ async function handleCapturedMedia(payload = {}) {
     pageTitle: title,
     host,
     pageUrl,
+    pageImage,
     type,
     url,
     detectedAt: payload.detectedAt || new Date().toISOString(),
@@ -2742,17 +2883,20 @@ async function confirmCapture(payload = {}) {
       if (!vaultApi) throw new Error("Kho riêng không dùng được trên máy này.");
       // Hidden folder inside the vault, named by id: no readable title on disk while it downloads.
       item.output = path.join(await vaultApi.downloadStaging(), `${item.id}.mp4`);
-      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality };
+      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality, cover: payload.cover !== false };
     } else {
       item.output = resolveDownloadOutput({ name });
     }
   } catch (error) {
     return { ok: false, error: error.message };
   }
-  if (toVault !== Boolean(settings.downloadToVault)) {
-    updateSettings({ downloadToVault: toVault }).catch((error) => logMain("warn", `Could not save the vault switch: ${error.message}`));
+  // The “Gắn ảnh bìa” box only shows while the vault switch is on, so only then is its value remembered.
+  const coverChoice = toVault && typeof payload.cover === "boolean" && payload.cover !== (settings.coverOnDownload !== false) ? { coverOnDownload: payload.cover } : {};
+  if (toVault !== Boolean(settings.downloadToVault) || coverChoice.coverOnDownload !== undefined) {
+    updateSettings({ downloadToVault: toVault, ...coverChoice }).catch((error) => logMain("warn", `Could not save the vault switch: ${error.message}`));
   }
   item.pageUrl = capture.pageUrl || "";
+  item.pageImage = capture.pageImage || "";
   item.host = capture.host || item.host;
   appendDownloadLog(
     item,

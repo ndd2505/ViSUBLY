@@ -31,6 +31,9 @@ const SUBTITLE_EXTS = new Set([".srt", ".vtt"]);
 const ACTIVE = new Set(["queued", "running", "paused", "waiting-unlock"]);
 const FINISHED = new Set(["done", "error", "cancelled"]);
 const KEY_TYPES = new Set(["import", "export", "encrypt-all", "decrypt-all"]);
+// "Chạy ngay" may stop these and run them again later: an import commits in one rename at the very end, encrypt /
+// decrypt-all skip items already converted. Exports (partly moved out) and moves are never interrupted.
+const PREEMPTABLE = new Set(["import", "encrypt-all", "decrypt-all", "previews"]);
 const FORMATS = new Set(["keep", "av1", "hevc"]);
 const QUALITIES = new Set(["visual", "compact"]);
 // Progress weights of a re-encode: quality analysis, encode (+ encrypt), read-back check.
@@ -38,6 +41,8 @@ const ANALYZE_WEIGHT = 10;
 const ENCODE_WEIGHT = 82;
 const VERIFY_WEIGHT = 8;
 const SOURCE_CHANGED = "File gốc đã thay đổi trong lúc chép (có thể đang tải dở). Hãy thử lại khi file đã xong.";
+
+const COVER_EXTS = new Set([".mp4", ".m4v", ".mov"]);
 
 const STAGE_LABELS = {
   prepare: "Chuẩn bị",
@@ -53,7 +58,8 @@ const STAGE_LABELS = {
   decrypt: "Giải mã",
   convert: "Chuyển đổi",
   commit: "Đổi sang thư mục mới",
-  cleanup: "Dọn dẹp"
+  cleanup: "Dọn dẹp",
+  preview: "Tạo video xem trước"
 };
 
 function formatBytes(bytes) {
@@ -141,6 +147,7 @@ class VaultJobs extends EventEmitter {
     };
     this.jobs = [];
     this.running = null;
+    this.order = 0; // queue position: lower runs first ("Đưa lên đầu" gives a job the lowest one)
     this.paused = false;
     this.lastEmit = 0;
     this.emitTimer = null;
@@ -206,6 +213,7 @@ class VaultJobs extends EventEmitter {
       createdAt: this.o.now(),
       startedAt: null,
       finishedAt: null,
+      order: ++this.order,
       ...fields
     };
   }
@@ -238,6 +246,7 @@ class VaultJobs extends EventEmitter {
         name: file.title || path.basename(file.path, path.extname(file.path)),
         detail: file.path,
         size: Number(file.size) || 0,
+        duration: Number(file.duration) > 0 ? Number(file.duration) : 0, // for the queue's time estimate
         options: { deleteOriginal: Boolean(deleteOriginal || discardSource), discardSource: Boolean(discardSource), format, quality },
         source: { path: file.path, subtitles: (file.subtitles || []).filter(Boolean), group: file.group || "", title: file.title || "" },
         ...(file.origin ? { origin: String(file.origin) } : {})
@@ -247,7 +256,7 @@ class VaultJobs extends EventEmitter {
   }
 
   /** items: [{ id, title, size }] */
-  enqueueExport(items, { destDir, removeFromVault = false } = {}) {
+  enqueueExport(items, { destDir, removeFromVault = false, embedCover = false } = {}) {
     if (!destDir) throw vaultError("no-dest", "Chưa chọn thư mục để lấy video ra.");
     if (this.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
     return this._add((items || []).map((item) => this._newJob("export", {
@@ -255,7 +264,7 @@ class VaultJobs extends EventEmitter {
       detail: destDir,
       size: Number(item.size) || 0,
       itemId: item.id,
-      options: { destDir, removeFromVault: Boolean(removeFromVault) }
+      options: { destDir, removeFromVault: Boolean(removeFromVault), embedCover: Boolean(embedCover) }
     })));
   }
 
@@ -267,6 +276,16 @@ class VaultJobs extends EventEmitter {
   enqueueDecryptAll({ removeLockOnDone = true } = {}) {
     if (this.jobs.some((j) => (j.type === "encrypt-all" || j.type === "decrypt-all") && ACTIVE.has(j.status))) throw vaultError("busy", "Đang chuyển đổi Kho.");
     return this._add([this._newJob("decrypt-all", { name: "Giải mã các video trong Kho", options: { removeLockOnDone } })]);
+  }
+
+  /** Hover previews for ids (made again when their length differs from sec). One batch job at a time. */
+  enqueuePreviews(ids, { sec = 15 } = {}) {
+    if (!this.o.encoder || !this.o.encoder.makePreview) throw vaultError("format-soon", "Máy này chưa tạo được video xem trước.");
+    if (this.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
+    if (this.jobs.some((j) => j.type === "previews" && ACTIVE.has(j.status))) throw vaultError("busy", "Đang tạo video xem trước.");
+    const list = [...new Set((ids || []).filter((id) => store.ITEM_ID_RE.test(String(id))))];
+    if (!list.length) return [];
+    return this._add([this._newJob("previews", { name: `Tạo video xem trước cho ${list.length} video`, options: { ids: list, sec } })]);
   }
 
   enqueueMove({ targetDir }) {
@@ -288,6 +307,30 @@ class VaultJobs extends EventEmitter {
     }
     this._emit(true);
     return true;
+  }
+
+  /**
+   * "Đưa lên đầu": a queued job runs next. now ("Chạy ngay"): the running job also stops and goes back to the
+   * queue right behind it (it restarts from the beginning later). Only PREEMPTABLE jobs are interrupted.
+   * Returns { preempted } or false.
+   */
+  prioritize(id, { now = false } = {}) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job || !(job.status === "queued" || job.status === "waiting-unlock")) return false;
+    const others = this.jobs.filter((j) => j !== job && ACTIVE.has(j.status));
+    job.order = others.reduce((min, j) => Math.min(min, j.order), job.order) - 1;
+    let preempted = null;
+    const current = this.running && this.running.job;
+    if (now && current && current !== job && PREEMPTABLE.has(current.type) && job.status === "queued") {
+      current.ctl.preempted = true;
+      current.ctl.abort.abort();
+      this._wake(current.ctl);
+      preempted = current.id;
+    }
+    if (now && this.paused) this.resumeAll();
+    this._emit(true);
+    this._pump();
+    return { preempted };
   }
 
   cancelAll() {
@@ -380,8 +423,8 @@ class VaultJobs extends EventEmitter {
     if (this.running || this.paused) return;
     const vault = this.o.getVault();
     if (!vault) return;
-    for (const job of this.jobs) {
-      if (job.status !== "queued") continue;
+    const queued = this.jobs.filter((j) => j.status === "queued").sort((a, b) => a.order - b.order);
+    for (const job of queued) {
       if (this._needsKey(job, vault) && vault.isLocked) {
         job.status = "waiting-unlock";
         this._emit(true);
@@ -394,7 +437,7 @@ class VaultJobs extends EventEmitter {
   }
 
   async _run(job) {
-    job.ctl = { cancelled: false, paused: this.paused, lockedAbort: false, waiters: [], samples: [], abort: new AbortController() };
+    job.ctl = { cancelled: false, paused: this.paused, lockedAbort: false, preempted: false, waiters: [], samples: [], abort: new AbortController() };
     Object.assign(job, { status: "running", startedAt: this.o.now(), bytesDone: 0, percent: 0, speed: 0, etaSec: null, error: null, warning: null, encode: null });
     this._emit(true);
     let outcome = "done";
@@ -404,10 +447,12 @@ class VaultJobs extends EventEmitter {
       else if (job.type === "encrypt-all") await this._runConvertAll(job, true);
       else if (job.type === "decrypt-all") await this._runConvertAll(job, false);
       else if (job.type === "move") await this._runMove(job);
+      else if (job.type === "previews") await this._runPreviews(job);
       else throw vaultError("unknown-job", "Việc không hợp lệ.");
     } catch (rawError) {
       const error = friendlyError(rawError);
-      if (error.code === "cancelled") outcome = "cancelled";
+      if (job.ctl.preempted && !job.ctl.cancelled) outcome = "preempted";
+      else if (error.code === "cancelled") outcome = "cancelled";
       else if (error.code === "locked") outcome = "waiting-unlock";
       else {
         outcome = "error";
@@ -418,6 +463,9 @@ class VaultJobs extends EventEmitter {
     this.running = null;
     if (outcome === "waiting-unlock") {
       Object.assign(job, { status: "waiting-unlock", bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null });
+    } else if (outcome === "preempted") {
+      // Back in the queue, keeping its (low) order: it runs again right after the job that took its place.
+      Object.assign(job, { status: "queued", bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, encode: null, startedAt: null, warning: null });
     } else {
       this._finish(job, outcome);
     }
@@ -451,7 +499,7 @@ class VaultJobs extends EventEmitter {
   async _checkpoint(job) {
     const ctl = job.ctl;
     for (;;) {
-      if (ctl.cancelled) throw vaultError("cancelled", "Đã huỷ.");
+      if (ctl.cancelled || ctl.preempted) throw vaultError("cancelled", "Đã huỷ.");
       if (ctl.lockedAbort) throw vaultError("locked", "Kho riêng đã khoá.");
       if (!ctl.paused) return;
       job.status = "paused";
@@ -648,6 +696,17 @@ class VaultJobs extends EventEmitter {
         thumb = encrypted ? "thumb.vsb" : "thumb.jpg";
         await vault.writeItemBlob(stage, thumb, jpg, { fileKey, aad: `thumb:${id}` });
       }
+      // Hover preview, from the plain source (cheap here; later it has to be read back through the cipher).
+      let preview = null;
+      const previewWant = this._previewSettings();
+      if (previewWant.enabled) {
+        await this._checkpoint(job);
+        const clip = await this._buildPreview(job, fastMove ? videoPath : src.path, probe, previewWant.sec).catch(() => null);
+        if (clip) {
+          preview = { file: encrypted ? "preview.vsb" : "preview.mp4", sec: previewWant.sec, at: this.o.now() };
+          await vault.writeItemBlob(stage, preview.file, clip, { fileKey, aad: `preview:${id}` });
+        }
+      }
       const addSubtitle = async (buffer, name, subExt, source) => {
         const index = subtitles.length;
         const file = encrypted ? `sub-${index}.vsb` : index === 0 ? `${stem}${subExt}` : `${stem}.${index + 1}${subExt}`;
@@ -712,6 +771,7 @@ class VaultJobs extends EventEmitter {
         ...(encrypted ? { fileKey: fileKey.toString("base64") } : {}),
         video: videoName,
         thumb,
+        ...(preview ? { preview } : {}),
         subtitles: subtitles.map(({ file, name, ext: e }) => ({ file, name, ext: e })),
         resume: null
       };
@@ -814,7 +874,7 @@ class VaultJobs extends EventEmitter {
         if (analysis.keepOriginal) return null;
         return { format, info, analysis };
       } catch (error) {
-        if (job.ctl.cancelled || job.ctl.lockedAbort || (error && error.code === "cancelled")) throw this._abortError(job);
+        if (job.ctl.cancelled || job.ctl.lockedAbort || job.ctl.preempted || (error && error.code === "cancelled")) throw this._abortError(job);
         if (error && (error.code === "locked")) throw error;
         if (!error || error.code !== "encoder-failed") {
           throw vaultError((error && error.code) || "analyze-failed", (error && error.message) || "Không phân tích được video.");
@@ -878,7 +938,7 @@ class VaultJobs extends EventEmitter {
     } catch (error) {
       run.kill();
       await writer.abort();
-      if (job.ctl.cancelled || job.ctl.lockedAbort) throw this._abortError(job);
+      if (job.ctl.cancelled || job.ctl.lockedAbort || job.ctl.preempted) throw this._abortError(job);
       if (error && error.code === "encoder-failed") {
         throw vaultError("encoder-failed", "Bộ nén dừng giữa chừng. Bản gốc vẫn được giữ nguyên.");
       }
@@ -902,7 +962,9 @@ class VaultJobs extends EventEmitter {
       job.stages = ["prepare", meta.encrypted ? "decrypt" : "export", "finalize", ...(job.options.removeFromVault ? ["cleanup"] : [])];
       await fsp.mkdir(destDir, { recursive: true });
       if (store.isInside(destDir, vault.dir) || store.samePath(destDir, vault.dir)) throw vaultError("inside-vault", "Hãy chọn một thư mục nằm ngoài Kho.");
-      await this._checkSpace(destDir, EXPORT_RESERVE + meta.size);
+      // Cover art: MP4-family files with a cover, when the setting is on. Needs a second copy for a moment.
+      const withCover = Boolean(job.options.embedCover && meta.thumb && COVER_EXTS.has(String(meta.ext || "").toLowerCase()) && this.o.encoder && this.o.encoder.embedCover);
+      await this._checkSpace(destDir, EXPORT_RESERVE + meta.size * (withCover ? 2 : 1));
       const finalPath = await uniqueFilePath(destDir, store.safeFileStem(meta.title), meta.ext);
       const partPath = `${finalPath}.part`;
       this._stage(job, meta.encrypted ? "decrypt" : "export");
@@ -912,7 +974,9 @@ class VaultJobs extends EventEmitter {
         throw vaultError("verify-failed", "Video trong Kho bị hỏng nên không lấy ra được.");
       }
       this._stage(job, "finalize");
-      await store.renameRetry(partPath, finalPath);
+      let coverEmbedded = false;
+      if (withCover) coverEmbedded = await this._embedExportCover(job, vault, meta, partPath, finalPath);
+      if (!coverEmbedded) await store.renameRetry(partPath, finalPath);
       const finalStem = path.basename(finalPath, meta.ext);
       for (const [index, sub] of (meta.subtitles || []).entries()) {
         try {
@@ -921,7 +985,7 @@ class VaultJobs extends EventEmitter {
           await fsp.writeFile(subPath, buffer);
         } catch {}
       }
-      job.result = { path: finalPath };
+      job.result = { path: finalPath, coverEmbedded };
     } finally {
       await reader.close();
     }
@@ -930,6 +994,94 @@ class VaultJobs extends EventEmitter {
       await vault.deleteItem(job.itemId);
       job.result.removed = true;
     }
+  }
+
+  /**
+   * The verified .part (exact bytes from the vault) -> stream copy with the cover -> sanity check -> finalPath.
+   * Any failure keeps the plain export: true only when finalPath now holds the file with the cover.
+   */
+  async _embedExportCover(job, vault, meta, partPath, finalPath) {
+    const coverPath = `${finalPath}.cover.jpg`;
+    const outPath = `${finalPath}.cover.part`;
+    try {
+      const jpeg = await vault.readThumb(meta.id);
+      if (!jpeg || !jpeg.length) return false;
+      await fsp.writeFile(coverPath, jpeg);
+      await this.o.encoder.embedCover({ src: partPath, cover: coverPath, out: outPath, signal: job.ctl.abort.signal });
+      const [before, after] = await Promise.all([fsp.stat(partPath), fsp.stat(outPath)]);
+      // Same streams copied: the size can only grow by about the picture (minus a dropped older cover).
+      if (after.size < before.size * 0.98) throw new Error("output too small");
+      if (this.o.probe) {
+        const [a, b] = await Promise.all([this.o.probe(partPath), this.o.probe(outPath)]);
+        if (a && b && a.duration && Math.abs((b.duration || 0) - a.duration) > 1) throw new Error("duration changed");
+      }
+      await store.renameRetry(outPath, finalPath);
+      await fsp.unlink(partPath).catch(() => {});
+      return true;
+    } catch (error) {
+      await fsp.unlink(outPath).catch(() => {});
+      if (job.ctl.abort.signal.aborted) {
+        await fsp.unlink(partPath).catch(() => {});
+        throw error;
+      }
+      return false;
+    } finally {
+      await fsp.unlink(coverPath).catch(() => {});
+    }
+  }
+
+  // ---- hover previews ------------------------------------------------------------------------------------
+
+  _previewSettings() {
+    const want = this.o.previewSettings ? this.o.previewSettings() : null;
+    if (!want || !want.enabled || !this.o.encoder || !this.o.encoder.makePreview) return { enabled: false, sec: 0 };
+    return { enabled: true, sec: Math.max(5, Math.min(60, Number(want.sec) || 15)) };
+  }
+
+  /** MP4 bytes of a preview made from input (a path or a loopback URL), or throws. Never touches the disk. */
+  _buildPreview(job, input, probe, sec) {
+    return this.o.encoder.makePreview({ src: input, duration: probe && probe.duration, height: probe && probe.height, sec, signal: job.ctl.abort.signal });
+  }
+
+  async _runPreviews(job) {
+    const vault = this._vault();
+    vault.requireUnlocked();
+    this._stage(job, "prepare");
+    const sec = Math.max(5, Math.min(60, Number(job.options.sec) || 15));
+    const all = await vault.listItems();
+    const items = all.filter((item) => !item.broken && job.options.ids.includes(item.id));
+    job.stages = ["prepare", "preview", "finalize"];
+    job.count = items.length;
+    job.doneCount = job.doneCount && job.doneCount <= items.length ? job.doneCount : 0;
+    this._stage(job, "preview");
+    let failed = 0;
+    {
+      for (const item of items) {
+        await this._checkpoint(job);
+        if (item.previewSec === sec) {
+          job.doneCount += 1;
+          continue;
+        }
+        job.currentName = item.title;
+        job.percent = Math.min(99, (job.doneCount / Math.max(1, items.length)) * 100);
+        this._emit(false);
+        let source = null;
+        try {
+          source = await this.o.previewSource(item.id);
+          const clip = await this._buildPreview(job, source.input, { duration: item.duration, height: item.height }, sec);
+          await vault.setPreview(item.id, clip, sec);
+        } catch (error) {
+          if (job.ctl.cancelled || job.ctl.preempted || job.ctl.lockedAbort) throw error;
+          failed += 1;
+        } finally {
+          if (source && source.close) await source.close().catch(() => {});
+        }
+        job.doneCount += 1;
+      }
+    }
+    this._stage(job, "finalize");
+    job.result = { made: items.length - failed, failed };
+    if (failed) job.warning = { code: "preview-failed", message: `${failed} video không tạo được video xem trước (file lạ hoặc hỏng); khi rê chuột sẽ phát thẳng video.` };
   }
 
   // ---- encrypt / decrypt everything -------------------------------------------------------------------
@@ -989,6 +1141,16 @@ class VaultJobs extends EventEmitter {
           thumb = null;
         }
       }
+      let preview = null;
+      if (meta.preview && meta.preview.file) {
+        try {
+          const clip = await vault.readItemBlob(meta, meta.preview.file, `preview:${id}`);
+          preview = { ...meta.preview, file: toEncrypted ? "preview.vsb" : "preview.mp4" };
+          await vault.writeItemBlob(stage, preview.file, clip, { fileKey, aad: `preview:${id}` });
+        } catch {
+          preview = null;
+        }
+      }
       const subtitles = [];
       for (const [index, sub] of (meta.subtitles || []).entries()) {
         const buffer = await vault.readItemBlob(meta, sub.file, `sub:${id}:${index}`);
@@ -997,6 +1159,8 @@ class VaultJobs extends EventEmitter {
         subtitles.push({ file, name: sub.name, ext: sub.ext });
       }
       const next = { ...meta, encrypted: toEncrypted, video: videoName, thumb, subtitles, sha256: meta.sha256 || done.sha256 };
+      if (preview) next.preview = preview;
+      else delete next.preview;
       if (toEncrypted) next.fileKey = fileKey.toString("base64");
       else delete next.fileKey;
       await this._checkpoint(job);
@@ -1076,6 +1240,9 @@ class VaultJobs extends EventEmitter {
       if (await store.exists(targetItems)) await fsp.rmdir(targetItems); // empty folder only; anything else is an error
       await store.renameRetry(movingItems, targetItems);
       await store.rmRetry(movingRoot);
+      for (const name of [store.FOLDERS_SEALED, store.FOLDERS_PLAIN]) {
+        if (await store.exists(path.join(source, name))) await fsp.copyFile(path.join(source, name), path.join(target, name));
+      }
       // Commit point: from here on the target is the vault.
       await store.writeHeader(target, { ...vault.header, movedFrom: { dir: source, at: new Date(this.o.now()).toISOString() } });
     } catch (error) {
@@ -1092,6 +1259,7 @@ class VaultJobs extends EventEmitter {
       }
       await store.rmRetry(movingRoot).catch(() => {});
       await fsp.rmdir(targetItems).catch(() => {});
+      for (const name of [store.FOLDERS_SEALED, store.FOLDERS_PLAIN]) await fsp.unlink(path.join(target, name)).catch(() => {});
       await fsp.unlink(journal).catch(() => {});
       throw error;
     }
@@ -1111,4 +1279,4 @@ class VaultJobs extends EventEmitter {
   }
 }
 
-module.exports = { VaultJobs, quickFingerprint, formatBytes, STAGE_LABELS, DEFAULT_RESERVE, FORMATS, QUALITIES };
+module.exports = { VaultJobs, quickFingerprint, formatBytes, STAGE_LABELS, DEFAULT_RESERVE, FORMATS, QUALITIES, PREEMPTABLE };

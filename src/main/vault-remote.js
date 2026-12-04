@@ -496,15 +496,45 @@ class VaultRemote extends EventEmitter {
         codecs: codecString({ videoCodec: item.videoCodec, width: item.width, height: item.height, tenBit: item.tenBit }),
         direct,
         fragmented,
-        thumbUrl: item.hasThumb ? `${base}/thumb/${id}.jpg` : null,
+        thumbUrl: item.hasThumb ? `${base}/thumb/${id}.jpg${item.thumbAt ? `?v=${item.thumbAt}` : ""}` : null,
         directUrl: direct ? `${base}/media/${id}.mp4` : null,
         hlsUrl: direct && fragmented ? `${base}/hls/${id}/index.m3u8` : null,
         txUrl: `${base}/tx/${id}/index.m3u8`,
         subtitles: (item.subtitles || []).map((s) => ({ index: s.index, name: s.name, url: `${base}/sub/${id}/${s.index}.vtt` })),
-        resume: item.resume || null
+        resume: item.resume || null,
+        watched: Boolean(item.watched)
       };
     });
-    return { available: true, items };
+    // Folder description / cover (A3). An image cover travels as a data: URL; an item cover is that item's thumb.
+    let folders = {};
+    if (typeof this.provider.folders === "function") {
+      try {
+        for (const [name, f] of Object.entries((await this.provider.folders()) || {})) {
+          const coverItem = f.cover && f.cover.kind === "item" ? items.find((i) => i.id === f.cover.itemId) : null;
+          folders[name] = { desc: f.desc || "", coverUrl: f.image || (coverItem && coverItem.thumbUrl) || null };
+        }
+      } catch {
+        folders = {};
+      }
+    }
+    const canLock = typeof this.provider.canLock === "function" ? Boolean(this.provider.canLock()) : false;
+    return { available: true, items, folders, canLock };
+  }
+
+  /** Position saved from the phone ("Vị trí đang xem tự lưu về máy tính"); watched=true at the end. */
+  async saveResume(id, position, watched) {
+    if (!this.provider.available() || typeof this.provider.saveResume !== "function") return { ok: false, code: "locked" };
+    if (!ID_RE.test(String(id || ""))) return { ok: false, code: "bad-id" };
+    const seconds = Number(position);
+    await this.provider.saveResume(id, Number.isFinite(seconds) && seconds > 0 ? seconds : null, typeof watched === "boolean" ? watched : undefined);
+    return { ok: true };
+  }
+
+  /** "Khoá" on the phone locks the vault on the PC (only when it has a PIN). */
+  lock() {
+    if (!this.provider.available() || typeof this.provider.lock !== "function" || !(this.provider.canLock && this.provider.canLock())) return { ok: false, code: "no-lock" };
+    this.provider.lock();
+    return { ok: true };
   }
 
   /** GET/HEAD /api/vault/:key/<rest>. Returns false when the route is not ours. */

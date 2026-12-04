@@ -84,6 +84,7 @@ const screenTitles = {
   player: "Trình phát",
   upscale: "Nâng cấp video",
   vault: "Kho riêng",
+  "vault-jobs": "Tiến trình",
   settings: "Cài đặt"
 };
 const systemDarkQuery = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -105,7 +106,7 @@ const state = {
     actionError: ""
   },
   paste: { home: "", download: "", busy: "", error: "", errorFor: "" },
-  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, busy: false, error: "" },
+  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, cover: true, busy: false, error: "" },
   pairing: { code: "", expiresAt: 0, loading: false, error: "", confirmRevoke: false, notice: "" },
   recent: [],
   player: {
@@ -210,6 +211,7 @@ const iconPaths = {
   video: '<path d="M4 6h11v12H4z"/><path d="m15 10 5-3v10l-5-3z"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/>',
   retry: '<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4.6h4.6"/>',
+  arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
   arrowL: '<path d="M19 12H5"/><path d="m11 6-6 6 6 6"/>',
   plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
@@ -231,7 +233,13 @@ const iconPaths = {
   vault: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M12 8.8V7M12 17v-1.8M15.2 12H17M7 12h1.8M7 20v1M17 20v1"/>',
   trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
+  chevronRight: '<path d="m9 5 7 7-7 7"/>',
+  more: '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
+  folderMove: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 13h6"/><path d="m13 10.5 2.5 2.5-2.5 2.5"/>',
+  folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6"/><path d="M9 13h6"/>',
   out: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5L5 20"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/>',
@@ -269,7 +277,7 @@ function setScreen(screen) {
   if (leavingUpscale && typeof upscaleLeave === "function") upscaleLeave();
   if (screen === "upscale" && typeof upscaleEnter === "function") upscaleEnter();
   if (leavingVault && typeof vaultLeave === "function") vaultLeave();
-  if (screen === "vault" && typeof vaultEnter === "function") vaultEnter();
+  if ((screen === "vault" || screen === "vault-jobs") && typeof vaultEnter === "function") vaultEnter();
   if (screen === "download") refreshDiskSpace();
   if (screen === "settings") {
     state.pairing.confirmRevoke = false;
@@ -408,7 +416,7 @@ function renderPlayerWhileFullscreen() {
 }
 
 function captureScrollSnapshot() {
-  const selectors = [".main", ".screen", ".player-transcript", ".folder-screen", ".dl-log"];
+  const selectors = [".main", ".screen", ".player-transcript", ".folder-screen", ".dl-log", ".vault-imp-list", ".dialog.vault-import"];
   return selectors
     .map((selector) => {
       const element = document.querySelector(selector);
@@ -536,6 +544,7 @@ function renderScreen() {
   if (state.screen === "settings") return renderSettings();
   if (state.screen === "upscale" && typeof renderUpscale === "function") return renderUpscale();
   if (state.screen === "vault" && typeof renderVault === "function") return renderVault();
+  if (state.screen === "vault-jobs" && typeof renderVaultJobsScreen === "function") return renderVaultJobsScreen();
   return renderHome();
 }
 
@@ -602,7 +611,7 @@ function renderHomeDownload(item) {
   const preparing = item.status === "preparing";
   const percent = progressPercent(item);
   const right = muxing
-    ? `<span class="row-status is-warn">Đang ghép MP4</span>`
+    ? `<span class="row-status is-warn">${item.phase === "cover" ? "Đang gắn ảnh bìa" : "Đang ghép MP4"}</span>`
     : preparing
       ? `<span class="row-status">Đang kiểm tra link</span>`
       : `<span class="row-status">${percent}%</span>`;
@@ -732,7 +741,7 @@ function renderDownloadRow(item) {
   let statusText = "";
   let statusClass = "";
   if (status === "muxing") {
-    statusText = "Đang ghép thành MP4…";
+    statusText = item.phase === "cover" ? "Đang gắn ảnh bìa…" : "Đang ghép thành MP4…";
     statusClass = "is-warn";
   } else if (status === "preparing") {
     statusText = "Đang kiểm tra link…";
@@ -871,7 +880,7 @@ function renderCaptureDialog() {
             </div>
           </fieldset>
         ` : ""}
-        ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy) : ""}
+        ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy, c.cover) : ""}
         ${toVault ? "" : `
         <div class="save-row">
           <span class="save-dir">Lưu vào <strong title="${escapeAttr(dir)}">${escapeHtml(dir || "thư mục mặc định")}</strong></span>
@@ -916,6 +925,7 @@ function renderSettings() {
   // Connections per video: 8 = automatic (the engine backs off when a site limits connections).
   const conns = Number(s.segmentWorkers) || 8;
   const notify = s.notifyOnComplete !== false;
+  const keepAwake = s.keepAwakeUntilDone !== false;
   const dir = currentDownloadDir();
   return `
     <section class="screen settings-screen">
@@ -955,6 +965,10 @@ function renderSettings() {
             <div class="setting-row">
               <div class="setting-text"><span class="setting-label">Thông báo khi tải xong</span><span class="setting-hint">Hiện thông báo Windows khi một video tải xong</span></div>
               <button type="button" class="switch ${notify ? "is-on" : ""}" role="switch" aria-checked="${notify}" aria-label="Thông báo khi tải xong" data-action="toggle-notify"><span class="switch-knob"></span></button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-text"><span class="setting-label">Giữ máy chạy tới khi xong</span><span class="setting-hint">Cho cả Tải xuống và Kho riêng: máy không tự ngủ khi còn việc, khoá máy hay tắt màn hình vẫn chạy tiếp; tự tắt khi hết việc. Gập nắp laptop hoặc bấm Ngủ thì vẫn dừng.</span></div>
+              <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-action="toggle-keep-awake"><span class="switch-knob"></span></button>
             </div>
           </section>
 
@@ -1256,6 +1270,7 @@ function renderRemoteModal() {
         ${state.remote.loading
           ? `<div class="qr-box is-loading"><span class="spinner" aria-hidden="true"></span><span>Đang bật…</span></div>`
           : `<img class="qr-box" src="${escapeAttr(state.remote.qrUrl)}" alt="Mã QR để mở Remote trên điện thoại" width="232" height="232">`}
+        ${!state.remote.loading && state.remote.addresses?.length ? `<p class="dialog-note" data-remote-addresses>Không quét được? Mở Safari trên iPhone, gõ <b>${escapeHtml(state.remote.addresses[0])}</b>${state.remote.addresses.length > 1 ? ` (hoặc ${state.remote.addresses.slice(1).map(escapeHtml).join(", ")})` : ""} rồi bấm Kết nối.</p>` : ""}
         <p class="dialog-note">${state.remote.awake ? "Máy tính đang được giữ thức để phát video; màn hình vẫn có thể tắt." : "Khi phát qua Remote, máy tính được giữ thức; màn hình vẫn có thể tắt."}</p>
         <div class="dialog-actions is-center">
           ${state.remote.loading ? "" : btn("Sao chép link", "copy-remote-link", "secondary")}
@@ -1940,6 +1955,12 @@ document.addEventListener("click", async (event) => {
   if (action === "set-connections") return updateSettings({ segmentWorkers: Number(actionEl.dataset.value) });
   if (action === "set-short-videos") return updateSettings({ ignoreShortVideosSec: Number(actionEl.dataset.value) });
   if (action === "toggle-notify") return updateSettings({ notifyOnComplete: !(state.settings?.notifyOnComplete !== false) });
+  if (action === "toggle-capture-cover") {
+    state.capture.cover = !state.capture.cover;
+    render();
+    return undefined;
+  }
+  if (action === "toggle-keep-awake") return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
   if (action === "new-pairing-code") return ensurePairingCode(true);
   if (action === "open-extension-folder") {
     const result = await desktop.app.openExtensionFolder();
@@ -2509,6 +2530,7 @@ function captureGoesToVault() {
 function primeCaptureForm() {
   const capture = state.capture.queue[0];
   state.capture.toVault = Boolean(state.settings && state.settings.downloadToVault);
+  state.capture.cover = !(state.settings && state.settings.coverOnDownload === false);
   state.capture.name = capture ? String(capture.name || "") : "";
   state.capture.quality = capture ? defaultVariantKey(capture) : "";
   state.capture.error = "";
@@ -2542,6 +2564,7 @@ async function confirmCurrentCapture(start) {
       name: state.capture.name.trim() || capture.name,
       quality: state.capture.quality,
       toVault: captureGoesToVault(),
+      cover: Boolean(state.capture.cover),
       start
     });
   } catch (error) {
@@ -2835,6 +2858,8 @@ function startRemote() {
       state.remote.qrUrl = info?.qrUrl || null;
       state.remote.testUrl = info?.pairingUrl || (info?.baseUrl ? `${info.baseUrl}/?token=${info.pairingToken}` : null);
       state.remote.running = Boolean(info?.running ?? true);
+      // Typed by hand when the QR cannot be scanned (real adapters only; no token, the PC then asks “Cho phép”).
+      state.remote.addresses = Array.isArray(info?.addresses) && info?.port ? info.addresses.filter((a) => !a.virtual).slice(0, 3).map((a) => `http://${a.address}:${info.port}`) : [];
       if (Array.isArray(info?.devices)) state.remote.devices = info.devices;
       state.remote.loading = false;
       if (!state.remote.qrUrl) showToast("Không bật được Remote iPhone");
@@ -3361,7 +3386,7 @@ function dragHasFiles(event) {
 function setDropActive(active) {
   if (!dropOverlay) return;
   if (active) {
-    dropOverlay.querySelector("[data-drop-text]").textContent = state.screen === "vault"
+    dropOverlay.querySelector("[data-drop-text]").textContent = state.screen === "vault" || state.screen === "vault-jobs"
       ? "Thả video hoặc thư mục để chuyển vào Kho riêng"
       : state.screen === "folder"
         ? "Thả thư mục để mở trong Thư viện"
@@ -3414,7 +3439,7 @@ function initDropBridge() {
 async function handleDroppedPaths(paths) {
   if (!paths.length) return;
   // On the vault screen everything dropped goes to the transfer dialog (folders, videos, subtitles).
-  if (state.screen === "vault" && typeof vaultOnDrop === "function" && vaultOnDrop(paths)) return;
+  if ((state.screen === "vault" || state.screen === "vault-jobs") && typeof vaultOnDrop === "function" && vaultOnDrop(paths)) return;
   const kinds = typeof desktop.fileKinds === "function"
     ? await desktop.fileKinds(paths)
     : paths.map((p) => ({ path: p, kind: pathExtension(p) ? "file" : "folder" }));

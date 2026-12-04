@@ -27,6 +27,10 @@ const MOVING_DIR = ".moving";
 const INCOMING_DIR = ".incoming";
 const MOVE_JOURNAL = ".move.json";
 const LOCK_FILE = ".lock";
+// Folder name -> { desc, cover: { kind: "auto" | "item" | "image", itemId, jpeg (base64) }, updatedAt }.
+// Sealed with the meta key while the vault has a lock (folder names and pictures are private too).
+const FOLDERS_PLAIN = "folders.json";
+const FOLDERS_SEALED = "folders.vsm";
 const DEFAULT_SUBFOLDER = "ViSUBLY Vault";
 const FORMAT = "visubly-vault";
 const VERSION = 1;
@@ -34,6 +38,8 @@ const MAX_DEVICES = 10;
 const LOCK_STALE_MS = 3 * 60 * 1000;
 const LOCK_HEARTBEAT_MS = 60 * 1000;
 const ITEM_ID_RE = /^[0-9a-f]{32}$/;
+const MAX_THUMB_BYTES = 2 * 1024 * 1024;
+const MAX_PREVIEW_BYTES = 24 * 1024 * 1024;
 // Entries Windows puts in drive roots: a folder holding only these counts as empty.
 const IGNORABLE_ENTRIES = new Set(["system volume information", "$recycle.bin", "desktop.ini", "thumbs.db", ".ds_store", "recycler"]);
 const VIDEO_MIME = {
@@ -401,6 +407,7 @@ class Vault {
   async enableLock(pin, device) {
     if (this.hasLock) throw vaultError("already-locked", "Kho đã có khoá.");
     if (!vc.normalizePin(pin)) throw vaultError("bad-pin", "Mã PIN phải gồm đúng 4 chữ số.");
+    const folders = await this.readFolders();
     const mk = vc.randomKey();
     const recoveryCode = vc.generateRecoveryCode();
     const header = { ...this.header, lock: { kdf: { alg: "scrypt", ...vc.SCRYPT_PARAMS }, devices: [], recovery: null } };
@@ -408,6 +415,7 @@ class Vault {
     header.lock.recovery = this._recoveryEntry(mk, recoveryCode, header);
     await this._saveHeader(header);
     this._setMasterKey(mk);
+    await this.writeFolders(folders); // plain -> sealed
     return { recoveryCode };
   }
 
@@ -473,7 +481,9 @@ class Vault {
     if (!this.hasLock) return;
     const items = await this.listItems();
     if (items.some((item) => item.encrypted || item.broken)) throw vaultError("still-encrypted", "Vẫn còn video đang được mã hoá trong Kho.");
+    const folders = await this.readFolders();
     await this._saveHeader({ ...this.header, lock: null });
+    await this.writeFolders(folders); // sealed -> plain
     this.lock();
   }
 
@@ -586,8 +596,12 @@ class Vault {
       format: meta.format || "keep",
       encrypted: Boolean(meta.encrypted),
       hasThumb: Boolean(meta.thumb),
+      thumbAt: meta.thumbAt || 0,
+      previewSec: (meta.preview && meta.preview.sec) || 0,
+      previewAt: (meta.preview && meta.preview.at) || 0,
       subtitles: (meta.subtitles || []).map((s, index) => ({ index, name: s.name, ext: s.ext })),
       resume: meta.resume || null,
+      watched: Boolean(meta.watched),
       quick: meta.quick || "",
       tenBit: Boolean(meta.tenBit),
       media: meta.media || null,
@@ -634,6 +648,42 @@ class Vault {
     return this.readItemBlob(meta, meta.thumb, `thumb:${id}`);
   }
 
+  /** Replaces the cover picture with JPEG bytes (encrypted with the item's file key when the item is). */
+  async setThumb(id, jpeg) {
+    if (!Buffer.isBuffer(jpeg) || jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[2] !== 0xff) {
+      throw vaultError("bad-image", "Ảnh bìa không hợp lệ.");
+    }
+    if (jpeg.length > MAX_THUMB_BYTES) throw vaultError("bad-image", "Ảnh bìa quá lớn.");
+    const meta = await this.readMeta(id);
+    const dir = this.itemDir(id);
+    const name = meta.encrypted ? "thumb.vsb" : "thumb.jpg";
+    await this.writeItemBlob(dir, name, jpeg, { fileKey: this.fileKeyOf(meta), aad: `thumb:${id}` });
+    if (meta.thumb && meta.thumb !== name) await fsp.unlink(path.join(dir, meta.thumb)).catch(() => {});
+    const next = { ...meta, thumb: name, thumbAt: Date.now() };
+    await this.writeMeta(next);
+    return Vault.publicItem(next);
+  }
+
+  /** The hover preview clip (MP4 bytes) or null. */
+  async readPreview(id) {
+    const meta = await this.readMeta(id);
+    if (!meta.preview || !meta.preview.file) return null;
+    return this.readItemBlob(meta, meta.preview.file, `preview:${id}`);
+  }
+
+  /** Stores the hover preview clip (encrypted with the item's file key when the item is). */
+  async setPreview(id, mp4, sec) {
+    if (!Buffer.isBuffer(mp4) || mp4.length < 16 || mp4.length > MAX_PREVIEW_BYTES) throw vaultError("bad-preview", "Video xem trước không hợp lệ.");
+    const meta = await this.readMeta(id);
+    const dir = this.itemDir(id);
+    const name = meta.encrypted ? "preview.vsb" : "preview.mp4";
+    await this.writeItemBlob(dir, name, mp4, { fileKey: this.fileKeyOf(meta), aad: `preview:${id}` });
+    if (meta.preview && meta.preview.file && meta.preview.file !== name) await fsp.unlink(path.join(dir, meta.preview.file)).catch(() => {});
+    const next = { ...meta, preview: { file: name, sec: Number(sec) || 0, at: Date.now() } };
+    await this.writeMeta(next);
+    return Vault.publicItem(next);
+  }
+
   async readSubtitle(id, index) {
     const meta = await this.readMeta(id);
     const sub = (meta.subtitles || [])[Number(index)];
@@ -641,7 +691,45 @@ class Vault {
     return { buffer: await this.readItemBlob(meta, sub.file, `sub:${id}:${Number(index)}`), name: sub.name, ext: sub.ext };
   }
 
-  /** Title / resume position / group. */
+  // -- folders ------------------------------------------------------------------------------------------
+
+  async readFolders() {
+    this.requireUnlocked();
+    const sealed = path.join(this.dir, FOLDERS_SEALED);
+    const plain = path.join(this.dir, FOLDERS_PLAIN);
+    try {
+      if (await exists(sealed)) {
+        if (!this.metaKey) return {}; // lock removed but the file was not rewritten (crash): automatic look
+        return JSON.parse(vc.decryptBlob(this.metaKey, await fsp.readFile(sealed), `folders:${this.id}`).toString("utf8")) || {};
+      }
+      if (await exists(plain)) return JSON.parse(await fsp.readFile(plain, "utf8")) || {};
+    } catch (error) {
+      if (error.code === "locked") throw error;
+      return {}; // unreadable: folders keep their automatic look
+    }
+    return {};
+  }
+
+  async writeFolders(folders) {
+    this.requireUnlocked();
+    const clean = {};
+    for (const [name, record] of Object.entries(folders || {})) if (name && record && typeof record === "object") clean[name] = record;
+    const sealed = path.join(this.dir, FOLDERS_SEALED);
+    const plain = path.join(this.dir, FOLDERS_PLAIN);
+    if (!Object.keys(clean).length) {
+      await fsp.unlink(sealed).catch(() => {});
+      await fsp.unlink(plain).catch(() => {});
+    } else if (this.hasLock) {
+      await writeFileAtomic(sealed, vc.encryptBlob(this.metaKey, Buffer.from(JSON.stringify(clean), "utf8"), `folders:${this.id}`));
+      await fsp.unlink(plain).catch(() => {});
+    } else {
+      await writeFileAtomic(plain, JSON.stringify(clean));
+      await fsp.unlink(sealed).catch(() => {});
+    }
+    return clean;
+  }
+
+  /** Title / resume position / watched / group. */
   async updateMeta(id, patch = {}) {
     const meta = await this.readMeta(id);
     const next = { ...meta };
@@ -650,7 +738,8 @@ class Vault {
     else if (patch.resume && Number.isFinite(Number(patch.resume.position))) {
       next.resume = { position: Math.max(0, Number(patch.resume.position)), updatedAt: new Date().toISOString() };
     }
-    if (typeof patch.group === "string") next.group = patch.group.slice(0, 200);
+    if (typeof patch.watched === "boolean") next.watched = patch.watched;
+    if (typeof patch.group === "string") next.group = patch.group.trim().slice(0, 200);
     // Plain vaults keep the file name in step with the title.
     if (!next.encrypted && next.title !== meta.title) {
       const dir = this.itemDir(id);
@@ -686,14 +775,16 @@ class Vault {
     let count = 0;
     let bytes = 0;
     let largest = 0;
+    let plain = 0; // items not encrypted (meta.json): readable without the PIN
     for (const entry of entries) {
       if (!entry.isDirectory() || !ITEM_ID_RE.test(entry.name)) continue;
       count += 1;
+      if (await exists(path.join(this.itemsDir(), entry.name, "meta.json"))) plain += 1;
       const sub = await dirStats(path.join(this.itemsDir(), entry.name));
       bytes += sub.bytes;
       largest = Math.max(largest, sub.largest);
     }
-    return { count, bytes, largest };
+    return { count, bytes, largest, plain };
   }
 
   /** Recovers interrupted item swaps, then empties .tmp. */
@@ -722,6 +813,17 @@ class Vault {
 // ---- folder inspection --------------------------------------------------------------------------------
 
 /** What is in a folder, as far as choosing it for the vault goes. Never throws. */
+async function canWriteIn(dir) {
+  const probe = path.join(dir, `.visubly-write-test-${crypto.randomBytes(4).toString("hex")}`);
+  try {
+    await fsp.writeFile(probe, "");
+    await fsp.unlink(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function inspectFolder(dir) {
   const target = path.resolve(String(dir || ""));
   const info = { dir: target, exists: false, isDirectory: false, writable: false, empty: true, entries: 0, isVault: false, vault: null, error: null };
@@ -730,6 +832,8 @@ async function inspectFolder(dir) {
     stat = await fsp.stat(target);
   } catch (error) {
     if (error.code !== "ENOENT") info.error = error.code;
+    // Not there yet (e.g. D:\ViSUBLY Vault from the drive picker): it can be created if its parent is writable.
+    else info.writable = await canWriteIn(path.dirname(target));
     return info;
   }
   info.exists = true;
@@ -783,7 +887,7 @@ async function resolveVaultFolder(dir) {
 
 /** Deletes every vault file in dir (items, staging, header, journal, lock), then the folder if it is empty. */
 async function removeVaultData(dir) {
-  for (const name of [ITEMS_DIR, TMP_DIR, MOVING_DIR, MOVE_JOURNAL, LOCK_FILE, HEADER_FILE, HEADER_BACKUP]) {
+  for (const name of [ITEMS_DIR, TMP_DIR, MOVING_DIR, MOVE_JOURNAL, LOCK_FILE, FOLDERS_PLAIN, FOLDERS_SEALED, HEADER_FILE, HEADER_BACKUP]) {
     await rmRetry(path.join(dir, name)).catch(() => {});
   }
   // Download staging: only when empty. A download still running there finishes, is refused by the moved vault
@@ -846,6 +950,8 @@ async function recoverMove(vault) {
 
 module.exports = {
   HEADER_FILE,
+  FOLDERS_PLAIN,
+  FOLDERS_SEALED,
   ITEMS_DIR,
   TMP_DIR,
   MOVING_DIR,

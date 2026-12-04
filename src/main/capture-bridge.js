@@ -37,6 +37,8 @@ function normalizePayload(p) {
     headers,
     pageUrl: isHttpUrl(p.pageUrl) ? p.pageUrl : '',
     pageTitle: cap(p.pageTitle, 300),
+    // Video poster / og:image (extension 1.2.1+): the app's cover art for the download.
+    pageImage: isHttpUrl(p.pageImage) && String(p.pageImage).length <= 2048 ? p.pageImage : '',
     detectedAt: Number.isFinite(Number(p.detectedAt)) ? Number(p.detectedAt) : Date.now(),
     preferredVariantUrl: isHttpUrl(p.preferredVariantUrl) ? p.preferredVariantUrl : '',
     preferredHeight: Number.isInteger(p.preferredHeight) && p.preferredHeight > 0 && p.preferredHeight <= 10000 ? p.preferredHeight : 0,

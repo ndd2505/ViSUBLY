@@ -55,6 +55,16 @@ function req(port, method, p, { headers = {}, body } = {}) {
     r = await req(port, 'POST', '/v1/capture', { headers: { 'X-Visubly-Token': token, Origin: EXT }, body: payload });
     assert.equal(r.status, 202); assert.equal(captures.length, 1);
     assert.deepEqual(captures[0].headers, { referer: 'https://example.com/', cookie: 'a=b' }); ok('capture with token');
+    assert.equal(captures[0].pageImage, ''); ok('no page image -> empty');
+
+    r = await req(port, 'POST', '/v1/capture', { headers: { 'X-Visubly-Token': token, Origin: EXT }, body: { ...payload, pageImage: 'https://img.example.com/poster.jpg' } });
+    assert.equal(r.status, 202); assert.equal(captures[1].pageImage, 'https://img.example.com/poster.jpg'); ok('page image passed through');
+    for (const bad of ['javascript:alert(1)', 'file:///c:/x.jpg', 'data:image/png;base64,AAAA', 'https://x.example/' + 'a'.repeat(2100)]) {
+      r = await req(port, 'POST', '/v1/capture', { headers: { 'X-Visubly-Token': token, Origin: EXT }, body: { ...payload, pageImage: bad } });
+      assert.equal(r.status, 202); assert.equal(captures[captures.length - 1].pageImage, '');
+    }
+    ok('bad page images dropped (non-http, data:, too long)');
+    captures.length = 1;
 
     r = await req(port, 'POST', '/v1/capture', { headers: { 'X-Visubly-Token': token }, body: { ...payload, url: 'file:///c:/x.mp4' } });
     assert.equal(r.status, 400); ok('non-http url rejected');

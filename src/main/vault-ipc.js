@@ -4,6 +4,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -17,10 +18,38 @@ const { DeviceStore, AttemptLimiter } = require("./vault-device");
 const encoding = require("./vault-encode");
 const hls = require("./vault-hls");
 const { VaultRemote, parseRange } = require("./vault-remote");
+const { hideVaultFolder } = require("./vault-hide");
 
 const { vaultError } = vc;
 const SCHEME = "visubly-vault";
-const SCHEME_PRIVILEGES = { standard: true, secure: true, supportFetchAPI: true, stream: true };
+// corsEnabled + Access-Control-Allow-Origin: the cover picker draws vault frames onto a canvas (crossOrigin video).
+const SCHEME_PRIVILEGES = { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true };
+const MAX_COVER_SOURCE = 30 * 1024 * 1024;
+const MAX_FOLDER_COVER = 400 * 1024; // the renderer sends a 640 px JPEG
+
+/** Records worth keeping: folders that still hold a video, and the ones made empty on purpose. */
+function liveFolders(folders, items) {
+  return Object.fromEntries(Object.entries(folders || {}).filter(([n, f]) => (f && f.keep) || items.some((i) => !i.broken && i.group === n)));
+}
+
+/** Folder records for the renderer: the custom picture as a data URL (small, never written anywhere).
+ *  A folder normally exists while it holds videos; one made with “Thư mục mới” (keep) also stays while empty. */
+function publicFolders(folders, items) {
+  const names = new Set(items.filter((i) => !i.broken && i.group).map((i) => i.group));
+  const out = {};
+  for (const [name, f] of Object.entries(folders || {})) {
+    if (!names.has(name) && !(f && f.keep)) continue;
+    const cover = f.cover || {};
+    out[name] = {
+      desc: f.desc || "",
+      keep: Boolean(f.keep),
+      createdAt: f.createdAt || "",
+      cover: { kind: ["item", "image"].includes(cover.kind) ? cover.kind : "auto", itemId: cover.itemId || "" },
+      image: cover.kind === "image" && cover.jpeg ? `data:image/jpeg;base64,${cover.jpeg}` : null
+    };
+  }
+  return out;
+}
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts", ".mts", ".m2ts"]);
 const SUBTITLE_EXTS = new Set([".srt", ".vtt"]);
 const FORMATS = ["keep", "av1", "hevc"];
@@ -42,6 +71,9 @@ function sanitizeVaultSettings(input, base) {
   next.vaultLockOnScreenLock = typeof input.vaultLockOnScreenLock === "boolean" ? input.vaultLockOnScreenLock : base.vaultLockOnScreenLock;
   next.vaultDeleteOriginal = typeof input.vaultDeleteOriginal === "boolean" ? input.vaultDeleteOriginal : base.vaultDeleteOriginal;
   next.vaultRemote = typeof input.vaultRemote === "boolean" ? input.vaultRemote : base.vaultRemote;
+  next.vaultEmbedCover = typeof input.vaultEmbedCover === "boolean" ? input.vaultEmbedCover : base.vaultEmbedCover;
+  next.vaultPreview = typeof input.vaultPreview === "boolean" ? input.vaultPreview : base.vaultPreview;
+  next.vaultPreviewSec = Number.isFinite(Number(input.vaultPreviewSec)) && Number(input.vaultPreviewSec) >= 5 && Number(input.vaultPreviewSec) <= 60 ? Math.round(Number(input.vaultPreviewSec)) : base.vaultPreviewSec;
   next.downloadToVault = typeof input.downloadToVault === "boolean" ? input.downloadToVault : base.downloadToVault;
   return next;
 }
@@ -55,6 +87,11 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultLockOnScreenLock: true,
   vaultDeleteOriginal: false,
   vaultRemote: true,
+  // Exported MP4/M4V/MOV files get the item's cover as embedded cover art (Explorer, iPhone, TVs show it).
+  vaultEmbedCover: true,
+  // Hover preview clip made when a video comes in (seconds: 5-60).
+  vaultPreview: true,
+  vaultPreviewSec: 15,
   // "Lưu thẳng vào Kho riêng" switch of the download dialog (remembers the last choice).
   downloadToVault: false
 });
@@ -98,6 +135,8 @@ function setupVault(ctx) {
     makeThumb: (file, info) => makeThumbnail(file, info),
     trash: (file) => shell.trashItem(file),
     freeSpace: store.freeSpace,
+    previewSettings: () => ({ enabled: settings().vaultPreview !== false, sec: settings().vaultPreviewSec || 15 }),
+    previewSource: (id) => previewSource(id),
     onMoveCommitted: async (target, oldVault) => {
       await switchTo(target, { carryKeyFrom: oldVault, forgetOld: true });
     },
@@ -106,7 +145,9 @@ function setupVault(ctx) {
       fallback: async (name) => encoding.fallbackEncoder(await encoding.detectEncoders(ctx.ffmpegPath), name),
       analyze: (opts) => encoding.analyze({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       encode: (opts) => encoding.encode({ ...opts, ffmpegPath: ctx.ffmpegPath }),
-      extractSubtitles: (opts) => encoding.extractTextSubtitles({ ...opts, ffmpegPath: ctx.ffmpegPath })
+      extractSubtitles: (opts) => encoding.extractTextSubtitles({ ...opts, ffmpegPath: ctx.ffmpegPath }),
+      embedCover: (opts) => encoding.embedCover({ ...opts, ffmpegPath: ctx.ffmpegPath }),
+      makePreview: (opts) => encoding.makePreview({ ...opts, ffmpegPath: ctx.ffmpegPath })
     } : null
   });
 
@@ -119,7 +160,15 @@ function setupVault(ctx) {
       openVideo: (id) => vault.openVideo(id),
       readThumb: (id) => vault.readThumb(id),
       readSubtitle: (id, index) => vault.readSubtitle(id, index),
-      touch: () => session.touch()
+      touch: () => session.touch(),
+      folders: async () => publicFolders(await vault.readFolders(), await vault.listItems()),
+      saveResume: async (id, position, watched) => {
+        const patch = { resume: position ? { position: Math.round(position * 10) / 10 } : null };
+        if (typeof watched === "boolean") patch.watched = watched;
+        await vault.updateMeta(id, patch); // no broadcast: the PC player saves the same way, every few seconds
+      },
+      canLock: () => Boolean(vault && vault.hasLock && !vault.isLocked),
+      lock: () => doLock("remote")
     },
     ffmpegPath: ctx.ffmpegPath,
     pickH264: async () => {
@@ -184,14 +233,21 @@ function setupVault(ctx) {
     });
   }
 
-  function makeThumbnail(file, info) {
+  /** Cover of a new item: the file's embedded cover art (downloads get the page image), else a frame ~10 % in. */
+  async function makeThumbnail(file, info) {
+    if (!ctx.ffmpegPath) return null;
+    const embedded = await grabJpeg(["-i", file, "-map", "0:disp:attached_pic", "-frames:v", "1"]);
+    if (embedded) return embedded;
+    const at = info && info.duration ? Math.min(info.duration * 0.1, 60) : 1;
+    return grabJpeg(["-ss", String(at), "-i", file, "-frames:v", "1"]);
+  }
+
+  function grabJpeg(inputArgs) {
     return new Promise((resolve) => {
-      if (!ctx.ffmpegPath) return resolve(null);
-      const at = info && info.duration ? Math.min(info.duration * 0.1, 60) : 1;
       const chunks = [];
       let bytes = 0;
-      const child = spawn(ctx.ffmpegPath, ["-hide_banner", "-loglevel", "error", "-ss", String(at), "-i", file,
-        "-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
+      const child = spawn(ctx.ffmpegPath, ["-hide_banner", "-loglevel", "error", ...inputArgs,
+        "-vf", "scale=320:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
       { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
       const timer = setTimeout(() => { try { child.kill(); } catch {} }, 20000);
       child.stdout.on("data", (d) => {
@@ -223,6 +279,27 @@ function setupVault(ctx) {
         const info = { fs: error ? "" : fsName.trim().toUpperCase(), driveType };
         volumeCache.set(key, { at: Date.now(), info });
         resolve(info);
+      });
+    });
+  }
+
+  /** Local and removable drives with label, file system and space (Windows). Primes volumeCache. */
+  function listDrives() {
+    if (process.platform !== "win32") return Promise.resolve([]);
+    return new Promise((resolve) => {
+      const command = "Get-CimInstance Win32_LogicalDisk | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.DeviceID, $_.VolumeName, $_.FileSystem, $_.DriveType, $_.Size, $_.FreeSpace }";
+      execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { windowsHide: true, timeout: 10000, encoding: "utf8" }, (error, stdout) => {
+        const drives = [];
+        for (const line of String(stdout || "").split(/\r?\n/)) {
+          const [id = "", label = "", fsName = "", type = "", size = "", free = ""] = line.trim().split("|");
+          if (!/^[A-Z]:$/i.test(id)) continue;
+          const driveType = { 2: "removable", 3: "local", 4: "network", 5: "cd" }[Number(type)] || "";
+          volumeCache.set(id[0].toUpperCase(), { at: Date.now(), info: { fs: fsName.trim().toUpperCase(), driveType } });
+          if (driveType !== "local" && driveType !== "removable") continue;
+          if (!(Number(size) > 0)) continue;
+          drives.push({ root: `${id.toUpperCase()}\\`, letter: id.toUpperCase(), label: label.trim(), fs: fsName.trim().toUpperCase(), driveType, total: Number(size), free: Number(free) || 0 });
+        }
+        resolve(error ? [] : drives);
       });
     });
   }
@@ -260,7 +337,7 @@ function setupVault(ctx) {
       stats: null,
       free: dir ? await freeFor(dir) : null,
       knownDirs: (s.vaultKnownDirs || []).map((d) => ({ dir: d, exists: store.isVaultFolderSync(d) })),
-      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false },
+      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15 },
       waitMs: 0,
       autoLock: session.status(),
       jobs: jobs.summary(),
@@ -343,6 +420,8 @@ function setupVault(ctx) {
     vault = opened;
     status = "ready";
     statusError = null;
+    // Always hidden from Explorer (Hidden + System, not indexed); re-applied on every open, also after a move.
+    hideVaultFolder(opened.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
     rotateMediaKey();
     if (vault.hasLock && !vault.isLocked) session.unlocked();
     else session.locked();
@@ -574,11 +653,11 @@ function setupVault(ctx) {
         }
         const scan = await ctx.scanVideoFolder(p);
         for (const video of scan.videos || []) {
-          candidates.push({ path: video.path, group: group || scan.name || "", subtitles: video.subtitlePath ? [video.subtitlePath] : [] });
+          candidates.push({ path: video.path, group: group || scan.name || "", source: p, subtitles: video.subtitlePath ? [video.subtitlePath] : [] });
         }
         if (scan.truncated) truncated = true;
       } else if (VIDEO_EXTS.has(path.extname(p).toLowerCase())) {
-        candidates.push({ path: p, group, subtitles: [] });
+        candidates.push({ path: p, group, source: "", subtitles: [] });
       } else if (SUBTITLE_EXTS.has(path.extname(p).toLowerCase())) {
         droppedSubs.push(p);
       } else {
@@ -610,7 +689,8 @@ function setupVault(ctx) {
     for (const item of await v.listItems()) if (item.quick) existing.set(item.quick, item.title);
     const encrypted = v.hasLock;
     const files = await mapLimit(unique, 4, async (c) => {
-      const entry = { path: c.path, name: path.basename(c.path), title: path.basename(c.path, path.extname(c.path)), group: c.group, subtitles: c.subtitles, size: 0 };
+      // source: the dropped folder ("" = a file picked on its own), so the dialog can group rows by where they came from.
+      const entry = { path: c.path, name: path.basename(c.path), title: path.basename(c.path, path.extname(c.path)), group: c.group, source: c.source || "", subtitles: c.subtitles, size: 0 };
       try {
         const stat = await fs.promises.stat(c.path);
         entry.size = stat.size;
@@ -651,6 +731,67 @@ function setupVault(ctx) {
       encrypted,
       free: await freeFor(v.dir),
       reserveBytes: DEFAULT_RESERVE
+    };
+  }
+
+  // ---- hover preview sources -------------------------------------------------------------------------
+
+  /**
+   * What FFmpeg reads to make a preview of an item already in the vault: the file itself when plain; for an
+   * encrypted item a loopback-only HTTP server with a one-off token that decrypts the requested ranges on the
+   * fly (FFmpeg seeks with Range requests), so no decrypted copy is written. close() stops it.
+   */
+  async function previewSource(id) {
+    const v = requireVault();
+    v.requireUnlocked();
+    const meta = await v.readMeta(id);
+    if (!meta.encrypted) return { input: path.join(v.itemDir(id), meta.video), close: async () => {} };
+    const token = crypto.randomBytes(16).toString("hex");
+    const server = http.createServer(async (req, res) => {
+      if (req.url !== `/${token}/video` || !vault || vault !== v || v.isLocked) {
+        res.statusCode = 404;
+        return res.end();
+      }
+      let reader = null;
+      try {
+        ({ reader } = await v.openVideo(id));
+        const size = reader.size;
+        const range = parseRange(req.headers.range, size);
+        if (range === "invalid") {
+          await reader.close();
+          res.writeHead(416, { "Content-Range": `bytes */${size}` });
+          return res.end();
+        }
+        const [start, end] = range || [0, size - 1];
+        const headers = { "Content-Type": store.videoMime(meta.ext), "Accept-Ranges": "bytes", "Content-Length": String(Math.max(0, end - start + 1)) };
+        if (range) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+        res.writeHead(range ? 206 : 200, headers);
+        if (req.method === "HEAD") {
+          await reader.close();
+          return res.end();
+        }
+        const stream = vc.readerStream(reader, start, end);
+        reader = null;
+        res.on("close", () => stream.destroy());
+        stream.on("error", () => res.destroy());
+        stream.pipe(res);
+      } catch {
+        if (reader) await reader.close().catch(() => {});
+        if (!res.headersSent) res.statusCode = 500;
+        res.end();
+      }
+      return undefined;
+    });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    return {
+      input: `http://127.0.0.1:${server.address().port}/${token}/video`,
+      close: () => new Promise((resolve) => {
+        server.close(() => resolve());
+        if (server.closeAllConnections) server.closeAllConnections();
+      })
     };
   }
 
@@ -704,7 +845,18 @@ function setupVault(ctx) {
       if (kind === "thumb") {
         const buffer = await vault.readThumb(id);
         if (!buffer) return new Response("No thumbnail", { status: 404 });
-        return new Response(buffer, { status: 200, headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store" } });
+        return new Response(buffer, { status: 200, headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
+      }
+      if (kind === "preview") {
+        const buffer = await vault.readPreview(id);
+        if (!buffer) return new Response("No preview", { status: 404 });
+        const size = buffer.length;
+        const range = parseRange(request.headers.get("range"), size);
+        if (range === "invalid") return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+        const [start, end] = range || [0, size - 1];
+        const headers = { "Content-Type": "video/mp4", "Accept-Ranges": "bytes", "Content-Length": String(end - start + 1), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
+        if (range) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+        return new Response(buffer.subarray(start, end + 1), { status: range ? 206 : 200, headers });
       }
       if (kind === "media") {
         const opened = await vault.openVideo(id);
@@ -729,7 +881,8 @@ function setupVault(ctx) {
           "Content-Type": store.videoMime(meta.ext),
           "Accept-Ranges": "bytes",
           "Content-Length": String(Math.max(0, end - start + 1)),
-          "Cache-Control": "no-store"
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*"
         };
         if (range) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
         return new Response(Readable.toWeb(stream), { status: range ? 206 : 200, headers });
@@ -748,10 +901,11 @@ function setupVault(ctx) {
   function updateProgressUi() {
     const summary = jobs.summary();
     const active = summary.active > 0;
-    if (active && blockerId === null) {
+    const keepAwake = active && settings().keepAwakeUntilDone !== false; // "Giữ máy chạy tới khi xong"
+    if (keepAwake && blockerId === null) {
       try { blockerId = powerSaveBlocker.start("prevent-app-suspension"); } catch {}
     }
-    if (!active && blockerId !== null) {
+    if (!keepAwake && blockerId !== null) {
       try { powerSaveBlocker.stop(blockerId); } catch {}
       blockerId = null;
     }
@@ -877,6 +1031,29 @@ function setupVault(ctx) {
     return { plan: await planFolder(result.filePaths[0]) };
   });
   handle("vault:inspectFolder", async ({ dir }) => ({ plan: await planFolder(dir) }));
+  // "Chuyển sang ổ khác": every drive, planned like a picked folder (the vault goes to <drive>\ViSUBLY Vault).
+  handle("vault:listDrives", async () => {
+    const drives = await listDrives();
+    const currentRoot = vault ? path.parse(path.resolve(vault.dir)).root.toUpperCase() : "";
+    const out = [];
+    for (const d of drives) {
+      const current = d.root.toUpperCase() === currentRoot;
+      let plan = null;
+      if (!current) plan = await planFolder(path.join(d.root, store.DEFAULT_SUBFOLDER || "ViSUBLY Vault")).catch(() => null);
+      out.push({
+        ...d,
+        current,
+        dir: plan ? plan.dir : "",
+        kind: plan ? plan.kind : "",
+        blocked: plan ? plan.blocked : null,
+        move: plan && plan.options ? plan.options.move || null : null,
+        warnings: plan ? plan.warnings.map((w) => w.message) : [],
+        system: Boolean(process.env.SystemDrive && d.letter === process.env.SystemDrive.toUpperCase())
+      });
+    }
+    const stats = vault && status === "ready" ? await vaultStats(true) : { count: 0, bytes: 0 };
+    return { drives: out, current: { dir: vault ? vault.dir : "", count: stats.count, bytes: stats.bytes } };
+  });
   handle("vault:setFolder", async (arg) => {
     const result = await setFolder(arg);
     await broadcast();
@@ -894,6 +1071,9 @@ function setupVault(ctx) {
     if (typeof prefs.lockOnScreenLock === "boolean") partial.vaultLockOnScreenLock = prefs.lockOnScreenLock;
     if (typeof prefs.deleteOriginal === "boolean") partial.vaultDeleteOriginal = prefs.deleteOriginal;
     if (typeof prefs.remote === "boolean") partial.vaultRemote = prefs.remote;
+    if (typeof prefs.embedCover === "boolean") partial.vaultEmbedCover = prefs.embedCover;
+    if (typeof prefs.preview === "boolean") partial.vaultPreview = prefs.preview;
+    if (Number(prefs.previewSec) >= 5 && Number(prefs.previewSec) <= 60) partial.vaultPreviewSec = Math.round(Number(prefs.previewSec));
     await ctx.saveSettings(partial);
     await broadcast();
   });
@@ -922,15 +1102,26 @@ function setupVault(ctx) {
     if (running.length && !force) throw vaultError("jobs-running", "Đang có video được chuyển. Khoá Kho sẽ tạm dừng việc này cho đến khi mở khoá lại.");
     doLock("manual");
   });
-  handle("vault:enableLock", async ({ pin }) => {
+  // encryptExisting: false keeps the videos already in the vault readable without the PIN until "Mã hoá ngay".
+  handle("vault:enableLock", async ({ pin, encryptExisting = true }) => {
     const v = requireOpen();
     const { recoveryCode } = await v.enableLock(pin, device());
     afterUnlock();
     const plain = (await v.listItems()).filter((item) => !item.encrypted && !item.broken);
     let jobId = null;
-    if (plain.length) [jobId] = jobs.enqueueEncryptAll();
+    if (plain.length && encryptExisting !== false) [jobId] = jobs.enqueueEncryptAll();
     await broadcast();
-    return { recoveryCode, jobId, toEncrypt: plain.length };
+    return { recoveryCode, jobId, toEncrypt: jobId ? plain.length : 0, plainLeft: jobId ? 0 : plain.length };
+  });
+  handle("vault:encryptAll", async () => {
+    const v = requireOpen();
+    if (!v.hasLock) throw vaultError("no-lock", "Kho này chưa có khoá.");
+    const plain = (await v.listItems()).filter((item) => !item.encrypted && !item.broken);
+    if (!plain.length) return { jobId: null, count: 0 };
+    const [jobId] = jobs.enqueueEncryptAll();
+    statsCache = null;
+    await broadcast();
+    return { jobId, count: plain.length };
   });
   handle("vault:disableLock", async ({ pin }) => {
     const v = requireVault();
@@ -968,9 +1159,10 @@ function setupVault(ctx) {
     const items = (await v.listItems()).map((item) => ({
       ...item,
       mediaUrl: `${SCHEME}://media/${item.id}?k=${k}`,
-      thumbUrl: item.hasThumb ? `${SCHEME}://thumb/${item.id}?k=${k}` : null
+      thumbUrl: item.hasThumb ? `${SCHEME}://thumb/${item.id}?k=${k}${item.thumbAt ? `&v=${item.thumbAt}` : ""}` : null,
+      previewUrl: item.previewSec ? `${SCHEME}://preview/${item.id}?k=${k}&v=${item.previewAt || 0}` : null
     }));
-    return { items, mediaKey };
+    return { items, mediaKey, folders: publicFolders(await v.readFolders(), items) };
   });
   handle("vault:prepareImport", async (arg) => {
     session.touch();
@@ -1003,6 +1195,7 @@ function setupVault(ctx) {
       .map((f) => ({
         path: f.path,
         size: Number(f.size) || 0,
+        duration: Number(f.duration) > 0 ? Number(f.duration) : 0,
         group: typeof f.group === "string" ? f.group : "",
         title: typeof f.title === "string" ? f.title : "",
         subtitles: (f.subtitles || []).map((s) => (typeof s === "string" ? s : s && s.path)).filter((s) => typeof s === "string" && path.isAbsolute(s))
@@ -1017,11 +1210,18 @@ function setupVault(ctx) {
     if (result.canceled || !result.filePaths[0]) return { canceled: true };
     return { dir: result.filePaths[0], free: await freeFor(result.filePaths[0]) };
   });
+  // "Tạo cho N video" in Cài đặt: previews for the given ids (default: every item without one of the set length).
+  handle("vault:makePreviews", async ({ ids = null } = {}) => {
+    const v = requireOpen();
+    const sec = settings().vaultPreviewSec || 15;
+    const items = (await v.listItems()).filter((item) => !item.broken && (ids ? ids.includes(item.id) : item.previewSec !== sec));
+    return { jobIds: jobs.enqueuePreviews(items.map((item) => item.id), { sec }), count: items.length };
+  });
   handle("vault:export", async ({ ids = [], destDir, removeFromVault = false }) => {
     const v = requireOpen();
     if (!destDir || !path.isAbsolute(destDir)) throw vaultError("no-dest", "Chưa chọn thư mục để lấy video ra.");
     const items = (await v.listItems()).filter((item) => ids.includes(item.id) && !item.broken);
-    return { jobIds: jobs.enqueueExport(items, { destDir, removeFromVault }) };
+    return { jobIds: jobs.enqueueExport(items, { destDir, removeFromVault, embedCover: settings().vaultEmbedCover !== false }) };
   });
   handle("vault:deleteItems", async ({ ids = [] }) => {
     const v = requireOpen();
@@ -1041,10 +1241,127 @@ function setupVault(ctx) {
     remote.sync();
     return { item };
   });
-  handle("vault:setResume", async ({ id, position }) => {
+  // Cover picture: the renderer turns a video frame / picked image / clipboard image into a JPEG (canvas).
+  handle("vault:setCover", async ({ id, jpeg }) => {
+    const buffer = jpeg ? Buffer.from(jpeg) : null;
+    const item = await requireOpen().setThumb(id, buffer);
+    session.touch();
+    remote.sync();
+    return { item };
+  });
+  handle("vault:pickCoverImage", async () => {
+    const w = ctx.getMainWindow();
+    const result = await dialog.showOpenDialog(w, {
+      title: "Chọn ảnh bìa",
+      properties: ["openFile"],
+      filters: [{ name: "Ảnh", extensions: ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"] }]
+    });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    const file = result.filePaths[0];
+    const stat = await fs.promises.stat(file);
+    if (stat.size > MAX_COVER_SOURCE) throw vaultError("too-large", "Ảnh quá lớn (tối đa 30 MB).");
+    return { bytes: new Uint8Array(await fs.promises.readFile(file)), name: path.basename(file) };
+  });
+  handle("vault:clipboardImage", async () => {
+    const image = ctx.clipboard ? ctx.clipboard.readImage() : null;
+    if (!image || image.isEmpty()) return { empty: true };
+    return { bytes: new Uint8Array(image.toPNG()) };
+  });
+  // watched: true when playback reached the end ("Đã xem" counts, "Phát tiếp" picks the next episode).
+  handle("vault:setResume", async ({ id, position, watched }) => {
     const seconds = Number(position);
     const valid = position != null && Number.isFinite(seconds) && seconds > 0;
-    await requireOpen().updateMeta(id, { resume: valid ? { position: Math.round(seconds * 10) / 10 } : null });
+    const patch = { resume: valid ? { position: Math.round(seconds * 10) / 10 } : null };
+    if (typeof watched === "boolean") patch.watched = watched;
+    await requireOpen().updateMeta(id, patch);
+  });
+  // Folder name / description / cover. Renaming moves its videos; a name already in use merges the two folders.
+  handle("vault:updateFolder", async ({ name, newName, desc, cover } = {}) => {
+    const v = requireOpen();
+    const from = String(name || "").trim();
+    const to = String(newName === undefined ? from : newName).trim().slice(0, 200);
+    if (!from) throw vaultError("bad-folder", "Thư mục không hợp lệ.");
+    if (!to) throw vaultError("bad-name", "Tên thư mục không được để trống.");
+    const items = await v.listItems();
+    const members = items.filter((i) => !i.broken && i.group === from);
+    const folders = await v.readFolders();
+    if (!members.length && !(folders[from] && folders[from].keep)) throw vaultError("not-found", "Thư mục này không còn trong Kho.");
+    const record = { ...(to !== from ? folders[to] || {} : {}), ...(folders[from] || {}) };
+    if (typeof desc === "string") record.desc = desc.trim().slice(0, 120);
+    if (cover && typeof cover === "object") {
+      if (cover.kind === "image") {
+        if (cover.jpeg) {
+          const jpeg = Buffer.from(cover.jpeg);
+          if (!jpeg.length || jpeg.length > MAX_FOLDER_COVER) throw vaultError("too-large", "Ảnh bìa quá lớn.");
+          record.cover = { kind: "image", jpeg: jpeg.toString("base64") };
+        } else if (!(record.cover && record.cover.kind === "image" && record.cover.jpeg)) {
+          throw vaultError("no-image", "Chưa chọn ảnh.");
+        }
+      } else if (cover.kind === "item") {
+        if (!members.some((i) => i.id === cover.itemId)) throw vaultError("bad-item", "Video này không thuộc thư mục.");
+        record.cover = { kind: "item", itemId: cover.itemId };
+      } else {
+        record.cover = { kind: "auto" };
+      }
+    }
+    record.updatedAt = new Date().toISOString();
+    if (to !== from) {
+      for (const item of members) await v.updateMeta(item.id, { group: to });
+      delete folders[from];
+    }
+    folders[to] = record;
+    const after = to !== from ? await v.listItems() : items;
+    const saved = await v.writeFolders(liveFolders(folders, after));
+    session.touch();
+    remote.sync();
+    return { name: to, folders: publicFolders(saved, after) };
+  });
+  // Folder of items (rename a folder = move all of its items; "" = no folder, "Video lẻ").
+  handle("vault:setGroup", async ({ ids = [], group = "" }) => {
+    const v = requireOpen();
+    const name = String(group || "").trim().slice(0, 200);
+    const items = [];
+    for (const id of [...new Set(ids)]) items.push(await v.updateMeta(id, { group: name }));
+    // A folder emptied by the move forgets its description and cover, unless it was made with “Thư mục mới”.
+    const folders = await v.readFolders();
+    const all = await v.listItems();
+    let kept = liveFolders(folders, all);
+    if (Object.keys(kept).length !== Object.keys(folders).length) kept = await v.writeFolders(kept);
+    session.touch();
+    remote.sync();
+    return { items, group: name, folders: publicFolders(kept, all) };
+  });
+  // “Thư mục mới”: an empty folder that stays until it is removed (videos are added afterwards).
+  handle("vault:createFolder", async ({ name, desc, cover } = {}) => {
+    const v = requireOpen();
+    const to = String(name || "").trim().slice(0, 200);
+    if (!to) throw vaultError("bad-name", "Tên thư mục không được để trống.");
+    const items = await v.listItems();
+    const folders = await v.readFolders();
+    const live = liveFolders(folders, items);
+    if (live[to] || items.some((i) => !i.broken && i.group === to)) throw vaultError("exists", `Đã có thư mục “${to}”.`);
+    const now = new Date().toISOString();
+    const record = { desc: typeof desc === "string" ? desc.trim().slice(0, 120) : "", cover: { kind: "auto" }, keep: true, createdAt: now, updatedAt: now };
+    if (cover && cover.kind === "image" && cover.jpeg) {
+      const jpeg = Buffer.from(cover.jpeg);
+      if (!jpeg.length || jpeg.length > MAX_FOLDER_COVER) throw vaultError("too-large", "Ảnh bìa quá lớn.");
+      record.cover = { kind: "image", jpeg: jpeg.toString("base64") };
+    }
+    const saved = await v.writeFolders({ ...live, [to]: record });
+    session.touch();
+    return { name: to, folders: publicFolders(saved, items) };
+  });
+  // Removes an empty folder (one with videos is removed by moving or deleting its videos).
+  handle("vault:deleteFolder", async ({ name } = {}) => {
+    const v = requireOpen();
+    const from = String(name || "").trim();
+    const items = await v.listItems();
+    if (items.some((i) => !i.broken && i.group === from)) throw vaultError("not-empty", "Thư mục này còn video. Hãy chuyển hoặc xoá các video trước.");
+    const folders = liveFolders(await v.readFolders(), items);
+    delete folders[from];
+    const saved = await v.writeFolders(folders);
+    session.touch();
+    return { folders: publicFolders(saved, items) };
   });
   handle("vault:readSubtitle", async ({ id, index = 0 }) => {
     const { buffer, name, ext } = await requireOpen().readSubtitle(id, index);
@@ -1054,6 +1371,10 @@ function setupVault(ctx) {
   handle("vault:jobs", async () => ({ jobs: jobs.list() }));
   handle("vault:cancelJob", async ({ id }) => ({ changed: jobs.cancel(id) }));
   handle("vault:retryJob", async ({ id }) => ({ changed: jobs.retry(id) }));
+  handle("vault:prioritizeJob", async ({ id, now = false }) => {
+    const result = jobs.prioritize(id, { now: Boolean(now) });
+    return { changed: Boolean(result), preempted: result ? result.preempted : null };
+  });
   handle("vault:removeJob", async ({ id }) => ({ changed: jobs.remove(id) }));
   handle("vault:clearFinishedJobs", async () => jobs.clearFinished());
   handle("vault:pauseJobs", async () => jobs.pauseAll());

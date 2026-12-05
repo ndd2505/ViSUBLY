@@ -236,6 +236,22 @@ nativeTheme.on("updated", () => {
   if (settings.theme === "system") syncWindowBackground();
 });
 
+// Window / taskbar icon follows the season like the sidebar logo (the .exe keeps the normal one).
+const seasonApi = require("../renderer/season.js");
+function currentSeason() {
+  if (["xmas", "newyear", "lunar", "normal"].includes(process.env.VISUBLY_SEASON)) return process.env.VISUBLY_SEASON;
+  return settings.seasonalTheme === false ? "normal" : seasonApi.seasonFor(new Date());
+}
+let seasonIconTimer = null;
+function applySeasonIcon() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const season = currentSeason();
+  const seasonal = path.join(projectRoot, "build", `icon-${season}.png`);
+  try { mainWindow.setIcon(season !== "normal" && fs.existsSync(seasonal) ? seasonal : appIconPath); } catch {}
+  // Long-running app: look again a few times a day so the icon changes on the season's first day.
+  if (!seasonIconTimer) { seasonIconTimer = setInterval(applySeasonIcon, 3 * 3600 * 1000); seasonIconTimer.unref?.(); }
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -279,6 +295,7 @@ function createWindow() {
   });
   mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
   mainWindow.once("ready-to-show", () => mainWindow.show());
+  applySeasonIcon();
 }
 
 function loadAppIcon() {
@@ -681,6 +698,7 @@ ipcMain.handle("settings:update", async (_event, partial = {}) => {
   const result = await updateSettings(rest);
   if ("keepAwakeUntilDone" in rest) updateDownloadKeepAwake();
   if ("saveResume" in rest) airplayServer.notifyPrefs();
+  if ("seasonalTheme" in rest) applySeasonIcon();
   return result;
 });
 

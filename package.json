@@ -1,7 +1,7 @@
 {
   "name": "visubly-desktop",
   "productName": "Visubly Studio",
-  "version": "1.3.4",
+  "version": "1.3.6",
   "description": "Desktop UI shell for Visubly video download and Vietnamese subtitle workflows.",
   "main": "src/main/main.js",
   "private": true,
@@ -33,6 +33,7 @@
       "build/icon.ico",
       "build/icon.png",
       "build/apple-touch-icon.png",
+      "build/icon-*.png",
       "package.json",
       "!**/node_modules/@ffmpeg-installer/win32-*/**"
     ],

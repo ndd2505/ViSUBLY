@@ -494,7 +494,7 @@ function renderSidebar() {
   return `
     <aside class="sidebar ${state.sidebarCollapsed ? "is-collapsed" : ""}" data-sidebar>
       <div class="brand season-${currentSeason()}">
-        <img class="brand-logo" src="./assets/brand/${currentSeason() === "lunar" ? "visubly-egg-small-red.svg" : "visubly-egg-small.svg"}" width="32" height="32" alt="">
+        <img class="brand-logo" src="./assets/brand/visubly-egg-small${currentSeason() === "normal" ? "" : "-" + currentSeason()}.svg" width="32" height="32" alt="">
         <span class="brand-word wm" aria-label="ViSUBLY">V<span class="wm-i" aria-hidden="true">ı<span class="wm-dot"></span></span><span aria-hidden="true">SUBLY</span></span>
         ${version ? `<span class="version-pill" title="Phiên bản ${escapeAttr(version)}">${escapeHtml(version)}</span>` : ""}
       </div>

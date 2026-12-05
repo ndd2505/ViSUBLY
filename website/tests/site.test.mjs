@@ -131,7 +131,7 @@ test('logo: egg icon + egg-dot wordmark in header and footer, egg favicon and Ho
     assert.ok(/class="brand season-normal"/.test(part), `${name}: brand ships the normal season (the visitor's date picks the rest)`);
     assert.ok(part.includes('aria-label="ViSUBLY"') && part.includes('class="wm-dot"') && part.includes('href="#logo"'), `${name}: egg logo + wordmark`);
   }
-  assert.ok(html.includes('<symbol id="logo" viewBox="0 0 64 64">') && html.includes('<symbol id="logo-red"'), 'egg logo symbols (gold, red for Tết Âm lịch)');
+  for (const id of ['logo', 'logo-xmas', 'logo-newyear', 'logo-lunar']) assert.ok(html.includes(`<symbol id="${id}" viewBox="0 0 64 64">`), `egg logo symbol ${id}`);
   assert.match(read('favicon.svg'), /Vi tile sitting in the half shell/);
   const png = readFileSync(out('apple-touch-icon.png'));
   assert.equal(png.readUInt32BE(16), 180, 'Home Screen icon is 180 px');

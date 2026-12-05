@@ -10,7 +10,7 @@ export default function Brand({ href, label = 'ViSUBLY' }: { href: string; label
   useEffect(() => { setSeason(seasonFor(new Date())); }, []);
   return (
     <a className={`brand season-${season}`} href={href} aria-label={label}>
-      <Icon id={season === 'lunar' ? 'logo-red' : 'logo'} className="" />
+      <Icon id={season === 'normal' ? 'logo' : `logo-${season}`} className="" />
       <span className="wm" aria-hidden="true">V<span className="wm-i">ı<span className="wm-dot" /></span>SUBLY</span>
     </a>
   );

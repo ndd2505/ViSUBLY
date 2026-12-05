@@ -11,6 +11,7 @@ const path = require("node:path");
 const { execFile, spawn } = require("node:child_process");
 const { Readable } = require("node:stream");
 const vc = require("./vault-crypto");
+const { createJobMonitor } = require("./job-monitor");
 const store = require("./vault-store");
 const { VaultJobs, quickFingerprint, formatBytes, DEFAULT_RESERVE } = require("./vault-jobs");
 const { VaultSession, AUTO_LOCK_CHOICES } = require("./vault-session");
@@ -76,7 +77,32 @@ function sanitizeVaultSettings(input, base) {
   next.vaultPreview = typeof input.vaultPreview === "boolean" ? input.vaultPreview : base.vaultPreview;
   next.vaultPreviewSec = Number.isFinite(Number(input.vaultPreviewSec)) && Number(input.vaultPreviewSec) >= 5 && Number(input.vaultPreviewSec) <= 60 ? Math.round(Number(input.vaultPreviewSec)) : base.vaultPreviewSec;
   next.downloadToVault = typeof input.downloadToVault === "boolean" ? input.downloadToVault : base.downloadToVault;
+  next.vaultEncodeStats = sanitizeEncodeStats(input.vaultEncodeStats, base.vaultEncodeStats);
+  // "Chuyển vào Kho cùng lúc": 1 or 2 videos; null = chosen from this PC (parallelInfo).
+  next.vaultParallel = input.vaultParallel === 1 || input.vaultParallel === 2 || input.vaultParallel === null
+    ? input.vaultParallel
+    : base.vaultParallel === 1 || base.vaultParallel === 2 ? base.vaultParallel : null;
   return next;
+}
+
+/** "encoder|profile|720|1080|1440|2160" -> { fps, analyzeSec, n }: measured speed of this PC, for the queue's estimate. */
+const ENCODE_STAT_KEY = /^[a-z0-9_]{2,24}[|][a-z]{0,8}[|](720|1080|1440|2160)$/;
+function sanitizeEncodeStats(input, fallback) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return fallback || {};
+  const out = {};
+  for (const [key, v] of Object.entries(input).slice(0, 48)) {
+    if (!ENCODE_STAT_KEY.test(key) || !v || typeof v !== "object") continue;
+    const fps = Number(v.fps);
+    if (!(fps > 0.2 && fps < 5000)) continue;
+    const analyzeSec = Number(v.analyzeSec);
+    out[key] = { fps: Math.round(fps * 10) / 10, analyzeSec: analyzeSec >= 0 && analyzeSec < 36000 ? Math.round(analyzeSec) : null, n: Math.min(1000, Math.max(1, Math.round(Number(v.n) || 1))) };
+  }
+  return out;
+}
+
+function encodeBucket(height) {
+  const h = Number(height) || 1080;
+  return h <= 760 ? 720 : h <= 1100 ? 1080 : h <= 1500 ? 1440 : 2160;
 }
 
 const VAULT_SETTING_DEFAULTS = Object.freeze({
@@ -94,13 +120,48 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultPreview: true,
   vaultPreviewSec: 15,
   // "Lưu thẳng vào Kho riêng" switch of the download dialog (remembers the last choice).
-  downloadToVault: false
+  downloadToVault: false,
+  // Measured encode speed per encoder / profile / height (sanitizeEncodeStats): calibrates the queue's estimate.
+  vaultEncodeStats: {},
+  vaultParallel: null
 });
 
 function setupVault(ctx) {
   const { ipcMain, dialog, shell, powerSaveBlocker, Notification } = ctx;
   const log = (level, message) => ctx.log && ctx.log(level, `[vault] ${message}`);
   const send = (channel, payload) => ctx.sendToRenderer(channel, payload);
+  // Last encoder detection (encoding.detectEncoders caches the expensive part): read synchronously by parallelOk.
+  let encoderCache = null;
+  async function detectEncodersCached(opts) {
+    encoderCache = await encoding.detectEncoders(ctx.ffmpegPath, opts);
+    return encoderCache;
+  }
+  if (ctx.ffmpegPath) setTimeout(() => { detectEncodersCached().catch(() => {}); }, 15000).unref?.();
+  // Screens-only lock (phương án A): the jobs already in Tiến trình, and downloads that were on their way into the
+  // vault, finish on the kept keys; finishHeldLockIfDone() wipes the keys as soon as that work is over.
+  /** "Chuyển vào Kho cùng lúc": the user's 1 / 2, or this PC's pick (2 with a hardware encoder and 4+ CPU threads). */
+  function parallelInfo() {
+    const s = settings();
+    const enc = encoderCache ? encoderCache[s.vaultFormat] || encoderCache.hevc || encoderCache.av1 : null;
+    const threads = os.cpus().length;
+    const hw = Boolean(enc && enc.hw);
+    const recommended = hw && threads >= 4 ? 2 : 1;
+    const value = s.vaultParallel === 1 || s.vaultParallel === 2 ? s.vaultParallel : null;
+    return { value, effective: value || recommended, recommended, hw, encoder: enc ? enc.label || enc.name || "" : "", threads, known: Boolean(encoderCache) };
+  }
+
+  let keyHeld = false;
+  let graceDownloads = new Set();
+  const pendingVaultDownloads = () => { try { return (ctx.pendingVaultDownloads && ctx.pendingVaultDownloads()) || []; } catch { return []; } };
+  let heldTimer = null;
+  // Tiến trình meters (job-monitor.js): only while that screen keeps asking (renewed every few seconds) and a job runs.
+  let monitorUntil = 0;
+  const monitor = createJobMonitor({
+    onSample: (sample) => {
+      if (Date.now() > monitorUntil || !jobs.isActive()) { monitor.stop(); return; }
+      send("vault:monitor", sample);
+    }
+  });
 
   const deviceStore = new DeviceStore({
     file: path.join(ctx.userDataDir, "vault-device.json"),
@@ -127,7 +188,8 @@ function setupVault(ctx) {
   const session = new VaultSession({
     autoLockMin: settings().vaultAutoLockMin,
     lockOnScreenLock: settings().vaultLockOnScreenLock,
-    jobsActive: () => jobs.isActive()
+    // Idle / screen lock lock the screens at once; running jobs go on underneath (doLock keeps the keys for them).
+    jobsActive: () => false
   });
 
   const jobs = new VaultJobs({
@@ -138,11 +200,22 @@ function setupVault(ctx) {
     freeSpace: store.freeSpace,
     previewSettings: () => ({ enabled: settings().vaultPreview !== false, sec: settings().vaultPreviewSec || 15 }),
     previewSource: (id) => previewSource(id),
+    onEncodeStats: (stat) => { recordEncodeStats(stat).catch(() => {}); },
+    // Two imports side by side only where it pays off: a plain copy, or a hardware encoder (NVENC / QSV / AMF).
+    parallelOk: (job) => {
+      const p = parallelInfo();
+      if (p.effective < 2) return false;
+      const format = (job.options && job.options.format) || "keep";
+      if (format === "keep") return true;
+      const enc = encoderCache && encoderCache[format];
+      // A CPU encoder runs two at once only because the user chose 2 (the screen warns that it will not be faster).
+      return Boolean(enc && enc.hw) || p.value === 2;
+    },
     onMoveCommitted: async (target, oldVault) => {
       await switchTo(target, { carryKeyFrom: oldVault, forgetOld: true });
     },
     encoder: ctx.ffmpegPath ? {
-      pick: async (format) => (await encoding.detectEncoders(ctx.ffmpegPath))[format] || null,
+      pick: async (format) => (await detectEncodersCached())[format] || null,
       fallback: async (name) => encoding.fallbackEncoder(await encoding.detectEncoders(ctx.ffmpegPath), name),
       analyze: (opts) => encoding.analyze({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       encode: (opts) => encoding.encode({ ...opts, ffmpegPath: ctx.ffmpegPath }),
@@ -343,6 +416,9 @@ function setupVault(ctx) {
       autoLock: session.status(),
       jobs: jobs.summary(),
       moving: jobs.hasMove(),
+      encodeStats: s.vaultEncodeStats || {},
+      backgroundJobs: keyHeld ? jobs.graceCount() : 0,
+      parallel: parallelInfo(),
       reserveBytes: DEFAULT_RESERVE
     };
     if (!vault || status !== "ready") return base;
@@ -575,12 +651,55 @@ function setupVault(ctx) {
   }
 
   function doLock(reason) {
-    if (!vault || !vault.hasLock || vault.isLocked) return;
-    vault.lock();
+    if (!vault || !vault.hasLock) return;
+    if (vault.isLocked) {
+      // Screens already locked with the keys kept for jobs: going to sleep wipes them now (the jobs restart after the PIN).
+      if (keyHeld && reason === "suspend") {
+        keyHeld = false;
+        graceDownloads = new Set();
+        clearInterval(heldTimer);
+        heldTimer = null;
+        vault.lock();
+        jobs.onLocked();
+        broadcast();
+      }
+      return;
+    }
+    const pendingDl = pendingVaultDownloads();
+    // Sleep/hibernate stops the work anyway: then the keys go at once, as before.
+    const hold = reason !== "suspend" && (jobs.hasKeyWork() || (!jobs.paused && pendingDl.length > 0));
+    if (hold) {
+      graceDownloads = new Set(pendingDl);
+      keyHeld = true;
+      vault.lockUi();
+    } else {
+      keyHeld = false;
+      graceDownloads = new Set();
+      vault.lock();
+    }
     rotateMediaKey();
     session.locked();
     jobs.onLocked();
-    send("vault:locked", { reason });
+    send("vault:locked", { reason, background: hold });
+    broadcast();
+    if (hold) {
+      clearInterval(heldTimer);
+      heldTimer = setInterval(finishHeldLockIfDone, 5000);
+      heldTimer.unref?.();
+    }
+  }
+
+  /** The work that kept the keys after a screens-only lock is over (or gone): wipe them now. */
+  function finishHeldLockIfDone() {
+    if (!keyHeld) { clearInterval(heldTimer); heldTimer = null; return; }
+    if (!vault || !vault.isLocked) { keyHeld = false; clearInterval(heldTimer); heldTimer = null; return; }
+    const stillComing = pendingVaultDownloads().some((id) => graceDownloads.has(id));
+    if (jobs.hasGraceWork() || stillComing) return;
+    keyHeld = false;
+    graceDownloads = new Set();
+    clearInterval(heldTimer);
+    heldTimer = null;
+    vault.lock();
     broadcast();
   }
 
@@ -604,6 +723,10 @@ function setupVault(ctx) {
   }
 
   function afterUnlock() {
+    keyHeld = false;
+    graceDownloads = new Set();
+    clearInterval(heldTimer);
+    heldTimer = null;
     rotateMediaKey();
     session.unlocked();
     jobs.onUnlocked();
@@ -749,7 +872,7 @@ function setupVault(ctx) {
     if (!meta.encrypted) return { input: path.join(v.itemDir(id), meta.video), close: async () => {} };
     const token = crypto.randomBytes(16).toString("hex");
     const server = http.createServer(async (req, res) => {
-      if (req.url !== `/${token}/video` || !vault || vault !== v || v.isLocked) {
+      if (req.url !== `/${token}/video` || !vault || vault !== v || !v.hasKey) {
         res.statusCode = 404;
         return res.end();
       }
@@ -897,6 +1020,21 @@ function setupVault(ctx) {
     return new Response("Not found", { status: 404 });
   }
 
+  /** Average of the last encodes (newer ones weigh half), per encoder / profile / height: the queue estimate learns this PC. */
+  async function recordEncodeStats({ encoder, profile = "", height = 0, fps, analyzeSec } = {}) {
+    if (!encoder || !(fps > 0)) return;
+    const key = `${encoder}|${profile}|${encodeBucket(height)}`;
+    const all = { ...(settings().vaultEncodeStats || {}) };
+    const old = all[key];
+    const mix = (a, b) => (a > 0 ? a * 0.5 + b * 0.5 : b);
+    all[key] = {
+      fps: mix(old && old.fps, fps),
+      analyzeSec: analyzeSec >= 0 ? mix(old && old.analyzeSec, analyzeSec) : (old ? old.analyzeSec : null),
+      n: ((old && old.n) || 0) + 1
+    };
+    await ctx.saveSettings({ vaultEncodeStats: all });
+  }
+
   // ---- jobs side effects ------------------------------------------------------------------------------
 
   function updateProgressUi() {
@@ -922,6 +1060,7 @@ function setupVault(ctx) {
 
   let lastPaused = null;
   jobs.on("update", (list) => {
+    if (keyHeld) finishHeldLockIfDone();
     send("vault:jobs", list);
     updateProgressUi();
     reportDownloadJobs(list);
@@ -992,7 +1131,8 @@ function setupVault(ctx) {
     const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download", size, group: folder, srcKeys }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
     if (!jobId) throw vc.vaultError("busy", "Video này đang được chuyển vào Kho riêng.");
     // Duration for the queue's time estimate (the import itself probes again when it runs).
-    probeMedia(file).then((info) => { if (info && info.duration > 0) jobs.setJobInfo(jobId, { duration: info.duration }); }).catch(() => {});
+    probeMedia(file).then((info) => { if (info && info.duration > 0) jobs.setJobInfo(jobId, { duration: info.duration, fps: info.fps, height: info.height }); }).catch(() => {});
+    if (keyHeld && graceDownloads.has(downloadId)) jobs.grantGrace([jobId]);
     const job = jobs.list().find((j) => j.id === jobId);
     downloadJobs.set(jobId, { downloadId, status: "", path: file, title });
     if (job) reportDownloadJobs([job]);
@@ -1120,7 +1260,9 @@ function setupVault(ctx) {
     if (typeof prefs.embedCover === "boolean") partial.vaultEmbedCover = prefs.embedCover;
     if (typeof prefs.preview === "boolean") partial.vaultPreview = prefs.preview;
     if (Number(prefs.previewSec) >= 5 && Number(prefs.previewSec) <= 60) partial.vaultPreviewSec = Math.round(Number(prefs.previewSec));
+    if (prefs.parallel === 1 || prefs.parallel === 2 || prefs.parallel === null) partial.vaultParallel = prefs.parallel;
     await ctx.saveSettings(partial);
+    if ("vaultParallel" in partial) jobs._pump(); // a second slot may start a waiting import right away
     await broadcast();
   });
 
@@ -1144,8 +1286,7 @@ function setupVault(ctx) {
   handle("vault:lock", async ({ force = false } = {}) => {
     const v = requireVault();
     if (!v.hasLock) throw vaultError("no-lock", "Kho này chưa có khoá.");
-    const running = jobs.list().filter((j) => ["running", "paused", "queued"].includes(j.status) && j.type !== "move");
-    if (running.length && !force) throw vaultError("jobs-running", "Đang có video được chuyển. Khoá Kho sẽ tạm dừng việc này cho đến khi mở khoá lại.");
+    // Running jobs no longer stop: only the screens lock and the jobs finish underneath (doLock).
     doLock("manual");
   });
   // encryptExisting: false keeps the videos already in the vault readable without the PIN until "Mã hoá ngay".
@@ -1227,9 +1368,19 @@ function setupVault(ctx) {
     if (result.canceled || !result.filePaths.length) return { canceled: true, paths: [] };
     return { paths: result.filePaths };
   });
+  handle("vault:monitor", async ({ on = false } = {}) => {
+    if (on && jobs.isActive()) {
+      monitorUntil = Date.now() + 8000;
+      monitor.start();
+    } else {
+      monitorUntil = 0;
+      monitor.stop();
+    }
+    return { ok: true, running: monitor.running() };
+  });
   handle("vault:encoders", async ({ force = false } = {}) => {
     if (!ctx.ffmpegPath) return { hevc: null, av1: null };
-    const found = await encoding.detectEncoders(ctx.ffmpegPath, { force: Boolean(force) });
+    const found = await detectEncodersCached({ force: Boolean(force) });
     return { hevc: found.hevc, av1: found.av1 };
   });
   handle("vault:import", async ({ files = [], deleteOriginal = false, format = "keep", quality }) => {
@@ -1242,6 +1393,8 @@ function setupVault(ctx) {
         path: f.path,
         size: Number(f.size) || 0,
         duration: Number(f.duration) > 0 ? Number(f.duration) : 0,
+        fps: Number(f.fps) > 0 ? Number(f.fps) : 0,
+        height: Number(f.height) > 0 ? Number(f.height) : 0,
         group: typeof f.group === "string" ? f.group : "",
         title: typeof f.title === "string" ? f.title : "",
         subtitles: (f.subtitles || []).map((s) => (typeof s === "string" ? s : s && s.path)).filter((s) => typeof s === "string" && path.isAbsolute(s))
@@ -1437,7 +1590,8 @@ function setupVault(ctx) {
       started = true;
       protocol.handle(SCHEME, (request) => handleProtocol(request));
       try {
-        powerMonitor.on("suspend", () => session.onSuspend());
+        // After a screens-only lock the session is already locked: the kept keys still go when the PC sleeps.
+        powerMonitor.on("suspend", () => { if (keyHeld) doLock("suspend"); else session.onSuspend(); });
         powerMonitor.on("lock-screen", () => session.onScreenLock());
       } catch (error) {
         log("warn", `power events unavailable: ${error.message}`);
@@ -1468,6 +1622,7 @@ function setupVault(ctx) {
     isBusy: () => jobs.isActive(),
     shutdown() {
       quitting = true;
+      monitor.stop();
       jobs.stopAll(0).catch(() => {});
       try { remote.stop(); } catch {}
       if (blockerId !== null) {

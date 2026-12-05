@@ -309,7 +309,8 @@ async function encodeTests() {
       };
       jobs.on("update", onUpdate);
     });
-    await new Promise((r) => setTimeout(r, 300));
+    // FFmpeg needs a moment to stop (slower when the machine is busy): wait for the status, not a fixed delay.
+    for (let t = 0; t < 100 && jobs.list().find((j) => j.source.path === copy3).status === "running"; t += 1) await new Promise((r) => setTimeout(r, 100));
     job = jobs.list().find((j) => j.source.path === copy3);
     check("lock during encode -> waiting for unlock", job.status === "waiting-unlock", job.status);
     await vault.unlockWithPin("2468", device);

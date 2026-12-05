@@ -4497,3 +4497,30 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 /* Kho riêng: an open folder's row stays at the top while scrolling through it (each folder only inside its own box). */
 .vault-sec.is-open > .vault-srow { position: sticky; top: -28px; /* .screen padding-top: stick to the very edge */ z-index: 4; border-radius: 15px 15px 0 0; background: var(--surface); }
 .vault-sec.is-open > .vault-srow.is-stuck { border-radius: 0 0 12px 12px; border-bottom: 1px solid var(--line); box-shadow: 0 12px 18px -14px rgba(0, 0, 0, 0.6); }
+
+/* Tiến trình: live load meters (job-monitor.js) under the running job. */
+.vault-meters { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.vault-meter-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.vault-meter-grid.is-cpu { grid-template-columns: minmax(0, 240px); }
+.vault-meter { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.vault-meter-top { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; }
+.vault-meter-top > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-meter-top strong { color: var(--text); font-size: 12px; }
+.vault-meter-bar { display: block; height: 6px; overflow: hidden; border-radius: 3px; background: var(--track); }
+.vault-meter-bar > span { display: block; height: 100%; border-radius: 3px; background: var(--mint); transition: width 0.4s ease; }
+.vault-meter.is-full .vault-meter-bar > span { background: var(--fill); }
+.vault-meter-hint { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; margin: 0; color: var(--muted); }
+@media (max-width: 1100px) { .vault-meter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Downloads going into a locked Kho riêng: one row, no titles. */
+.dl-private { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 12px; background: var(--surface-2); }
+.dl-private.is-compact { margin-bottom: 8px; }
+.dl-private-icon { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); }
+.dl-private-text { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
+
+/* Lock screen: jobs still finishing underneath a screens-only lock. */
+.vault-lock-bg { display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 6px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--text); }
+.vault-now + .vault-now { margin-top: 12px; }
+.vault-run-opts > .vault-par-card { flex: 1 1 320px; }
+.vault-par-warn { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--warn); }
+.vault-par-warn svg { flex: none; margin-top: 2px; }

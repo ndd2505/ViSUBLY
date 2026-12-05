@@ -584,7 +584,10 @@ function renderScreen() {
 // ---------- Home ----------
 function renderHome() {
   const counts = downloadCounts();
-  const active = state.download.items.filter((item) => activeStatuses.has(item.status)).slice(0, 2);
+  const hideVault = typeof vaultHidesDownloads === "function" && vaultHidesDownloads();
+  const activeAll = state.download.items.filter((item) => activeStatuses.has(item.status));
+  const active = (hideVault ? activeAll.filter((item) => !isPrivateDownload(item)) : activeAll).slice(0, 2);
+  const privateActive = hideVault ? activeAll.filter(isPrivateDownload).length : 0;
   const resumeOn = state.settings?.saveResume !== false;
   const recent = resumeOn ? state.recent.slice(0, maxRecentEntries) : [];
   return `
@@ -605,9 +608,10 @@ function renderHome() {
             <h2 class="h2">Đang tải</h2>
             <button type="button" class="text-link" data-screen="download">Xem tất cả</button>
           </div>
+          ${privateActive ? renderPrivateDownloadsRow(privateActive, true) : ""}
           ${active.length
             ? active.map(renderHomeDownload).join("")
-            : `<p class="empty-text">${counts.queued ? `Không có video nào đang tải. ${counts.queued} video đang chờ trong hàng đợi.` : "Không có video nào đang tải. Dán link ở trên để bắt đầu."}</p>`}
+            : privateActive ? "" : `<p class="empty-text">${counts.queued ? `Không có video nào đang tải. ${counts.queued} video đang chờ trong hàng đợi.` : "Không có video nào đang tải. Dán link ở trên để bắt đầu."}</p>`}
         </section>
         <section class="card home-card">
           <div class="card-head">
@@ -640,6 +644,20 @@ function renderSoonCard(title, text, withIcon) {
       </div>
     </section>
   `;
+}
+
+/** Still headed into Kho riêng (not a vault import that failed and left the file in the download folder). */
+function isPrivateDownload(item) {
+  return Boolean(item && item.toVault && !(item.status === "done" && item.vault && item.vault.state === "failed"));
+}
+
+function renderPrivateDownloadsRow(count, compact = false) {
+  return `
+    <div class="dl-private ${compact ? "is-compact" : ""}">
+      <span class="dl-private-icon" aria-hidden="true">${icon("lock", { size: 18, stroke: 2 })}</span>
+      <span class="dl-private-text"><strong>${count} video riêng tư đang tải hoặc chờ vào Kho riêng</strong><span class="row-meta">Kho riêng đang khoá nên tên được ẩn. Mở khoá Kho để xem.</span></span>
+      <button type="button" class="btn small outline" data-screen="vault">Mở Kho riêng</button>
+    </div>`;
 }
 
 function renderHomeDownload(item) {
@@ -750,7 +768,14 @@ function renderDownload() {
       </div>
       <div class="card dl-list">
         <div class="dl-list-inner">
-          ${items.length ? items.map((item) => renderDownloadRow(item)).join("") : renderDownloadEmpty(counts)}
+          ${(() => {
+            // Kho riêng locked: its downloads stay private (no title, site or path), one summary row instead.
+            const hide = typeof vaultHidesDownloads === "function" && vaultHidesDownloads();
+            const shown = hide ? items.filter((item) => !isPrivateDownload(item)) : items;
+            const hidden = hide ? items.length - shown.length : 0;
+            if (!shown.length && !hidden) return renderDownloadEmpty(counts);
+            return `${hidden ? renderPrivateDownloadsRow(hidden) : ""}${shown.map((item) => renderDownloadRow(item)).join("")}`;
+          })()}
         </div>
       </div>
       ${renderDownloadFooter()}

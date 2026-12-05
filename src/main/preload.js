@@ -187,6 +187,9 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     touch: () => ipcRenderer.invoke("vault:touch"),
     onState: subscribe("vault:state"),
     onJobs: subscribe("vault:jobs"),
+    // Live GPU (3D / NVENC / NVDEC / W) and CPU load for the Tiến trình meters, while asked for.
+    monitor: (on) => ipcRenderer.invoke("vault:monitor", { on: Boolean(on) }),
+    onMonitor: subscribe("vault:monitor"),
     onLocked: subscribe("vault:locked")
   },
   relaunch: () => ipcRenderer.invoke("app:relaunch"),

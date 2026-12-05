@@ -34,6 +34,9 @@ const KEY_TYPES = new Set(["import", "export", "encrypt-all", "decrypt-all"]);
 // "Chạy ngay" may stop these and run them again later: an import commits in one rename at the very end, encrypt /
 // decrypt-all skip items already converted. Exports (partly moved out) and moves are never interrupted.
 const PREEMPTABLE = new Set(["import", "encrypt-all", "decrypt-all", "previews"]);
+// Two "Chuyển vào Kho" jobs may run side by side when the machine gains from it (hardware encoder or a plain copy,
+// options.parallelOk): measured on an RTX 3060, two NVENC encodes give ~1.9× the total throughput of one.
+const MAX_PARALLEL = 2;
 const FORMATS = new Set(["keep", "av1", "hevc"]);
 const QUALITIES = new Set(["visual", "compact"]);
 // Progress weights of a re-encode: quality analysis, encode (+ encrypt), read-back check.
@@ -146,12 +149,21 @@ class VaultJobs extends EventEmitter {
       ...o
     };
     this.jobs = [];
-    this.running = null;
+    this.runningList = []; // [{ job, promise }], at most MAX_PARALLEL
     this.order = 0; // queue position: lower runs first ("Đưa lên đầu" gives a job the lowest one)
     this.paused = false;
     this.lastEmit = 0;
     this.emitTimer = null;
     this.finishedSinceIdle = { done: 0, failed: 0 };
+  }
+
+  /** The first running job (the one most screens talk about); see runningList for all of them. */
+  get running() {
+    return this.runningList[0] || null;
+  }
+
+  _runOf(job) {
+    return this.runningList.find((r) => r.job === job) || null;
   }
 
   // ---- queries ----------------------------------------------------------------------------------------
@@ -177,6 +189,7 @@ class VaultJobs extends EventEmitter {
     const current = this.running ? this.running.job : null;
     return {
       active: active.length,
+      running: this.runningList.length,
       paused: this.paused,
       name: current ? current.name : "",
       percent: current ? current.percent : 0,
@@ -187,6 +200,26 @@ class VaultJobs extends EventEmitter {
 
   _needsKey(job, vault) {
     return KEY_TYPES.has(job.type) && Boolean(vault && vault.hasLock);
+  }
+
+  /** Work that needs the vault key and is moving (not waiting for the PIN, queue not paused): locking keeps it going. */
+  hasKeyWork() {
+    return !this.paused && this.jobs.some((job) => KEY_TYPES.has(job.type) && ACTIVE.has(job.status) && job.status !== "waiting-unlock");
+  }
+
+  /** Jobs allowed to finish while the screens are locked (they were already here when the vault locked). */
+  hasGraceWork() {
+    return this.jobs.some((job) => job.lockGrace && ACTIVE.has(job.status) && job.status !== "waiting-unlock");
+  }
+
+  graceCount() {
+    return this.jobs.filter((job) => job.lockGrace && ACTIVE.has(job.status) && job.status !== "waiting-unlock").length;
+  }
+
+  /** A download that was on its way into the vault when it locked: its import may run on the kept key too. */
+  grantGrace(ids) {
+    for (const job of this.jobs) if (ids.includes(job.id) && ACTIVE.has(job.status)) job.lockGrace = true;
+    this._pump();
   }
 
   // ---- enqueue ----------------------------------------------------------------------------------------
@@ -247,6 +280,8 @@ class VaultJobs extends EventEmitter {
         detail: file.path,
         size: Number(file.size) || 0,
         duration: Number(file.duration) > 0 ? Number(file.duration) : 0, // for the queue's time estimate
+        fps: Number(file.fps) > 0 && Number(file.fps) < 300 ? Number(file.fps) : 0, // frames to encode = duration × fps
+        height: Number(file.height) > 0 ? Number(file.height) : 0,
         options: { deleteOriginal: Boolean(deleteOriginal || discardSource), discardSource: Boolean(discardSource), format, quality },
         source: {
           path: file.path, subtitles: (file.subtitles || []).filter(Boolean), group: file.group || "", title: file.title || "",
@@ -259,11 +294,13 @@ class VaultJobs extends EventEmitter {
   }
 
   /** Fills in the size / duration of a job once known (a download is probed after it is queued): the queue's estimate. */
-  setJobInfo(id, { size, duration } = {}) {
+  setJobInfo(id, { size, duration, fps, height } = {}) {
     const job = this.jobs.find((j) => j.id === id);
     if (!job) return false;
     if (Number(size) > 0) job.size = Number(size);
     if (Number(duration) > 0) job.duration = Number(duration);
+    if (Number(fps) > 0 && Number(fps) < 300) job.fps = Number(fps);
+    if (Number(height) > 0) job.height = Number(height);
     this._emit(true);
     return true;
   }
@@ -311,7 +348,7 @@ class VaultJobs extends EventEmitter {
   cancel(id) {
     const job = this.jobs.find((j) => j.id === id);
     if (!job || !ACTIVE.has(job.status)) return false;
-    if (this.running && this.running.job === job) {
+    if (this._runOf(job)) {
       job.ctl.cancelled = true;
       job.ctl.abort.abort();
       this._wake(job.ctl);
@@ -333,8 +370,9 @@ class VaultJobs extends EventEmitter {
     const others = this.jobs.filter((j) => j !== job && ACTIVE.has(j.status));
     job.order = others.reduce((min, j) => Math.min(min, j.order), job.order) - 1;
     let preempted = null;
-    const current = this.running && this.running.job;
-    if (now && current && current !== job && PREEMPTABLE.has(current.type) && job.status === "queued") {
+    // A free parallel slot runs it at once without stopping anything; otherwise the newest preemptable job yields.
+    const current = this._canStart(job) ? null : [...this.runningList].reverse().map((r) => r.job).find((j) => j !== job && PREEMPTABLE.has(j.type)) || null;
+    if (now && current && job.status === "queued") {
       current.ctl.preempted = true;
       current.ctl.abort.abort();
       this._wake(current.ctl);
@@ -374,36 +412,52 @@ class VaultJobs extends EventEmitter {
 
   pauseAll() {
     this.paused = true;
-    if (this.running) this.running.job.ctl.paused = true;
+    for (const r of this.runningList) r.job.ctl.paused = true;
     this._emit(true);
   }
 
   resumeAll() {
     this.paused = false;
-    if (this.running) {
-      this.running.job.ctl.paused = false;
-      this._wake(this.running.job.ctl);
+    for (const r of this.runningList) {
+      r.job.ctl.paused = false;
+      this._wake(r.job.ctl);
     }
     this._emit(true);
     this._pump();
   }
 
-  /** The vault was locked: jobs that need the key wait; the running one restarts from scratch later. */
+  /**
+   * The vault was locked. Screens-only lock (vault.lockUi, keys kept): the jobs already here run on to the end
+   * (lockGrace) and later ones wait for the PIN. Full lock (keys wiped): jobs that need the key wait and the
+   * running ones restart from scratch after the PIN.
+   */
   onLocked() {
     const vault = this.o.getVault();
+    const keysKept = Boolean(vault && vault.hasKey);
     for (const job of this.jobs) {
-      if (job.status === "queued" && this._needsKey(job, vault)) job.status = "waiting-unlock";
+      if (!ACTIVE.has(job.status)) continue;
+      if (keysKept) {
+        if (job.status !== "waiting-unlock") job.lockGrace = true;
+      } else if (job.status === "queued" && this._needsKey(job, vault)) {
+        job.status = "waiting-unlock";
+      }
     }
-    if (this.running && this._needsKey(this.running.job, vault)) {
-      this.running.job.ctl.lockedAbort = true;
-      this.running.job.ctl.abort.abort();
-      this._wake(this.running.job.ctl);
+    if (!keysKept) {
+      for (const r of this.runningList) {
+        if (!this._needsKey(r.job, vault)) continue;
+        r.job.ctl.lockedAbort = true;
+        r.job.ctl.abort.abort();
+        this._wake(r.job.ctl);
+      }
     }
     this._emit(true);
   }
 
   onUnlocked() {
-    for (const job of this.jobs) if (job.status === "waiting-unlock") job.status = "queued";
+    for (const job of this.jobs) {
+      delete job.lockGrace;
+      if (job.status === "waiting-unlock") job.status = "queued";
+    }
     this._emit(true);
     this._pump();
   }
@@ -412,7 +466,7 @@ class VaultJobs extends EventEmitter {
   async stopAll(timeoutMs = 5000) {
     for (const job of this.jobs) {
       if (!ACTIVE.has(job.status)) continue;
-      if (this.running && this.running.job === job) {
+      if (this._runOf(job)) {
         job.ctl.cancelled = true;
         job.ctl.abort.abort();
         this._wake(job.ctl);
@@ -420,8 +474,8 @@ class VaultJobs extends EventEmitter {
         job.status = "cancelled";
       }
     }
-    if (this.running) {
-      await Promise.race([this.running.promise.catch(() => {}), new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+    if (this.runningList.length) {
+      await Promise.race([Promise.all(this.runningList.map((r) => r.promise.catch(() => {}))), new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
     }
   }
 
@@ -432,20 +486,31 @@ class VaultJobs extends EventEmitter {
     for (const resolve of waiters) resolve();
   }
 
+  /** Queue order is kept: a job that cannot start yet (no free slot for it) holds back the ones behind it. */
+  _canStart(job) {
+    const n = this.runningList.length;
+    if (n === 0) return true;
+    if (n >= MAX_PARALLEL) return false;
+    const ok = (j) => j.type === "import" && Boolean(this.o.parallelOk && this.o.parallelOk(j));
+    return ok(job) && this.runningList.every((r) => ok(r.job));
+  }
+
   _pump() {
-    if (this.running || this.paused) return;
+    if (this.paused) return;
     const vault = this.o.getVault();
     if (!vault) return;
     const queued = this.jobs.filter((j) => j.status === "queued").sort((a, b) => a.order - b.order);
     for (const job of queued) {
-      if (this._needsKey(job, vault) && vault.isLocked) {
+      // Keys gone, or only the screens are locked and this job came after the lock: it waits for the PIN.
+      if (this._needsKey(job, vault) && (!vault.hasKey || (vault.isLocked && !job.lockGrace))) {
         job.status = "waiting-unlock";
         this._emit(true);
         continue;
       }
-      const promise = this._run(job);
-      this.running = { job, promise };
-      return;
+      if (!this._canStart(job)) return;
+      const run = { job, promise: null };
+      this.runningList.push(run);
+      run.promise = this._run(job);
     }
   }
 
@@ -473,7 +538,7 @@ class VaultJobs extends EventEmitter {
       }
     }
     delete job.ctl;
-    this.running = null;
+    this.runningList = this.runningList.filter((r) => r.job !== job);
     if (outcome === "waiting-unlock") {
       Object.assign(job, { status: "waiting-unlock", bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null });
     } else if (outcome === "preempted") {
@@ -630,7 +695,7 @@ class VaultJobs extends EventEmitter {
     const probe = await Promise.resolve(this.o.probe(src.path)).catch(() => null);
     if (probe && probe.error === "no-video") throw vaultError("not-video", "File này không có hình video.");
     const encrypted = vault.hasLock;
-    if (encrypted) vault.requireUnlocked();
+    if (encrypted) vault.requireKey();
     const quick = await quickFingerprint(src.path, stat0.size);
     const id = vc.randomId();
     const title = String(src.title || path.basename(src.path, path.extname(src.path))).trim() || "video";
@@ -854,6 +919,7 @@ class VaultJobs extends EventEmitter {
     job.stages = ["prepare", "analyze", "encode", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];
     job.encode = { format, encoder: info.name, label: info.label, hw: info.hw, profile: info.profile || "", quality, duration: probe.duration };
     this._stage(job, "analyze");
+    const analyzeStart = this.o.now();
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
         const analysis = await enc.analyze({
@@ -880,6 +946,7 @@ class VaultJobs extends EventEmitter {
             ? Math.round(analysis.predictedVideoBytes + Math.max(0, job.size - (analysis.sourceVideoBytes || job.size)))
             : 0,
           fps: analysis.fps,
+          analyzeSec: Math.max(0, (this.o.now() - analyzeStart) / 1000), // calibrates the queue's estimate (onEncodeStats)
           keptOriginal: analysis.keepOriginal,
           reason: analysis.reason
         });
@@ -946,6 +1013,14 @@ class VaultJobs extends EventEmitter {
       const { outTimeSec } = await run.wait();
       if (duration > 2 && outTimeSec > 0 && outTimeSec < duration * 0.97 - 1) {
         throw vaultError("encode-incomplete", "Video nén ra bị thiếu đoạn cuối nên đã bị huỷ. Bản gốc vẫn được giữ nguyên.");
+      }
+      // This PC's real speed (frames per second of encoding) and analysis time: the next estimates use them.
+      const fpsIn = Number(probe.fps) > 0 && Number(probe.fps) < 300 ? Number(probe.fps) : 30;
+      if (this.o.onEncodeStats && activeMs > 5000 && outTimeSec > 5) {
+        try {
+          this.o.onEncodeStats({ encoder: plan.info.name, profile: plan.info.profile || "", height: Number(probe.height) || 0,
+            fps: (outTimeSec * fpsIn) / (activeMs / 1000), analyzeSec: job.encode && job.encode.analyzeSec });
+        } catch {}
       }
       const done = await writer.finish();
       return { ...done, tenBit: run.tenBit };
@@ -1103,9 +1178,9 @@ class VaultJobs extends EventEmitter {
   async _runConvertAll(job, toEncrypted) {
     const vault = this._vault();
     if (toEncrypted && !vault.hasLock) throw vaultError("no-lock", "Kho chưa có khoá.");
-    vault.requireUnlocked();
+    vault.requireKey(); // a screens-only lock keeps the keys for jobs that were already here
     this._stage(job, "prepare");
-    const items = (await vault.listItems()).filter((item) => !item.broken && item.encrypted !== toEncrypted);
+    const items = (await vault.listItems({ forJobs: true })).filter((item) => !item.broken && item.encrypted !== toEncrypted);
     job.stages = ["prepare", "convert", "finalize"];
     job.count = items.length;
     job.doneCount = 0;

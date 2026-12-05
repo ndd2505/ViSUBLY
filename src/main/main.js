@@ -525,6 +525,8 @@ const vaultApi = gotSingleInstanceLock
       notificationIcon: notificationIconPath,
       otherProgressActive: () => Boolean(upscale && upscale.isBusy()),
       onJobsActivity: () => { if (afterAll) afterAll.check(); },
+      // Downloads on their way into the vault: locking keeps the keys until they are in (screens-only lock).
+      pendingVaultDownloads: () => downloadQueue.items.filter((item) => item.toVault && downloadBusyStatuses.has(item.status)).map((item) => item.id),
       onDownloadImport: (downloadId, info) => onVaultDownloadUpdate(downloadId, info)
     })
   : null;

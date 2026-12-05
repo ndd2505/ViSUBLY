@@ -178,8 +178,15 @@ function vaultOnScreen() {
   return state.screen === "vault" || state.screen === "vault-jobs";
 }
 
+/** Kho riêng is locked: downloads bound for it must not show their names anywhere (Tải xuống, Trang chủ). */
+function vaultHidesDownloads() {
+  const st = vs.st;
+  return Boolean(st && st.status === "ready" && st.hasLock && st.locked);
+}
+
 function vaultRerender() {
-  if (vaultOnScreen() || state.screen === "settings" || String(modalKey()).startsWith("vault-")) render();
+  // Tải xuống / Trang chủ hide or show the rows of downloads going into the vault when it locks or unlocks.
+  if (vaultOnScreen() || state.screen === "settings" || state.screen === "download" || state.screen === "home" || String(modalKey()).startsWith("vault-")) render();
   else if (typeof refreshSidebar === "function") refreshSidebar();
 }
 
@@ -288,6 +295,10 @@ if (vaultApi) {
   vaultApi.onState((s) => applyVaultState(s));
   vaultApi.onJobs((list) => applyVaultJobs(list));
   vaultApi.onLocked(() => onVaultLocked());
+  if (vaultApi.onMonitor) {
+    vaultApi.onMonitor((sample) => { vs.meter = sample; patchVaultMeters(); });
+    setInterval(syncVaultMonitor, 4000);
+  }
   vaultApi.getState().then((r) => { if (r && r.ok) applyVaultState(r.state); }).catch(() => {});
   vaultApi.jobs().then((r) => { if (r && r.ok) applyVaultJobs(r.jobs); }).catch(() => {});
 
@@ -300,6 +311,7 @@ if (vaultApi) {
 
   new MutationObserver(() => {
     if (state.screen === "vault") scheduleVaultStuckRows();
+    syncVaultMonitor();
     if (document.querySelector("[data-vault-thumb]:empty")) hydrateVaultThumbs();
     // A re-render replaced the card under the mouse: drop its preview video too.
     if (vaultPreview && !vaultPreview.thumb.isConnected) stopVaultPreview();
@@ -1052,7 +1064,7 @@ async function submitVaultImport() {
   const files = m.prep.files
     .map((f, i) => ({ f, i }))
     .filter(({ f, i }) => !f.error && !m.exclude.includes(i))
-    .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path) }));
+    .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, fps: f.fps || 0, height: f.height || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path) }));
   if (!files.length) return;
   m.busy = true;
   render();
@@ -1598,6 +1610,14 @@ async function handleVaultAction(action, el) {
       return vaultApi.updatePrefs({ format: value });
     case "pref-quality":
       return vaultApi.updatePrefs({ quality: value });
+    case "pref-parallel": {
+      const n = value === "auto" ? null : Number(value);
+      const p = vs.st && vs.st.parallel;
+      if (n === 2 && p && (!p.hw || p.threads < 4)) {
+        showToast(p.hw ? `Máy này chỉ có ${p.threads} luồng CPU: chạy 2 video cùng lúc có thể không nhanh hơn.` : "Máy này nén bằng CPU: chạy 2 video cùng lúc không nhanh hơn mà làm máy chậm.");
+      }
+      return vaultApi.updatePrefs({ parallel: n });
+    }
     case "pref-autolock":
       return vaultApi.updatePrefs({ autoLockMin: Number(value) });
     case "pref-screenlock":
@@ -2121,6 +2141,7 @@ function renderVaultLock() {
       <h2 class="h2">${opening ? "Đã mở khoá" : "Kho riêng đang khoá"}</h2>
       <span class="sr-only" role="status">${opening ? "Đã mở khoá Kho riêng" : ""}</span>
       <p class="muted vault-lock-hint">Nhập mã PIN 4 số để mở.</p>
+      ${!opening && vaultBackgroundCount() ? `<p class="vault-lock-bg up-small" role="status">${icon("activity", { size: 14 })}<span>${vaultBackgroundCount()} việc vẫn đang chạy ngầm (nén, mã hoá). Kho khoá hẳn khi xong.</span></p>` : ""}
       <label class="vault-pin ${shake ? "is-error" : ""} ${disabled ? "is-disabled" : ""}">
         <input class="vault-pin-field" id="vaultPinInput" type="password" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Mã PIN 4 số" value="${escapeAttr(pin)}" ${disabled ? "disabled" : ""}>
         <span class="vault-pin-dots" aria-hidden="true">${[0, 1, 2, 3].map((i) => `<span class="vault-pin-dot ${i < pin.length ? "is-on" : ""}" data-vault-pin-dot></span>`).join("")}</span>
@@ -2544,14 +2565,35 @@ function renderVaultCard(item, { showGroup = false } = {}) {
 const V_COPY_BPS = 180 * 1024 * 1024; // rough copy/encrypt speed for estimates
 
 /** Rough seconds a waiting job will take (null = unknown). Shown as "dự kiến ≈ …". */
+// Encoders work in frames, not seconds: a 60 fps video takes twice as long as a 30 fps one. Until this PC has
+// finished an encode of that kind (vaultEncodeStats, learned in the main process), these 1080p speeds are used.
+function vEncodeBucket(height) {
+  const h = Number(height) || 1080;
+  return h <= 760 ? 720 : h <= 1100 ? 1080 : h <= 1500 ? 1440 : 2160;
+}
+const V_BUCKET_PIXELS = { 720: 0.45, 1080: 1, 1440: 1.78, 2160: 4 }; // relative to 1920×1080
+
+function vaultEncodeSpeed(format, height) {
+  const enc = vs.encoders && vs.encoders[format];
+  const bucket = vEncodeBucket(height);
+  const stat = enc && vs.st && vs.st.encodeStats ? vs.st.encodeStats[`${enc.name}|${enc.profile || ""}|${bucket}`] : null;
+  const base = enc ? (enc.hw ? (enc.profile === "uhq" ? 60 : 150) : format === "av1" ? 22 : 18) : 60;
+  const scale = V_BUCKET_PIXELS[bucket];
+  return {
+    fps: stat && stat.fps > 0 ? stat.fps : base / scale,
+    analyzeSec: stat && stat.analyzeSec >= 0 ? stat.analyzeSec : 45 * scale,
+    measured: Boolean(stat && stat.fps > 0)
+  };
+}
+
 function vaultJobEstimateSec(j) {
   if (j.type === "import") {
     const format = (j.options && j.options.format) || "keep";
     if (format === "keep") return j.size ? j.size / V_COPY_BPS : null;
-    const enc = vs.encoders && vs.encoders[format];
     if (!j.duration) return null;
-    const speed = enc ? (enc.hw ? (enc.profile === "uhq" ? 2 : 5) : format === "av1" ? 0.8 : 0.6) : 2;
-    return j.duration / speed + 30;
+    const fps = j.fps > 0 && j.fps < 300 ? j.fps : 30;
+    const speed = vaultEncodeSpeed(format, j.height);
+    return (j.duration * fps) / speed.fps + speed.analyzeSec + 10;
   }
   if (j.type === "export") return j.size ? j.size / V_COPY_BPS : null;
   return null;
@@ -2562,14 +2604,17 @@ function vaultJobEta(j) {
   if (j.etaSec != null) return j.etaSec;
   const e = j.encode;
   if (j.stage === "encode" && e && e.speedX > 0 && j.duration > 0) return Math.max(0, (j.duration - (e.outTimeSec || 0)) / e.speedX) + 10;
-  return null;
+  const est = vaultJobEstimateSec(j);
+  return est == null ? null : est * (1 - Math.min(1, (j.percent || 0) / 100));
 }
 
 /** Time until every active job is done: { sec, unknown } (unknown = jobs without an estimate, left out of sec). */
 function vaultJobsRemaining() {
-  let sec = 0;
   let unknown = 0;
-  for (const j of vaultActiveJobs()) {
+  const parts = [];
+  const running = vaultRunningJobs();
+  const queued = vaultQueuedJobs();
+  for (const j of [...running, ...queued]) {
     let part = null;
     if (j.status === "running") part = vaultJobEta(j);
     else if (j.status === "paused") {
@@ -2577,9 +2622,21 @@ function vaultJobsRemaining() {
       part = est == null ? null : est * (1 - Math.min(1, (j.percent || 0) / 100));
     } else part = vaultJobEstimateSec(j);
     if (part == null) unknown += 1;
-    else sec += part;
+    else parts.push({ j, sec: part });
   }
-  return { sec, unknown };
+  // Same rule as the main process: two lanes while the jobs can share the machine, one lane otherwise.
+  const lanes = [0, 0];
+  for (const { j, sec } of parts) {
+    if (vaultJobParallelOk(j)) {
+      const i = lanes[0] <= lanes[1] ? 0 : 1;
+      lanes[i] += sec;
+    } else {
+      const end = Math.max(lanes[0], lanes[1]) + sec;
+      lanes[0] = end;
+      lanes[1] = end;
+    }
+  }
+  return { sec: Math.max(lanes[0], lanes[1]), unknown };
 }
 
 /** “tổng ≈ 2 giờ 10 phút · xong khoảng 19:40” for the queue heading and the page summary ("" = nothing to say). */
@@ -2613,12 +2670,13 @@ function vaultJobsRemainingSec() {
 }
 
 function vaultJobsSummary() {
-  const running = vaultRunningJob();
+  const runningAll = vaultRunningJobs();
+  const running = runningAll[0];
   const queued = vaultQueuedJobs().length;
   const paused = vs.st && vs.st.jobs && vs.st.jobs.paused;
   if (!running && !queued) return "Các việc của Kho riêng: chuyển video vào, lấy ra, mã hoá, đổi thư mục.";
   const parts = [];
-  if (running) parts.push(running.status === "paused" || paused ? "1 đang tạm dừng" : "1 đang chạy");
+  if (running) parts.push(`${runningAll.length} ${running.status === "paused" || paused ? "đang tạm dừng" : runningAll.length > 1 ? "đang chạy cùng lúc" : "đang chạy"}`);
   else if (paused) parts.push("Đã tạm dừng");
   if (queued) parts.push(`${queued} đang chờ`);
   const total = vaultJobsTotalText();
@@ -2663,7 +2721,57 @@ function vaultJobEtaText(j) {
   return j.stage === "analyze" ? "đang ước tính thời gian…" : "";
 }
 
-function renderVaultNowCard(j) {
+// ---- Tiến trình meters: what limits the speed right now ------------------------------------------------------
+function vaultMonitorWanted() {
+  const j = state.screen === "vault-jobs" ? vaultRunningJob() : null;
+  return Boolean(j && (j.stage === "analyze" || j.stage === "encode") && j.status === "running");
+}
+
+function syncVaultMonitor() {
+  if (!vaultApi || !vaultApi.monitor) return;
+  const want = vaultMonitorWanted();
+  const now = Date.now();
+  if (want && (!vs.monitorOn || now - (vs.monitorAt || 0) > 3500)) {
+    vs.monitorOn = true;
+    vs.monitorAt = now;
+    vaultApi.monitor(true).catch(() => {});
+  } else if (!want && vs.monitorOn) {
+    vs.monitorOn = false;
+    vs.meter = null;
+    vaultApi.monitor(false).catch(() => {});
+  }
+}
+
+function renderVaultMeters(j) {
+  const m = vs.meter && Date.now() - vs.meter.at < 4000 ? vs.meter : null;
+  if (!m) return `<p class="muted up-small vault-meters-wait">Đang đo tải của máy…</p>`;
+  const g = m.gpu;
+  const meter = (label, value, hint = "") => {
+    const v = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null;
+    return `
+      <div class="vault-meter ${v != null && v >= 85 ? "is-full" : ""}" title="${escapeAttr(hint || label)}">
+        <span class="vault-meter-top"><span>${escapeHtml(label)}</span><strong class="mono">${v == null ? "—" : `${v}%`}</strong></span>
+        <span class="vault-meter-bar"><span style="width:${v || 0}%"></span></span>
+      </div>`;
+  };
+  const cells = g
+    ? [meter("Bộ nén video (NVENC)", g.enc, "Chip nén video riêng của card, nơi HEVC/AV1 được nén"), meter("GPU 3D / CUDA", g.sm, "Phần Task Manager hiện trên biểu đồ 3D"), meter("Bộ giải mã (NVDEC)", g.dec), meter("CPU", m.cpu, "Giải mã video gốc, đo chất lượng, đổi 10-bit")]
+    : [meter("CPU", m.cpu)];
+  let hint = "";
+  if (j && j.stage === "analyze") hint = "Đang đo chất lượng bằng CPU: GPU nghỉ ở bước này là bình thường.";
+  else if (g && g.enc >= 85) hint = "Bộ nén NVENC đang chạy gần hết sức: đây là giới hạn tốc độ của card. GPU 3D/CUDA thấp là bình thường (Task Manager: xem biểu đồ “Video Encode”).";
+  else if (g && g.enc < 60 && m.cpu >= 85) hint = "CPU đang là nút thắt (giải mã video gốc), bộ nén NVENC phải chờ.";
+  else if (!g) hint = "Chỉ đo được GPU NVIDIA; card khác chỉ hiện CPU.";
+  const watt = g && g.watt != null ? `<span class="muted up-small mono">${Math.round(g.watt)} W${g.powerLimit ? ` / ${Math.round(g.powerLimit)} W` : ""}${g.name ? ` · ${escapeHtml(g.name)}` : ""}</span>` : "";
+  return `<div class="vault-meter-grid ${g ? "" : "is-cpu"}">${cells.join("")}</div>${hint || watt ? `<p class="vault-meter-hint up-small"><span>${escapeHtml(hint)}</span>${watt}</p>` : ""}`;
+}
+
+function patchVaultMeters() {
+  const box = document.querySelector("[data-vault-meters]");
+  if (box) box.innerHTML = renderVaultMeters(vaultRunningJob());
+}
+
+function renderVaultNowCard(j, withMeters = true) {
   const paused = j.status === "paused" || (vs.st && vs.st.jobs && vs.st.jobs.paused);
   const stages = Array.isArray(j.stages) ? j.stages : [];
   const now = stages.findIndex((s) => s.key === j.stage);
@@ -2694,6 +2802,7 @@ function renderVaultNowCard(j) {
       </div>
       <div class="up-bar ${paused ? "is-paused" : ""}"><span data-vj-bar style="width:${Math.min(100, j.percent || 0).toFixed(1)}%"></span></div>
       <dl class="vault-now-stats" data-vj-stats>${renderVaultJobStats(j)}</dl>
+      ${withMeters && (j.stage === "analyze" || j.stage === "encode") ? `<div class="vault-meters" data-vault-meters aria-label="Tải của máy">${renderVaultMeters(j)}</div>` : ""}
       ${encLine ? `<div class="muted up-small vault-now-enc">${escapeHtml(encLine)}</div>` : ""}
     </section>`;
 }
@@ -2802,8 +2911,31 @@ function renderVaultDoneFold(finished) {
     </section>`;
 }
 
+/** "Chuyển vào Kho cùng lúc: 1 / 2 video": picked from this PC by default; a warning when 2 will not help here. */
+function renderVaultParallelCard() {
+  const p = vs.st && vs.st.parallel;
+  if (!p) return "";
+  const eff = p.effective;
+  const seg = (n, label) => `<button type="button" class="seg-btn ${eff === n ? "is-on" : ""}" data-vault="pref-parallel" data-value="${n}" aria-pressed="${eff === n}">${label}</button>`;
+  const why = p.hw ? `có ${p.encoder || "bộ nén phần cứng"}, ${p.threads} luồng CPU` : p.known ? "nén bằng CPU" : "đang kiểm tra bộ nén";
+  const hint = p.value == null
+    ? `Tự chọn theo máy: ${p.recommended} video (${why}).`
+    : `Bạn chọn ${p.value} video · máy này đề xuất ${p.recommended} (${why}).`;
+  const weak = eff === 2 && p.known && (!p.hw || p.threads < 4);
+  const warn = !p.hw ? "Máy này nén bằng CPU: 2 video cùng lúc không nhanh hơn mà làm máy chậm. Nên để 1." : `Chỉ ${p.threads} luồng CPU: 2 video cùng lúc có thể không nhanh hơn.`;
+  return `
+    <div class="vault-awake-card vault-par-card">
+      <span class="vault-awake-text">
+        <strong>Chuyển vào Kho cùng lúc</strong>
+        <span class="muted up-small">${escapeHtml(hint)}${p.value != null && p.value !== p.recommended ? ` <button type="button" class="text-link" data-vault="pref-parallel" data-value="auto">Dùng đề xuất</button>` : ""}</span>
+        ${weak ? `<span class="vault-par-warn up-small" role="alert">${icon("warn", { size: 14 })}<span>${escapeHtml(warn)}</span></span>` : ""}
+      </span>
+      <div class="segmented" role="group" aria-label="Số video chuyển vào Kho cùng lúc">${seg(1, "1 video")}${seg(2, "2 video")}</div>
+    </div>`;
+}
+
 function renderVaultJobs() {
-  const running = vaultRunningJob();
+  const runningAll = vaultRunningJobs();
   const queue = vaultQueuedJobs();
   const finished = vs.jobs.filter((j) => V_FINISHED.has(j.status)).sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
   const keepAwake = state.settings ? state.settings.keepAwakeUntilDone !== false : true;
@@ -2812,13 +2944,13 @@ function renderVaultJobs() {
       <span class="vault-awake-text"><strong>Giữ máy chạy tới khi xong</strong><span class="muted up-small">Cho cả Tải xuống và Kho riêng. Máy không tự ngủ, khoá máy hay tắt màn hình vẫn chạy tiếp. Tự tắt khi hết việc.</span></span>
       <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-vault="keep-awake"><span class="switch-knob"></span></button>
     </div>`;
-  const runOpts = `<div class="vault-run-opts">${awake}${typeof renderAfterAllCard === "function" ? renderAfterAllCard() : ""}</div>`;
+  const runOpts = `<div class="vault-run-opts">${awake}${typeof renderAfterAllCard === "function" ? renderAfterAllCard() : ""}${renderVaultParallelCard()}</div>`;
   if (!vs.jobs.length) {
     return `${runOpts}<div class="vault-empty"><strong>Chưa có việc nào</strong><span class="muted">Khi chuyển video vào Kho, lấy ra hoặc đổi thư mục, tiến trình hiện ở đây. Vẫn dùng app bình thường được trong lúc chạy.</span></div>`;
   }
   return `
     ${runOpts}
-    ${running ? renderVaultNowCard(running) : ""}
+    ${runningAll.map((j, i) => renderVaultNowCard(j, i === 0)).join("")}
     ${queue.length ? renderVaultQueue(queue) : ""}
     ${finished.length ? renderVaultDoneFold(finished) : ""}`;
 }
@@ -2829,7 +2961,26 @@ function vaultQueuedJobs() {
 }
 
 function vaultRunningJob() {
-  return vs.jobs.find((j) => j.status === "running" || j.status === "paused") || null;
+  return vaultRunningJobs()[0] || null;
+}
+
+/** Every running / paused job, oldest first (up to two imports run side by side). */
+function vaultRunningJobs() {
+  return vs.jobs.filter((j) => j.status === "running" || j.status === "paused").sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+}
+
+/** Jobs finishing on the kept keys behind a screens-only lock (they were already here when the vault locked). */
+function vaultBackgroundCount() {
+  return vs.st && vs.st.locked ? vs.jobs.filter((j) => j.lockGrace && ["queued", "running", "paused"].includes(j.status)).length : 0;
+}
+
+/** Imports that may share the machine (plain copy or hardware encoder), like the main process's parallelOk. */
+function vaultJobParallelOk(j) {
+  if (!j || j.type !== "import") return false;
+  const format = (j.options && j.options.format) || "keep";
+  if (format === "keep") return true;
+  const enc = vs.encoders && vs.encoders[format];
+  return Boolean(enc && enc.hw);
 }
 
 /** "Đưa lên đầu" / "Chạy ngay" buttons of a waiting job. */
@@ -2865,9 +3016,9 @@ function patchVaultJobs() {
   if (summary && state.screen === "vault-jobs" && vaultReady()) summary.textContent = vaultJobsSummary();
   const qtotal = document.querySelector("[data-vj-qtotal]");
   if (qtotal) qtotal.textContent = vaultJobsTotalText();
-  const j = vaultRunningJob();
-  const card = j && document.querySelector(`.vault-now[data-vault-job="${CSS.escape(j.id)}"]`);
-  if (card) {
+  for (const j of vaultRunningJobs()) {
+    const card = document.querySelector(`.vault-now[data-vault-job="${CSS.escape(j.id)}"]`);
+    if (!card) continue;
     const set = (sel, fn) => { const el = card.querySelector(sel); if (el) fn(el); };
     set("[data-vj-bar]", (el) => { el.style.width = `${Math.min(100, j.percent || 0).toFixed(1)}%`; });
     set("[data-vj-pct]", (el) => { el.textContent = `${Math.floor(j.percent || 0)}%`; });

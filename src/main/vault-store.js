@@ -273,8 +273,23 @@ class Vault {
     return Boolean(this.header.lock);
   }
 
+  /** Locked for every screen: keys gone, or only the screens locked while jobs finish on the kept keys (lockUi). */
   get isLocked() {
-    return this.hasLock && !this.mk;
+    return this.hasLock && (!this.mk || Boolean(this.uiLocked));
+  }
+
+  /** The keys are in memory (also during a screens-only lock): what the job runner needs. */
+  get hasKey() {
+    return !this.hasLock || Boolean(this.mk);
+  }
+
+  requireKey() {
+    if (!this.hasKey) throw vaultError("locked", "Kho riêng đang khoá.");
+  }
+
+  /** Locks the screens but keeps the keys for the jobs already running; lock() wipes them once those are done. */
+  lockUi() {
+    if (this.hasLock && this.mk) this.uiLocked = true;
   }
 
   hasDevicePin(deviceId) {
@@ -360,6 +375,7 @@ class Vault {
     vc.wipe(this.metaKey);
     this.mk = null;
     this.metaKey = null;
+    this.uiLocked = false;
   }
 
   async _deviceEntry(mk, pin, device, header) {
@@ -613,8 +629,10 @@ class Vault {
   }
 
   /** Every item, newest first. Broken items are listed with broken: true. Needs the vault unlocked. */
-  async listItems() {
-    this.requireUnlocked();
+  /** forJobs: the job runner during a screens-only lock (needs the keys, not unlocked screens). */
+  async listItems({ forJobs = false } = {}) {
+    if (forJobs) this.requireKey();
+    else this.requireUnlocked();
     let entries = [];
     try {
       entries = await fsp.readdir(this.itemsDir(), { withFileTypes: true });

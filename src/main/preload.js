@@ -39,6 +39,7 @@ const downloadApi = {
   enqueueItems: (items) => ipcRenderer.invoke("download:enqueue", items),
   startQueue: (options) => ipcRenderer.invoke("download:start", options),
   cancelItem: (itemId) => ipcRenderer.invoke("download:cancel", itemId),
+  stopRecording: (itemId) => ipcRenderer.invoke("download:stopRecording", itemId),
   retryItem: (itemId) => ipcRenderer.invoke("download:retry", itemId),
   removeItem: (itemId) => ipcRenderer.invoke("download:remove", itemId),
   clearCompleted: () => ipcRenderer.invoke("download:clearCompleted"),

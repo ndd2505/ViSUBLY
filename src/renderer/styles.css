@@ -1147,6 +1147,31 @@ img {
   color: var(--danger);
 }
 
+/* "Ghi từ trình phát": recording row (download list + home card) */
+.row-status.is-rec {
+  color: var(--danger);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.row-status.is-rec::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: rec-blink 1.4s ease-in-out infinite;
+}
+
+@keyframes rec-blink {
+  50% { opacity: 0.25; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row-status.is-rec::before { animation: none; }
+}
+
 .recent-list {
   display: flex;
   flex-direction: column;

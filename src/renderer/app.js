@@ -77,7 +77,8 @@ const maxRecentEntries = 3; // "Xem tiếp" keeps the last 3 videos only
 const recentSaveIntervalMs = 5000;
 const chromePollMs = 4000;
 const introDurationMs = 1200;
-const activeStatuses = new Set(["active", "preparing", "muxing"]);
+// "recording" = Ghi từ trình phát (a page player streamed by the Chrome extension; see recordingStatusText).
+const activeStatuses = new Set(["active", "preparing", "muxing", "recording"]);
 const screenTitles = {
   home: "Trang chủ",
   download: "Tải xuống",
@@ -671,6 +672,15 @@ function renderHomeDownload(item) {
   const muxing = item.status === "muxing";
   const preparing = item.status === "preparing";
   const percent = progressPercent(item);
+  if (item.status === "recording" || (muxing && item.kind === "recording")) {
+    return `
+    <div class="home-dl">
+      <div class="home-dl-top"><strong title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</strong><span class="row-status ${muxing ? "is-warn" : "is-rec"}">${escapeHtml(muxing ? "Đang dựng lại video" : recordingStatusText(item))}</span></div>
+      ${progressBar(muxing ? 100 : percent, muxing ? "is-warn" : "")}
+      <div class="home-dl-sub">${escapeHtml(["Ghi từ trình phát", item.host].filter(Boolean).join(" · "))}</div>
+    </div>
+  `;
+  }
   const right = muxing
     ? `<span class="row-status is-warn">${item.phase === "cover" ? "Đang gắn ảnh bìa" : "Đang ghép MP4"}</span>`
     : preparing
@@ -807,9 +817,16 @@ function renderDownloadRow(item) {
   const percent = progressPercent(item);
   const failure = isFailed ? describeItemFailure(item) : null;
   const vaultRow = typeof vaultDownloadStatus === "function" ? vaultDownloadStatus(item) : null;
+  const isRecording = item.kind === "recording";
   let statusText = "";
   let statusClass = "";
-  if (status === "muxing") {
+  if (status === "recording") {
+    statusText = recordingStatusText(item);
+    statusClass = "is-rec";
+  } else if (status === "muxing" && isRecording) {
+    statusText = "Đang dựng lại video…";
+    statusClass = "is-warn";
+  } else if (status === "muxing") {
     statusText = item.phase === "cover" ? "Đang gắn ảnh bìa…" : "Đang ghép thành MP4…";
     statusClass = "is-warn";
   } else if (status === "preparing") {
@@ -824,6 +841,9 @@ function renderDownloadRow(item) {
   } else if (isDone) {
     statusText = item.finishedAt ? `Xong · ${formatTimeOfDay(item.finishedAt)}` : "Xong";
     statusClass = "is-ok";
+  } else if (isFailed && isRecording) {
+    statusText = "Ghi lỗi";
+    statusClass = "is-danger";
   } else if (isFailed) {
     statusText = failure.code;
     statusClass = "is-danger";
@@ -831,12 +851,16 @@ function renderDownloadRow(item) {
     statusText = "Đã hủy";
   }
 
-  const metaParts = vaultRow && vaultRow.pending
+  const metaParts = isRecording && !isDone
+    ? recordingMeta(item)
+    : vaultRow && vaultRow.pending
     ? ["Kho riêng", qualityText(item), sizeText(item)]
     : isDone
-      ? [pathBaseName(item.output), qualityText(item), sizeText(item)]
+      ? [pathBaseName(item.output), qualityText(item), sizeText(item), isRecording && item.recording?.gaps ? `thiếu ${item.recording.gaps} đoạn (xem log)` : ""]
       : [item.host, item.toVault ? "→ Kho riêng" : "", qualityText(item), sizeText(item)];
-  const meta = isFailed
+  const meta = isFailed && isRecording
+    ? `<span class="row-meta is-danger">${escapeHtml(item.error || "Không ghi được video.")}</span>`
+    : isFailed
     ? `<span class="row-meta is-danger">${escapeHtml(failure.message)}</span>`
     : vaultRow && vaultRow.error
       ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)} File đã lưu ở thư mục tải.</span>`
@@ -845,7 +869,13 @@ function renderDownloadRow(item) {
   const logOpen = state.download.expandedLogId === item.id;
 
   let actions = "";
-  if (isActive || isQueued) {
+  if (status === "recording") {
+    const stopping = Boolean(item.recording?.stopRequested);
+    actions = `
+      <button type="button" class="btn secondary" data-action="stop-recording" data-id="${escapeAttr(item.id)}" ${stopping ? "disabled" : ""}>${stopping ? "Đang dừng…" : "Dừng và lưu"}</button>
+      <button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy và bỏ phần đã ghi" title="Hủy và bỏ phần đã ghi">${icon("x", { size: 16 })}</button>
+    `;
+  } else if (isActive || isQueued) {
     actions = `<button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy" title="Hủy">${icon("x", { size: 16 })}</button>`;
   } else if (vaultRow && vaultRow.pending) {
     actions = `<button type="button" class="btn secondary" data-action="open-vault">${icon("lock", { size: 15 })}<span>Mở Kho riêng</span></button>`;
@@ -853,6 +883,11 @@ function renderDownloadRow(item) {
     actions = `
       <button type="button" class="btn primary" data-action="play-download" data-id="${escapeAttr(item.id)}">${playGlyph(14)}<span>Xem</span></button>
       <button type="button" class="icon-btn" data-action="reveal-download-output" data-id="${escapeAttr(item.id)}" aria-label="Mở thư mục chứa file" title="Mở thư mục chứa file">${icon("folder", { size: 16, stroke: 2 })}</button>
+    `;
+  } else if ((isFailed || isCanceled) && isRecording) {
+    actions = `
+      <button type="button" class="btn ghost" data-action="toggle-download-log" data-id="${escapeAttr(item.id)}" aria-expanded="${logOpen}">${logOpen ? "Ẩn log" : "Xem log"}</button>
+      <button type="button" class="icon-btn ghost" data-action="remove-download" data-id="${escapeAttr(item.id)}" aria-label="Xóa khỏi danh sách" title="Xóa khỏi danh sách">${icon("x", { size: 16 })}</button>
     `;
   } else if (isFailed || isCanceled) {
     actions = `
@@ -2289,6 +2324,11 @@ document.addEventListener("click", async (event) => {
     applyDownloadResult(result);
     return render();
   }
+  if (action === "stop-recording") {
+    const result = await desktop.download.stopRecording(id);
+    if (result && !result.ok && result.error) showToast(result.error);
+    return render();
+  }
   if (action === "cancel-download") {
     const result = await desktop.download.cancelItem(id);
     applyDownloadResult(result);
@@ -3568,7 +3608,24 @@ function etaLong(seconds) {
 
 function typeLabel(type) {
   const value = String(type || "").toLowerCase();
-  return { m3u8: "HLS", hls: "HLS", mp4: "MP4", dash: "DASH" }[value] || (value ? value.toUpperCase() : "VIDEO");
+  return { m3u8: "HLS", hls: "HLS", mp4: "MP4", dash: "DASH", rec: "REC" }[value] || (value ? value.toUpperCase() : "VIDEO");
+}
+
+// A page that hides its video, opened by ViSUBLY in hidden windows: "Đang tải · 12:30 / 1:45:00" (part of the video
+// recorded so far), or what it waits for.
+function recordingStatusText(item) {
+  const r = item.recording || {};
+  if (r.stopRequested) return "Đang dừng…";
+  if (r.needsUser) return "Cần bạn bấm phát trong cửa sổ trang";
+  const d = Number(r.d) || 0;
+  if (!d) return "Đang mở trang…";
+  return `Đang tải · ${formatClock(Number(r.covered) || 0)} / ${formatClock(d)}`;
+}
+
+function recordingMeta(item) {
+  const r = item.recording || {};
+  const lanes = r.tier === "A" || r.tier === "B" ? (r.parts > 1 ? `${r.parts} luồng` : "") : "";
+  return [item.host, "Ghi từ trình phát", lanes, r.bytes ? formatBytes(r.bytes) : ""];
 }
 
 function qualityText(item) {

@@ -1,8 +1,8 @@
-import { probe, pair, sendCapture, setToken, probeStream } from './app-client.js';
+import { probe, pair, sendCapture, setToken, probeStream, recordPage } from './app-client.js';
 import {
   MIN_MP4_BYTES, NOISE_EXT, classifyUrl, classifyContentType, upsertStream, markPlaybackStart,
   buildGroups, isShortGroup, needsProbe, rankGroups, pickBestGroup, describeGroups,
-  isSegmentLike, noteSegment, findPlayingGroup,
+  isSegmentLike, noteSegment, findPlayingGroup, isImageDisguisedMedia, canRecordHost,
 } from './lib/streams.js';
 import { readPageImage, pickPageImage } from './lib/page-image.js';
 
@@ -89,8 +89,32 @@ const diag = new Map(); // tabId -> counters
 function noteDiag(tabId, fn) {
   if (tabId < 0) return;
   let g = diag.get(tabId);
-  if (!g) { g = { workerRequests: 0, mediaRequests: 0, segments: 0, sniffed: 0, unknown: [], mse: '', drm: '', frames: 0 }; diag.set(tabId, g); }
+  if (!g) { g = { workerRequests: 0, mediaRequests: 0, segments: 0, sniffed: 0, unknown: [], mse: '', drm: '', frames: 0, imageMedia: 0, imageHosts: [], encrypted: 0 }; diag.set(tabId, g); }
   fn(g);
+}
+
+// "Tải bằng ViSUBLY" for pages that hide their video: the page's (and its frames') document addresses and the
+// cookies Chrome sent with them, so ViSUBLY can open the same page signed in. Memory only, per tab.
+const frameDocs = new Map(); // tabId -> [{ url, cookie }]
+function noteFrameDoc(tabId, type, url, cookie) {
+  if (!/^https?:/i.test(url || '')) return;
+  const list = type === 'main_frame' ? [] : (frameDocs.get(tabId) || []).filter((x) => x.url !== url);
+  list.push({ url: String(url).slice(0, 2048), cookie: String(cookie || '').slice(0, 8192) });
+  frameDocs.set(tabId, list.slice(-6));
+}
+
+/** The page hides its video on purpose (encrypted playlist, pieces served as images) and nothing was caught. */
+function hiddenSignals(g) { return Boolean(g) && !g.drm && (g.imageMedia >= 2 || g.encrypted > 0); }
+// The floating button offers "Tải bằng ViSUBLY" (open the page in ViSUBLY) once such a page has no normal stream.
+async function maybeOfferRecord(tabId) {
+  const g = diag.get(tabId);
+  if (!hiddenSignals(g) || g.offered) return;
+  let tab = null;
+  try { tab = await chrome.tabs.get(tabId); } catch { return; }
+  if (!canRecordHost(originOf(tab.url || '').replace(/^https?:\/\//, ''))) return;
+  if (normalCount(readTab(await load(), tabId))) return;
+  g.offered = true;
+  chrome.tabs.sendMessage(tabId, { type: 'recordOffer', on: true }).catch(() => {});
 }
 
 const reqHeaders = new Map(); // requestId -> {headers, t}
@@ -129,6 +153,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener((raw) => {
   const tabId = tabFor(raw);
   if (tabId < 0) return;
   const d = { ...raw, tabId };
+  if (raw.type === 'main_frame' || raw.type === 'sub_frame') noteFrameDoc(tabId, raw.type, d.url, getHeader(d.requestHeaders, 'cookie'));
   const range = getHeader(d.requestHeaders, 'range');
   if (range && !/^bytes=0-/i.test(range.trim())) return; // byte-range follow-up
   const h = {
@@ -189,6 +214,11 @@ chrome.webRequest.onHeadersReceived.addListener((raw) => {
   try { pathname = new URL(d.url).pathname; } catch { return; }
   const contentType = getHeader(d.responseHeaders, 'content-type');
   if (isSegmentLike(pathname, contentType)) { noteDiag(tabId, (g) => { g.segments += 1; }); queueSegment(d.tabId, d.url); return; }
+  // Add-on signal for the diagnosis only (video pieces served as big images by script requests); never listed.
+  if (isImageDisguisedMedia({ requestType: d.type, contentType, size: parseInt(getHeader(d.responseHeaders, 'content-length') || '0', 10) || 0 })) {
+    noteDiag(tabId, (g) => { g.imageMedia += 1; const h = originOf(d.url).replace(/^https?:\/\//, ''); if (h && !g.imageHosts.includes(h)) g.imageHosts = [...g.imageHosts, h].slice(-4); });
+    maybeOfferRecord(tabId);
+  }
   if (NOISE_EXT.test(pathname)) return;
   const type = classifyContentType(contentType) || classifyUrl(d.url);
   if (!type) {
@@ -232,6 +262,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   }
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
+  frameDocs.delete(tabId);
   lastUrl.delete(tabId);
   diag.delete(tabId);
   withState((tabs) => { delete tabs[tabId]; });
@@ -364,7 +395,7 @@ syncSniff();
 async function diagnose(tabId) {
   const tabs = await load();
   const t = readTab(tabs, tabId);
-  const g = diag.get(tabId) || { workerRequests: 0, mediaRequests: 0, segments: 0, sniffed: 0, unknown: [], mse: '', drm: '' };
+  const g = diag.get(tabId) || { workerRequests: 0, mediaRequests: 0, segments: 0, sniffed: 0, unknown: [], mse: '', drm: '', imageMedia: 0, imageHosts: [], encrypted: 0 };
   const groups = buildGroups(t.streams, t.probes);
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch { /* ignore */ }
@@ -374,7 +405,10 @@ async function diagnose(tabId) {
   if (g.drm) reasons.push(`Trang dùng DRM (${g.drm}): video được mã hoá bản quyền, ViSUBLY không tải được.`);
   if (!v) reasons.push('Chưa thấy thẻ video nào đang phát. Hãy bấm phát video rồi mở lại phần này. Nếu video nằm trong một khung (iframe) bị chặn, tiện ích có thể không nhìn thấy nó.');
   else if (v.inFrame) reasons.push('Video nằm trong một khung (iframe) của trang khác. Tiện ích vẫn theo dõi khung đó.');
-  if (v && v.srcKind === 'blob' && !groups.length && !g.segments) reasons.push('Trình phát dựng video từ dữ liệu tải về theo cách riêng, có thể qua WebSocket hoặc P2P, nên không lộ đường dẫn tải được.');
+  // The page hides its video on purpose: playlist encrypted in the page and/or pieces served as images.
+  const hidden = !groups.length && !g.drm && (g.imageMedia >= 2 || g.encrypted > 0);
+  if (hidden) reasons.push(`Trang ${g.encrypted ? 'mã hoá danh sách phát' : ''}${g.encrypted && g.imageMedia >= 2 ? ' và ' : ''}${g.imageMedia >= 2 ? 'giấu các đoạn video trong ảnh' : ''} nên không lộ link tải được. Dùng nút “Tải bằng ViSUBLY” ở trên: ViSUBLY tự mở trang và tải video từ trình phát của trang.`);
+  else if (v && v.srcKind === 'blob' && !groups.length && !g.segments) reasons.push('Trình phát dựng video từ dữ liệu tải về theo cách riêng, có thể qua WebSocket hoặc P2P, nên không lộ đường dẫn tải được. Có thể thử nút “Tải bằng ViSUBLY” ở trên.');
   if (g.segments && !groups.length) reasons.push(`Thấy ${g.segments} đoạn video được tải nhưng không thấy danh sách phát. Trang có thể giấu danh sách phát; hãy tải lại trang rồi phát lại để tiện ích bắt từ đầu.`);
   if (g.unknown.length) reasons.push('Có tệp giống video nhưng ở định dạng lạ. Xem danh sách bên dưới.');
   if (!sniffOn && !groups.length) reasons.push('"Dò video ẩn" đang tắt nên tiện ích không nhận ra danh sách phát bị đổi tên và không báo được DRM. Bật lại ở cuối popup rồi tải lại trang nếu cần.');
@@ -386,6 +420,7 @@ async function diagnose(tabId) {
     `Video trên trang: ${v ? `${v.playing ? 'đang phát' : 'đang dừng'}, nguồn ${v.srcKind || 'không rõ'}${v.inFrame ? ', trong iframe' : ''}` : 'chưa thấy'}`,
     `MSE: ${g.mse || 'không'} · DRM: ${g.drm || 'không'} · Dò video ẩn: ${sniffOn ? 'bật' : 'tắt'}`,
     `Danh sách phát: ${groups.length} (nhận qua nội dung: ${g.sniffed}) · Đoạn video: ${g.segments} · Yêu cầu từ service worker: ${g.workerRequests}`,
+    `Danh sách phát mã hoá: ${g.encrypted ? 'có' : 'không'} · Đoạn video giấu trong ảnh: ${g.imageMedia}${g.imageHosts.length ? ` (${g.imageHosts.join(', ')})` : ''}`,
     ...g.unknown.map((u) => `Định dạng lạ: ${u}`),
   ].join('\n');
   return { ok: true, reasons, unknown: g.unknown, report };
@@ -411,7 +446,31 @@ async function getState(tabId) {
     else if (appNote === 'unsupported') note = 'Cập nhật ViSUBLY để xem chất lượng và dung lượng.';
   }
   const d = diag.get(tabId);
-  return { ...view, running: st.running, paired: st.paired, note, drm: d ? d.drm : '', sniff: await sniffEnabled() };
+  // No link to offer: ViSUBLY can open the page itself and record its player (pages that hide their video, or
+  // players fed by other means). Never on YouTube or DRM pages.
+  const host = originOf((tab && tab.url) || '').replace(/^https?:\/\//, '');
+  const offer = !groups.length && canRecordHost(host) && /^https?:/i.test((tab && tab.url) || '') && !(d && d.drm) &&
+    (hiddenSignals(d) || Boolean(d && d.mse && d.video && d.video.srcKind === 'blob'));
+  const record = { offer, why: hiddenSignals(d) ? 'hidden' : 'player' };
+  return { ...view, running: st.running, paired: st.paired, note, drm: d ? d.drm : '', sniff: await sniffEnabled(), record };
+}
+
+/** "Tải bằng ViSUBLY" for a page without a downloadable link: the app opens the page itself. */
+async function recordPageFor(tabId) {
+  let tab = null;
+  try { tab = await chrome.tabs.get(tabId); } catch { /* ignore */ }
+  if (!tab || !/^https?:/i.test(tab.url || '')) return { ok: false, error: 'Không đọc được trang này' };
+  if (!canRecordHost(originOf(tab.url).replace(/^https?:\/\//, ''))) return { ok: false, error: 'ViSUBLY không tải kiểu này trên YouTube' };
+  const g = diag.get(tabId);
+  if (g && g.drm) return { ok: false, error: 'Trang dùng DRM nên ViSUBLY không tải được' };
+  const docs = frameDocs.get(tabId) || [];
+  const payload = {
+    pageUrl: tab.url, pageTitle: tab.title || '', userAgent: navigator.userAgent,
+    cookies: docs.filter((x) => x.cookie).map((x) => ({ url: x.url, cookie: x.cookie })),
+  };
+  const image = await pageImage(tabId);
+  if (image) payload.pageImage = image;
+  return recordPage(payload);
 }
 
 /** The page image the app uses as the download's cover art ('' = none; the app then picks a frame). */
@@ -465,7 +524,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const senderTab = sender.tab && sender.tab.id;
     switch (msg && msg.type) {
       case 'getState': return getState(msg.tabId);
-      case 'count': return { count: normalCount(readTab(await load(), senderTab)) };
+      case 'count': {
+        const count = normalCount(readTab(await load(), senderTab));
+        const g = diag.get(senderTab);
+        return { count, record: Boolean(!count && g && g.offered) };
+      }
       case 'send':
         return sendGroup(msg.tabId != null ? msg.tabId : senderTab, { groupId: msg.groupId, variantUrl: msg.variantUrl, height: msg.height });
       case 'playback': {
@@ -497,6 +560,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'mse':
         if (senderTab != null) noteDiag(senderTab, (g) => { g.mse = String(msg.mime || 'MSE').slice(0, 120); });
         return { ok: true };
+      case 'enc': // sniff.js: a response that looks like an encrypted playlist (diagnosis only)
+        if (senderTab != null) { noteDiag(senderTab, (g) => { g.encrypted += 1; }); maybeOfferRecord(senderTab); }
+        return { ok: true };
+      case 'recordPage':
+        return recordPageFor(msg.tabId != null ? msg.tabId : senderTab);
       case 'diag':
         return diagnose(msg.tabId);
       case 'setSniff':

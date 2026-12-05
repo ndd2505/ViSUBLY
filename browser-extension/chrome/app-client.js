@@ -90,6 +90,24 @@ export async function sendCapture(payload) {
   }
 }
 
+// "Tải bằng ViSUBLY" on a page that hides its video (encrypted playlist, pieces disguised as images...): ViSUBLY
+// opens the page itself in hidden windows and records the page's own player (app 1.4+), so the tab can be closed.
+export async function recordPage(payload) {
+  const st = await probe();
+  if (!st.running) return { ok: false, code: 'not-running', error: 'Mở ViSUBLY trên máy tính trước' };
+  const token = await getToken();
+  if (!token || !st.paired) return { ok: false, code: 'not-paired', error: 'Chưa ghép nối với ViSUBLY' };
+  try {
+    const { status, json } = await post(st.port, '/v1/record/page', payload, token);
+    if (status === 202 && json.ok) return { ok: true, message: 'ViSUBLY đang tải video này. Bạn có thể đóng tab.' };
+    if (status === 401) return { ok: false, code: 'not-paired', error: 'Chưa ghép nối với ViSUBLY' };
+    if (status === 404) return { ok: false, code: 'unsupported', error: 'Cập nhật ViSUBLY lên bản mới để tải trang này' };
+    return { ok: false, code: 'rejected', error: json.error || 'ViSUBLY từ chối yêu cầu' };
+  } catch {
+    return { ok: false, code: 'network', error: 'Lỗi mạng khi gửi tới ViSUBLY' };
+  }
+}
+
 // Asks the app to read a playlist: { ok, kind, variants, durationSec, isLive, isShort } or { ok:false, code }.
 export async function probeStream(payload) {
   const st = await cachedStatus();

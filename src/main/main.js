@@ -26,7 +26,8 @@ const notificationIconPath = path.join(projectRoot, "build", "icon.png");
 let mainWindow;
 let airplayPowerBlockerId = null;
 let downloadPowerBlockerId = null;
-const downloadBusyStatuses = new Set(["queued", "active", "preparing", "muxing"]);
+// "recording" = Ghi từ trình phát (recorder.js): keeps the PC awake and holds "Khi xong tất cả" like a download.
+const downloadBusyStatuses = new Set(["queued", "active", "preparing", "muxing", "recording"]);
 let airplayPowerBlockerStopTimer = null;
 let appQuitting = false;
 let afterAll = null; // "Khi xong tất cả" (after-all.js), created once the queues exist
@@ -293,6 +294,8 @@ function createWindow() {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   });
+  // Hidden "Ghi từ trình phát" page windows must not keep the app running once the main window is gone.
+  mainWindow.on("closed", () => { if (pageRecorder) pageRecorder.cancelAll(); });
   mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
   mainWindow.once("ready-to-show", () => mainWindow.show());
   applySeasonIcon();
@@ -657,6 +660,7 @@ app.on("before-quit", () => {
   if (vaultApi) vaultApi.shutdown();
   stopAirplayPowerBlocker("App is quitting.");
   stopCaptureBridge();
+  if (pageRecorder) pageRecorder.cancelAll(); // hidden page windows would keep the app alive
   if (downloadStateFlushTimer) {
     clearTimeout(downloadStateFlushTimer);
     downloadStateFlushTimer = null;
@@ -1403,6 +1407,7 @@ ipcMain.handle("download:start", async (_event, _options = {}) => {
 ipcMain.handle("download:cancel", async (_event, itemId) => {
   const item = getDownloadItem(itemId);
   if (!item) return { ok: false, error: "Download item not found." };
+  if (item.kind === "recording") { if (pageRecorder) pageRecorder.cancel(item.id); recorder.cancel(item.id); }
   item.cancelRequested = true;
   item.status = "canceled";
   item.phase = "canceled";
@@ -1419,6 +1424,7 @@ ipcMain.handle("download:cancel", async (_event, itemId) => {
 ipcMain.handle("download:retry", async (_event, itemId) => {
   const item = getDownloadItem(itemId);
   if (!item) return { ok: false, error: "Download item not found." };
+  if (item.kind === "recording") return { ok: false, error: "Bản ghi không thử lại được: hãy ghi lại từ tiện ích trên Chrome." };
   if (downloadQueue.processes.has(item.id)) return { ok: false, error: "Download item is already active." };
   item.status = "queued";
   item.phase = "queued";
@@ -1435,6 +1441,7 @@ ipcMain.handle("download:remove", async (_event, itemId) => {
   const item = getDownloadItem(itemId);
   if (!item) return { ok: false, error: "Download item not found." };
   if (vaultHandoffPending(item)) return { ok: false, error: "Video đang được chuyển vào Kho riêng. Nếu cần, huỷ việc đó trong mục Kho riêng." };
+  if (item.kind === "recording" && item.status === "recording") { if (pageRecorder) pageRecorder.cancel(item.id); recorder.cancel(item.id); }
   const child = downloadQueue.processes.get(item.id);
   if (child) killProcessTree(child);
   downloadQueue.activeIds.delete(item.id);
@@ -1442,6 +1449,16 @@ ipcMain.handle("download:remove", async (_event, itemId) => {
   downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== item.id);
   persistAndBroadcastDownloadState({ immediate: true });
   return { ok: true, state: downloadSnapshot() };
+});
+
+// "Dừng và lưu" on a recording row: close the page windows and keep what was recorded.
+ipcMain.handle("download:stopRecording", async (_event, itemId) => {
+  const item = getDownloadItem(itemId);
+  if (!item || item.kind !== "recording" || item.status !== "recording") return { ok: false, error: "Bản ghi này đã dừng." };
+  item.recording = { ...(item.recording || {}), stopRequested: true };
+  appendDownloadLog(item, "Stop requested in the app.");
+  if (!pageRecorder || !pageRecorder.stop(item.id)) finishRecording(item.id, "stopped in the app");
+  return { ok: true };
 });
 
 ipcMain.handle("download:clearCompleted", async () => {
@@ -2399,6 +2416,15 @@ function loadDownloadQueue() {
     downloadQueue.items = Array.isArray(data.items)
       ? data.items.map((item) => {
           const normalized = normalizeDownloadItem(item);
+          if (normalized.kind === "recording") {
+            // A recording lives in memory (recorder.js): an app restart ends it; never re-queue it as a download.
+            if (normalized.status !== "done" && normalized.status !== "canceled" && normalized.status !== "failed") {
+              normalized.status = "failed";
+              normalized.phase = "failed";
+              normalized.error = "ViSUBLY đã đóng khi đang ghi nên phần đã ghi bị bỏ.";
+            }
+            return normalized;
+          }
           if (normalized.status === "muxing" && normalized.phase === "cover") {
             // The download had finished; only the cover art step was cut short. The file is intact.
             markDownloadDone(normalized);
@@ -2837,6 +2863,7 @@ function startCaptureBridge() {
         dataDir: runtimePaths.userData,
         onCapture: handleCapturedMedia,
         onProbe: probeMedia,
+        onRecord: recordHandlers,
         logger: captureBridgeLogger
       });
       const started = await bridge.start();
@@ -3076,6 +3103,129 @@ async function handleCapturedMedia(payload = {}) {
   focusMainWindow();
   sendToRenderer("capture:incoming", capturePayload(capture));
   return { ok: true };
+}
+
+// --- "Ghi từ trình phát": pages that hide their video (page-recorder.js + recorder.js) --------------------------
+// For the few pages whose video is encrypted / disguised, the extension sends only the page link; ViSUBLY opens the
+// page itself in hidden windows and records what the page's own player decodes. An add-on beside the download queue:
+// its rows have kind "recording" and status "recording" -> "muxing" -> done / failed / canceled, and the queue
+// runner never picks them up.
+const { createRecorder } = require("./recorder");
+const { createPageRecorder } = require("./page-recorder");
+const recorder = createRecorder({ baseDir: path.join(runtimePaths.userData, "recordings"), ffmpegPath, logger: captureBridgeLogger });
+recorder.sweep();
+let pageRecorder = null; // created on first use (needs the app to be ready)
+
+function getPageRecorder() {
+  if (pageRecorder) return pageRecorder;
+  pageRecorder = createPageRecorder({
+    recorder,
+    icon: appIconPath,
+    log: (id, text) => {
+      const item = getDownloadItem(id);
+      if (item) { appendDownloadLog(item, text); persistAndBroadcastDownloadState({ deferred: true }); }
+    },
+    onProgress: (id, p) => {
+      const item = getDownloadItem(id);
+      if (!item || item.status !== "recording") return;
+      item.recording = { ...(item.recording || {}), tier: p.tier, d: p.duration, covered: p.covered, needsUser: p.needsUser, parts: p.parts, active: p.active };
+      if (p.duration) item.durationSec = Math.round(p.duration);
+      item.progress = p.duration ? Math.min(99, (p.covered / p.duration) * 100) : 0;
+      const info = recorder.info(id);
+      if (info) { item.recording.bytes = info.bytes; item.fileSize = info.bytes; }
+      item.updatedAt = new Date().toISOString();
+      persistAndBroadcastDownloadState({ deferred: true });
+    },
+    onEnd: (id, r) => {
+      const item = getDownloadItem(id);
+      if (!item || item.status !== "recording") { recorder.cancel(id); return; }
+      if (r.canceled) {
+        recorder.cancel(id);
+        item.status = "canceled";
+        item.phase = "canceled";
+        appendDownloadLog(item, "Recording cancelled (the page window was closed).");
+        persistAndBroadcastDownloadState({ immediate: true });
+        return;
+      }
+      if (r.error && recorder.covered(id) < 10) { // nothing worth keeping
+        recorder.cancel(id);
+        item.status = "failed";
+        item.phase = "failed";
+        item.error = r.error;
+        persistAndBroadcastDownloadState({ immediate: true });
+        return;
+      }
+      if (r.error) appendDownloadLog(item, `Saving what was recorded before the error.`);
+      finishRecording(id, r.reason || r.error || "ended");
+    }
+  });
+  return pageRecorder;
+}
+
+const recordHandlers = {
+  // Bridge: /v1/record/page (the extension's "Tải bằng ViSUBLY" on a page that hides its video).
+  async page(meta) {
+    const host = hostFromUrl(meta.pageUrl);
+    const id = randomUUID();
+    const item = normalizeDownloadItem({
+      id, name: safeOutputStem(meta.pageTitle || host || "video"), type: "rec", kind: "recording",
+      status: "recording", phase: "recording", url: meta.pageUrl, pageUrl: meta.pageUrl, pageImage: meta.pageImage, host
+    });
+    item.recording = { tier: "", d: 0, covered: 0, bytes: 0, needsUser: false, stopRequested: false, startedAt: Date.now() };
+    recorder.start({ id });
+    try {
+      getPageRecorder().start({ id, pageUrl: meta.pageUrl, referer: meta.referer, userAgent: meta.userAgent, cookies: meta.cookies });
+    } catch (error) {
+      recorder.cancel(id);
+      throw error;
+    }
+    appendDownloadLog(item, `Recording "${meta.pageTitle || host}" from the page's own player.`);
+    downloadQueue.items.push(item);
+    persistAndBroadcastDownloadState({ immediate: true });
+    return { id };
+  }
+};
+
+const clockText = (sec) => {
+  const v = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(v / 3600), m = Math.floor((v % 3600) / 60), x = v % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`;
+};
+
+async function finishRecording(id, reason = "stopped") {
+  const item = getDownloadItem(id);
+  if (!item || item.kind !== "recording" || item.status !== "recording") return;
+  item.status = "muxing";
+  item.phase = "muxing";
+  appendDownloadLog(item, `Recording ended (${reason}); rebuilding the video.`);
+  persistAndBroadcastDownloadState({ immediate: true });
+  try {
+    const dir = settings.downloadDir || defaultDownloadDir({});
+    ensureDirectory(dir);
+    const r = await recorder.finish(id, { output: uniqueOutputPath(path.join(dir, `${item.name}.mp4`), item.id), duration: Number(item.recording && item.recording.d) || 0 });
+    if (item.status !== "muxing" || !getDownloadItem(id)) { // cancelled or removed while rebuilding
+      fs.rmSync(r.output, { force: true });
+      return;
+    }
+    item.output = r.output;
+    if (r.durationSec) item.durationSec = Math.round(r.durationSec);
+    item.recording = { ...(item.recording || {}), gaps: r.gaps.length, otherQualities: r.otherQualities };
+    for (const t of r.tracks) {
+      const s = t.summary || {};
+      appendDownloadLog(item, `${t.handler === "vide" ? "video" : t.handler === "soun" ? "audio" : t.mime || "track"}: ${clockText(t.start)}-${clockText(t.end)}, ${s.kept}/${s.received} pieces kept (${s.dupes} repeated, ${s.overlaps} overlapping), ${s.players} player(s), ${s.qualities} quality(ies)`);
+    }
+    if (r.gaps.length) appendDownloadLog(item, `Not recorded: ${r.gaps.map((g) => `${clockText(g.from)}-${clockText(g.to)}`).join(", ")}`);
+    if (r.otherQualities && r.gaps.length) appendDownloadLog(item, "Some of the missing parts came only in another quality.");
+    finishDownloadSuccess(item);
+  } catch (error) {
+    if (item.status !== "muxing") return;
+    item.status = "failed";
+    item.phase = "failed";
+    item.error = error.message;
+    appendDownloadLog(item, `Recording failed: ${error.message}`);
+  }
+  item.updatedAt = new Date().toISOString();
+  persistAndBroadcastDownloadState({ immediate: true });
 }
 
 function capturePayload(capture) {

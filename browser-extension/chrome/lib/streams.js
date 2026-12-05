@@ -278,6 +278,26 @@ export function pickBestGroup(groups, playback = {}, now = Date.now()) {
   return rankGroups(normal.length ? normal : groups)[0];
 }
 
+// ---------- hidden video (diagnosis + "Ghi từ trình phát"; add-on, never used to list streams) ----------
+// A playlist the page decrypts itself: one long base64 run, optionally behind a short tag ("ENC1:...").
+// sniff.js keeps a copy of this pattern (it cannot import modules); the test checks the two match.
+export const ENCRYPTED_TEXT_RE = /^(?:[A-Za-z0-9_-]{1,16}:)?[A-Za-z0-9+/=_-]{200,}$/;
+export function looksEncryptedText(text) {
+  const t = String(text || '').trim().slice(0, 2048);
+  return t.length >= 200 && !/^[{[<#]/.test(t) && ENCRYPTED_TEXT_RE.test(t.replace(/\s+/g, ''));
+}
+
+// Video pieces served as pictures: a script request (XHR / fetch, not an <img>) that returns a big image.
+export const IMAGE_MEDIA_MIN_BYTES = 100 * 1024;
+export function isImageDisguisedMedia({ requestType, contentType, size } = {}) {
+  const ct = String(contentType || '').toLowerCase().split(';')[0].trim();
+  return requestType === 'xmlhttprequest' && /^image\//.test(ct) && Number(size) >= IMAGE_MEDIA_MIN_BYTES;
+}
+
+// Recording the player is not offered on YouTube (Chrome Web Store policy).
+const RECORD_BLOCKED_HOSTS = /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be|googlevideo\.com)$/i;
+export function canRecordHost(host) { return Boolean(host) && !RECORD_BLOCKED_HOSTS.test(String(host)); }
+
 // ---------- presentation ----------
 export function formatDuration(sec) {
   const total = Math.floor(Number(sec) || 0);

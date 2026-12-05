@@ -24,11 +24,20 @@
   const MAX_BYTES = 512 * 1024;
   const decoder = new TextDecoder();
 
+  // Same pattern as lib/streams.js looksEncryptedText (scripts/test-extension-streams.mjs checks they match).
+  // Only feeds the popup's diagnosis ("the page encrypts its playlist"); nothing is listed from it.
+  const ENCRYPTED_TEXT_RE = /^(?:[A-Za-z0-9_-]{1,16}:)?[A-Za-z0-9+/=_-]{200,}$/;
+  const looksEncrypted = (t) => t.length >= 200 && !/^[{[<#]/.test(t) && ENCRYPTED_TEXT_RE.test(t.replace(/\s+/g, ''));
+  const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };
+
   function inspect(url, head) {
     if (!head || seen.has(url)) return;
     const text = head.replace(/^﻿/, '').trimStart();
     const kind = text.startsWith('#EXTM3U') ? 'hls' : /<MPD[\s>]/.test(text.slice(0, 2048)) ? 'dash' : '';
-    if (!kind) return;
+    if (!kind) {
+      if (looksEncrypted(text.trim().slice(0, 2048))) { seen.add(url); post({ type: 'enc', host: hostOf(url) }); }
+      return;
+    }
     seen.add(url);
     if (seen.size > 500) seen.clear();
     post({ type: 'sniffed', url, kind });

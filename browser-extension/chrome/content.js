@@ -4,6 +4,9 @@
   window.__visublyGrabber = true;
 
   let count = 0;
+  // Pages that hide their video: no stream to send, but ViSUBLY can open the page itself ("recordOffer").
+  let recordOffer = false;
+  const pillLabel = () => (count ? '⬇ Tải bằng ViSUBLY' : '⬇ Tải bằng ViSUBLY (mở trong app)');
   let host = null, root = null, pill = null, toast = null;
   let target = null, hovering = false, toastTimer = 0, sending = false;
   let rescanTimer = 0, rafId = 0;
@@ -53,8 +56,8 @@
       if (sending) return;
       sending = true; pill.disabled = true; pill.textContent = 'Đang gửi...';
       let r;
-      try { r = await chrome.runtime.sendMessage({ type: 'send' }); } catch { r = { ok: false, error: 'Không kết nối được tiện ích' }; }
-      sending = false; pill.disabled = false; pill.textContent = '⬇ Tải bằng ViSUBLY';
+      try { r = await chrome.runtime.sendMessage({ type: count ? 'send' : 'recordPage' }); } catch { r = { ok: false, error: 'Không kết nối được tiện ích' }; }
+      sending = false; pill.disabled = false; pill.textContent = pillLabel();
       showToast(r && r.ok ? '✓ ' + (r.message || 'Đã gửi tới ViSUBLY') : (r && r.error) || 'Gửi thất bại', !!(r && r.ok));
     });
     root.append(style, pill, toast);
@@ -98,11 +101,12 @@
 
   function update() {
     rafId = 0;
-    if (!count) { if (host) { pill.style.display = 'none'; toast.style.display = 'none'; } return; }
+    if (!count && !recordOffer) { if (host) { pill.style.display = 'none'; toast.style.display = 'none'; } return; }
     if (!pageReady) return;
     target = findTarget();
     if (!target) { if (host) pill.style.display = 'none'; return; }
     ensureUi();
+    if (!sending) pill.textContent = pillLabel();
     const playing = !target.paused && !target.ended;
     if (!(playing || hovering || target.matches(':hover') || sending)) { pill.style.display = 'none'; return; }
     const r = target.getBoundingClientRect();
@@ -135,7 +139,7 @@
 
   // Hover tracking (cheap, passive).
   document.addEventListener('mousemove', (e) => {
-    if (!count) return;
+    if (!count && !recordOffer) return;
     const v = target || findTarget();
     if (!v) return;
     const r = v.getBoundingClientRect();
@@ -154,10 +158,10 @@
     rescanTimer = setTimeout(() => { rescanTimer = 0; scheduleUpdate(); }, 700);
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
-  setInterval(() => { if (count) scheduleUpdate(); }, 1500);
+  setInterval(() => { if (count || recordOffer) scheduleUpdate(); }, 1500);
 
   function teardown() {
-    count = 0; target = null;
+    count = 0; recordOffer = false; target = null;
     if (host) { host.remove(); host = root = pill = toast = null; }
   }
   addEventListener('pagehide', teardown);
@@ -168,14 +172,16 @@
     if (e.source !== window || !d || d.__visubly !== 'sniff') return;
     const msg = d.type === 'sniffed' ? { type: 'sniffed', url: String(d.url || ''), kind: d.kind }
       : d.type === 'drm' ? { type: 'drm', keySystem: String(d.keySystem || '') }
-        : d.type === 'mse' ? { type: 'mse', mime: String(d.mime || '') } : null;
+        : d.type === 'mse' ? { type: 'mse', mime: String(d.mime || '') }
+          : d.type === 'enc' ? { type: 'enc', host: String(d.host || '').slice(0, 200) } : null;
     if (!msg) return;
     try { chrome.runtime.sendMessage(msg).catch(() => {}); } catch { /* extension reloaded */ }
   });
   try { window.postMessage({ __visubly: 'ready' }, '*'); } catch { /* ignore */ }
 
   chrome.runtime.onMessage.addListener((msg) => {
-    if (msg && msg.type === 'count') { count = msg.count || 0; if (!count) teardown(); else scheduleUpdate(); }
+    if (msg && msg.type === 'count') { count = msg.count || 0; if (!count && !recordOffer) teardown(); else scheduleUpdate(); }
+    if (msg && msg.type === 'recordOffer') { recordOffer = Boolean(msg.on); scheduleUpdate(); }
   });
-  chrome.runtime.sendMessage({ type: 'count' }).then((r) => { count = (r && r.count) || 0; scheduleUpdate(); }).catch(() => {});
+  chrome.runtime.sendMessage({ type: 'count' }).then((r) => { count = (r && r.count) || 0; recordOffer = Boolean(r && r.record); scheduleUpdate(); }).catch(() => {});
 })();

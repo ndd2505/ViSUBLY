@@ -130,6 +130,16 @@ function render(state) {
   $('empty').hidden = groups.length + short.length > 0;
   if (!groups.length && short.length) { $('empty').hidden = false; $('empty').textContent = 'Chỉ thấy video ngắn hoặc video xem trước trên trang này.'; }
   else $('empty').textContent = 'Chưa thấy video nào. Hãy bấm phát video trên trang.';
+  // No link but ViSUBLY can open the page itself and record its player.
+  const rec = state.record || {};
+  const offer = Boolean(rec.offer && state.running && state.paired && !groups.length);
+  $('recBox').hidden = !offer;
+  if (offer) {
+    $('empty').hidden = true;
+    $('recText').textContent = rec.why === 'hidden'
+      ? 'Trang này mã hoá hoặc giấu video nên không có link tải. ViSUBLY có thể tự mở trang và tải video từ trình phát của trang. Bấm xong là đóng tab được.'
+      : 'Không thấy link video trên trang này. ViSUBLY có thể tự mở trang và tải video từ trình phát của trang. Bấm xong là đóng tab được.';
+  }
   $('shortBox').hidden = !short.length;
   $('shortCount').textContent = String(short.length);
   const sl = $('shortList');
@@ -182,6 +192,18 @@ $('sniffToggle').addEventListener('change', async (e) => {
   sniffBusy = false;
   if (r && typeof r.sniff === 'boolean') e.target.checked = r.sniff;
   $('sniffHint').hidden = false;
+});
+
+$('recBtn').addEventListener('click', async () => {
+  const btn = $('recBtn');
+  const status = $('recStatus');
+  btn.disabled = true;
+  status.hidden = true;
+  const r = tabId == null ? null : await send({ type: 'recordPage', tabId });
+  btn.disabled = false;
+  status.className = `status ${r && r.ok ? 'ok' : 'bad'}`;
+  status.textContent = r && r.ok ? `✓ ${r.message || 'Đã gửi tới ViSUBLY'}` : (r && r.error) || 'Gửi thất bại';
+  status.hidden = false;
 });
 
 let diagReport = '';

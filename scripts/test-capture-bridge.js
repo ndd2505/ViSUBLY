@@ -121,6 +121,35 @@ function req(port, method, p, { headers = {}, body } = {}) {
     r = await req(s3.port, 'POST', '/v1/probe', { headers: { 'X-Visubly-Token': token }, body: probeBody });
     assert.equal(r.status, 404); await b3.stop(); ok('no onProbe -> 404');
 
+    // "Ghi từ trình phát": /v1/record/page only with onRecord and a paired token.
+    const pages = [];
+    const onRecord = {
+      page: async (m) => { pages.push(m); if (m.pageUrl.includes('busy')) { const e = new Error('ViSUBLY đang tải 2 trang kiểu này'); e.status = 429; throw e; } return { id: 'rec-1' }; },
+    };
+    const b4 = createCaptureBridge({ port: port + 7, dataDir: dir, onCapture: async () => {}, onRecord, logger: quiet });
+    const s4 = await b4.start();
+    const T = { 'X-Visubly-Token': token, Origin: EXT };
+    r = await req(s4.port, 'GET', '/v1/ping', { headers: T });
+    assert.equal(r.json.record, true); ok('ping says page recording is supported');
+    r = await req(s4.port, 'POST', '/v1/record/page', { headers: { Origin: EXT }, body: { pageUrl: 'https://a.com/v' } });
+    assert.equal(r.status, 401); ok('record page without token 401');
+    r = await req(s4.port, 'POST', '/v1/record/page', { headers: T, body: { pageUrl: 'javascript:alert(1)' } });
+    assert.equal(r.status, 400); assert.equal(pages.length, 0); ok('record page with a bad link 400');
+    r = await req(s4.port, 'POST', '/v1/record/page', { headers: T, body: {
+      pageUrl: 'https://a.com/xem/phim', pageTitle: 'Phim', referer: 'ftp://x', userAgent: 'UA',
+      cookies: [{ url: 'https://a.com/', cookie: 's=1; t=2' }, { url: 'file:///c:/x', cookie: 'z=1' }, { url: 'https://b.com/', cookie: 'x'.repeat(9000) }],
+    } });
+    assert.equal(r.status, 202); assert.equal(r.json.id, 'rec-1');
+    assert.deepEqual(pages[0], { pageUrl: 'https://a.com/xem/phim', pageTitle: 'Phim', pageImage: '', referer: '', userAgent: 'UA', cookies: [{ url: 'https://a.com/', cookie: 's=1; t=2' }] });
+    ok('record page 202: normalized (bad referer / cookie entries dropped)');
+    r = await req(s4.port, 'POST', '/v1/record/page', { headers: T, body: { pageUrl: 'https://busy.com/v' } });
+    assert.equal(r.status, 429); assert.match(r.json.error, /2 trang/); ok('record page: handler refusal passed on (429 + message)');
+    r = await req(s4.port, 'POST', '/v1/record/chunk', { headers: T, body: {} });
+    assert.equal(r.status, 404); ok('no other record endpoints');
+    await b4.stop();
+    r = await req(port, 'POST', '/v1/record/page', { headers: T, body: { pageUrl: 'https://a.com/v' } });
+    assert.equal(r.status, 404); ok('no onRecord -> record endpoint 404 (old flow untouched)');
+
     const b2 = createCaptureBridge({ port, dataDir: dir, onCapture: async () => {}, logger: quiet });
     const s2 = await b2.start();
     assert.equal(s2.port, port + 1); assert.equal(b2.info().port, port + 1); await b2.stop(); ok('port fallback');

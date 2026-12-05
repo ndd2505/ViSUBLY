@@ -51,7 +51,23 @@ function normalizeProbePayload(p) {
   return { url: n.url, type: n.type, headers: n.headers };
 }
 
-function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, logger = console } = {}) {
+// "Ghi từ trình phát" (/v1/record/page): a page that hides its video; ViSUBLY opens it itself (page-recorder.js).
+// Cookies are the ones Chrome sent with the page's document requests, so a signed-in page opens signed in.
+function normalizeRecordPage(p) {
+  const b = p && typeof p === 'object' ? p : {};
+  const cookies = Array.isArray(b.cookies) ? b.cookies : [];
+  return {
+    pageUrl: isHttpUrl(b.pageUrl) ? b.pageUrl : '',
+    pageTitle: cap(b.pageTitle, 300),
+    pageImage: isHttpUrl(b.pageImage) && String(b.pageImage).length <= 2048 ? b.pageImage : '',
+    referer: isHttpUrl(b.referer) ? cap(b.referer, 2048) : '',
+    userAgent: cap(b.userAgent, 400),
+    cookies: cookies.filter((c) => c && isHttpUrl(c.url) && typeof c.cookie === 'string' && c.cookie.length <= 8192)
+      .slice(0, 8).map((c) => ({ url: cap(c.url, 2048), cookie: c.cookie })),
+  };
+}
+
+function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, onRecord, logger = console } = {}) {
   let server = null;
   let actualPort = null;
   let tokens = []; // [{hash, clientName, createdAt}]
@@ -107,6 +123,21 @@ function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, logger
     });
   }
 
+  // "Ghi từ trình phát": /v1/record/page (paired clients only).
+  async function handleRecordPage(req, res, token, cors) {
+    if (!isPaired(token)) return send(res, 401, { ok: false, error: 'Chưa ghép nối' }, cors);
+    try {
+      const body = normalizeRecordPage(await readBody(req));
+      if (!body.pageUrl) return send(res, 400, { ok: false, error: 'Thiếu link trang' }, cors);
+      const r = await onRecord.page(body);
+      return send(res, 202, { ok: true, id: r && r.id }, cors);
+    } catch (e) {
+      const status = e && e.status && e.status >= 400 && e.status < 600 ? e.status : 500;
+      if (status === 500) logger.error && logger.error('[capture-bridge] record page failed:', e && e.message);
+      return send(res, status, { ok: false, error: status === 500 ? 'ViSUBLY không mở được trang này' : e.message }, cors);
+    }
+  }
+
   async function handle(req, res) {
     const origin = req.headers.origin;
     let cors = null;
@@ -132,7 +163,7 @@ function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, logger
     const token = req.headers['x-visubly-token'];
 
     if (req.method === 'GET' && url.pathname === '/v1/ping') {
-      return send(res, 200, { ok: true, app: 'visubly', version: 1, paired: isPaired(token) }, cors);
+      return send(res, 200, { ok: true, app: 'visubly', version: 1, paired: isPaired(token), record: Boolean(onRecord) }, cors);
     }
 
     if (req.method === 'POST' && url.pathname === '/v1/pair') {
@@ -193,6 +224,8 @@ function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, logger
         return send(res, 500, { ok: false, error: 'ViSUBLY không đọc được video này' }, cors);
       }
     }
+
+    if (req.method === 'POST' && url.pathname === '/v1/record/page' && onRecord) return handleRecordPage(req, res, token, cors);
 
     return send(res, 404, { ok: false, error: 'not found' }, cors);
   }

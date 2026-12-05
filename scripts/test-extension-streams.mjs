@@ -5,6 +5,7 @@ import {
   upsertStream, buildGroups, isShortGroup, isRenditionChild, pickBestGroup, describeGroups,
   markPlaybackStart, formatDuration, formatApproxSize, streamKey, SHORT_MP4_BYTES,
   noteSegment, findPlayingGroup, isSegmentLike,
+  looksEncryptedText, isImageDisguisedMedia, canRecordHost, ENCRYPTED_TEXT_RE,
 } from '../browser-extension/chrome/lib/streams.js';
 
 let passed = 0;
@@ -245,5 +246,27 @@ const masterProbe = (base, durationSec = 2472, extra = {}) => ({
 assert.equal(formatDuration(2472), '41:12'); assert.equal(formatDuration(3725), '1:02:05'); assert.equal(formatDuration(0), '');
 assert.equal(formatApproxSize(1.1 * 1024 ** 3), '~1.1 GB'); assert.equal(formatApproxSize(640 * 1024 ** 2), '~640 MB');
 ok('duration and size labels');
+
+// hidden video (add-on diagnosis): encrypted playlist text, video pieces served as images, YouTube not recorded
+{
+  const enc = "ENC1:" + "M1aN0zFE/GPxrM4JGt/bL2nt38/DOx95N9Vacq9xptpEUofAOSPtPICowhR4ycxBJpzJ3thYfWJtul5ztxWtoz1HjNc5Tf8mluO1GG".repeat(4);
+  assert.equal(looksEncryptedText(enc), true, "ENC1:<base64> is an encrypted playlist");
+  assert.equal(looksEncryptedText(enc.slice(5)), true, "bare long base64 too");
+  assert.equal(looksEncryptedText("#EXTM3U\n#EXT-X-VERSION:3\n" + "a".repeat(300)), false, "a real playlist is not");
+  assert.equal(looksEncryptedText(JSON.stringify({ a: "x".repeat(400) })), false, "JSON is not");
+  assert.equal(looksEncryptedText("<html>" + "x".repeat(400)), false, "HTML is not");
+  assert.equal(looksEncryptedText("eyJhbGciOiJIUzI1NiJ9." + "a".repeat(250) + ".sig"), false, "a JWT (dots) is not");
+  assert.equal(looksEncryptedText("short:abc"), false, "short text is not");
+  assert.equal(isImageDisguisedMedia({ requestType: "xmlhttprequest", contentType: "image/png", size: 2_000_000 }), true, "big image fetched by script");
+  assert.equal(isImageDisguisedMedia({ requestType: "image", contentType: "image/png", size: 2_000_000 }), false, "an <img> is a picture");
+  assert.equal(isImageDisguisedMedia({ requestType: "xmlhttprequest", contentType: "image/png", size: 30_000 }), false, "small image by script");
+  assert.equal(isImageDisguisedMedia({ requestType: "xmlhttprequest", contentType: "video/mp4", size: 2_000_000 }), false, "not an image");
+  assert.equal(canRecordHost("rophim.example"), true);
+  for (const h of ["www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "rr3---sn-x.googlevideo.com", "youtu.be"]) assert.equal(canRecordHost(h), false, h);
+  const { readFileSync } = await import("node:fs");
+  const sniff = readFileSync(new URL("../browser-extension/chrome/sniff.js", import.meta.url), "utf8");
+  assert.ok(sniff.includes("const ENCRYPTED_TEXT_RE = " + ENCRYPTED_TEXT_RE.toString() + ";"), "sniff.js keeps the same pattern as lib/streams.js");
+}
+ok("hidden video signals: encrypted playlist, image-disguised pieces, no recording on YouTube");
 
 console.log(`ALL PASSED (${passed})`);

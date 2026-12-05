@@ -10,6 +10,8 @@ export default function Header({ lang, page, solid = false }: { lang: Lang; page
   const home = `${prefix(lang)}/`;
   const onHome = page === 'home';
   const anchor = (id: string) => (onHome ? `#${id}` : `${home}#${id}`);
+  const remote = pathFor('remote', lang);
+  const onRemote = page === 'remote';
   return (
     <header className={solid ? 'top scrolled' : 'top'} id="top">
       <div className="wrap">
@@ -18,6 +20,7 @@ export default function Header({ lang, page, solid = false }: { lang: Lang; page
           <a href={anchor('grab')}>{t.features}</a>
           <a href={anchor('install')}>{t.install}</a>
           <a href={anchor('faq')}>{t.faq}</a>
+          <a href={remote} aria-current={onRemote ? 'page' : undefined}>{t.remote}</a>
           <a href={LINKS.repo} target="_blank" rel="noopener">GitHub</a>
         </nav>
         <div className="tools">
@@ -26,7 +29,9 @@ export default function Header({ lang, page, solid = false }: { lang: Lang; page
             <a href={pathFor(page, 'en')} hrefLang="en" lang="en" aria-current={lang === 'en' ? 'true' : undefined}>EN</a>
           </div>
           <ThemeToggle label={t.theme} />
-          <a className="btn sm primary" href={LINKS.downloadWindows}>{t.download}</a>
+          {/* Phones (or any touch screen) get a way into Remote; the Windows download makes little sense there. */}
+          {onRemote ? null : <a className="btn sm hdr-remote" href={remote} aria-label={t.remoteLabel}><Icon id="i-phone" />{t.remote}</a>}
+          <a className="btn sm primary hdr-dl" href={LINKS.downloadWindows}>{t.download}</a>
         </div>
       </div>
     </header>

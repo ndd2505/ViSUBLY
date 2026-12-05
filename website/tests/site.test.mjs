@@ -109,3 +109,16 @@ test('remote pages exist for both languages, with manifest, Home Screen meta, an
   }
   assert.match(read('_headers'), /camera=\(self\)/);
 });
+
+test('the header leads to Remote: a nav link, and a button for phones (not on the Remote page itself)', opts, () => {
+  const headerOf = (file) => (read(file).match(/<header[\s\S]*?<\/header>/) || [''])[0];
+  for (const [home, pre] of [['index.html', ''], ['en/index.html', '/en']]) {
+    const head = headerOf(home);
+    assert.ok(head.includes(`class="btn sm hdr-remote" href="${pre}/remote/"`), `${home}: phone button`);
+    const nav = (head.match(/<nav[\s\S]*?<\/nav>/) || [''])[0];
+    assert.ok(nav.includes(`href="${pre}/remote/"`), `${home}: nav link`);
+  }
+  const remoteHead = headerOf('remote/index.html');
+  assert.ok(!remoteHead.includes('hdr-remote'), 'no Remote button on the Remote page');
+  assert.ok(remoteHead.includes('aria-current="page"'), 'Remote is the current nav item there');
+});

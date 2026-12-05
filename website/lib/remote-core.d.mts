@@ -8,3 +8,7 @@ export function parseManual(input: string): { ok: true; pc: ParsedPc } | { ok: f
 export function upsertPc(list: SavedPc[], entry: ParsedPc, now?: Date): SavedPc[];
 export function sanitizePcs(raw: unknown): SavedPc[];
 export function relativeTime(iso: string, lang: string, now?: Date): string;
+export const DEFAULT_KEY: string;
+export const AUTO_KEY: string;
+export const AUTO_GAP_MS: number;
+export function shouldAutoOpen(o: { standalone: boolean; defaultId: string | null; pcs: SavedPc[]; lastAutoAt?: number | string | null; now?: number; stay?: boolean }): SavedPc | null;

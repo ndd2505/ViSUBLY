@@ -31,3 +31,16 @@
 .remote input[type="text"] { min-height: 48px; padding: 0 14px; border-radius: 12px; border: var(--edge-strong); background: var(--bg); color: var(--ink); font: 500 16px var(--f-mono); width: 100%; box-sizing: border-box; }
 .remote input[type="text"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .remote .rm-go { justify-self: start; }
+/* Home Screen: install button (Android prompt / iOS steps sheet), "Mở thẳng" default PC, auto-open countdown. */
+.remote .rm-install { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px; border: var(--edge); border-radius: 14px; background: var(--surface); }
+.remote .rm-install p { margin: 0; flex: 1 1 220px; display: flex; gap: 10px; align-items: center; font-size: 14px; }
+.remote .rm-install .i, .remote .rm-install svg { flex: none; width: 20px; height: 20px; color: var(--accent-text); }
+.remote .rm-install-btn { background: var(--lime); color: var(--on-lime); border-color: transparent; }
+.remote .rm-def.is-on { border-color: var(--lime); color: var(--accent-text); }
+.remote .rm-auto { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border: 2px solid var(--lime); border-radius: 14px; background: var(--surface); font: 600 16px/1.3 var(--f-body); }
+.remote .rm-auto b { font-family: var(--f-mono); }
+.remote .rm-sheet { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-end; justify-content: center; padding: 16px; background: rgba(0, 0, 0, 0.55); }
+.remote .rm-sheet-card { width: min(520px, 100%); display: grid; gap: 14px; padding: 22px 20px calc(20px + env(safe-area-inset-bottom, 0px)); border-radius: 20px; background: var(--surface); border: var(--edge); box-shadow: var(--hard); }
+.remote .rm-sheet-card h2 { margin: 0; font: 700 20px/1.3 var(--f-display); }
+.remote .rm-sheet-card ol { margin: 0; padding-left: 22px; display: grid; gap: 10px; font-size: 16px; }
+@media (max-width: 480px) { .remote .rm-act { flex-wrap: wrap; } }

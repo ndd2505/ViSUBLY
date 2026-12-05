@@ -88,3 +88,22 @@ export function relativeTime(iso, lang, now = new Date()) {
   }
   return '';
 }
+
+/** The PC opened straight from the Home Screen icon ("Mở thẳng máy này"). */
+export const DEFAULT_KEY = 'visubly.remote.default.v1';
+/** When the page last opened that PC by itself: a second launch within AUTO_GAP_MS shows the list instead (PC off). */
+export const AUTO_KEY = 'visubly.remote.autoAt.v1';
+export const AUTO_GAP_MS = 30000;
+
+/**
+ * Launched from the Home Screen with a default PC that is still saved: returns that PC (the page counts down and
+ * opens it), else null. Never twice in a row within AUTO_GAP_MS, so a PC that is off cannot trap the page in a loop.
+ */
+export function shouldAutoOpen({ standalone, defaultId, pcs, lastAutoAt, now = Date.now(), stay = false }) {
+  if (!standalone || stay || !defaultId) return null;
+  const pc = (Array.isArray(pcs) ? pcs : []).find((p) => p && p.id === defaultId);
+  if (!pc) return null;
+  const last = Number(lastAutoAt) || 0;
+  if (last && now - last < AUTO_GAP_MS) return null;
+  return pc;
+}

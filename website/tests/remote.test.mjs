@@ -90,3 +90,15 @@ test('relative time in Vietnamese and English', () => {
   assert.equal(relativeTime('2026-06-07T12:00:00Z', 'vi', now), '3 ngày trước');
   assert.equal(relativeTime('2026-06-10T11:59:50Z', 'vi', now), 'vừa xong');
 });
+
+test('Home Screen launch opens the default PC, but never twice in a row (PC off)', async () => {
+  const { shouldAutoOpen, AUTO_GAP_MS } = await import('../lib/remote-core.mjs');
+  const pcs = [{ id: '192.168.1.5:3588', name: 'Bếp', base: 'http://192.168.1.5:3588/', lastUsed: '' }];
+  const base = { standalone: true, defaultId: '192.168.1.5:3588', pcs, now: 1_000_000 };
+  assert.equal(shouldAutoOpen(base)?.name, 'Bếp');
+  assert.equal(shouldAutoOpen({ ...base, standalone: false }), null, 'only from the Home Screen icon');
+  assert.equal(shouldAutoOpen({ ...base, stay: true }), null, '?stay shows the list');
+  assert.equal(shouldAutoOpen({ ...base, defaultId: '10.0.0.1:3588' }), null, 'default PC no longer saved');
+  assert.equal(shouldAutoOpen({ ...base, lastAutoAt: base.now - 5000 }), null, 'just tried: show the list');
+  assert.equal(shouldAutoOpen({ ...base, lastAutoAt: base.now - AUTO_GAP_MS - 1 })?.name, 'Bếp');
+});

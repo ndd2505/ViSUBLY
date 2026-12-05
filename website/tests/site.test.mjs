@@ -122,3 +122,17 @@ test('the header leads to Remote: a nav link, and a button for phones (not on th
   assert.ok(!remoteHead.includes('hdr-remote'), 'no Remote button on the Remote page');
   assert.ok(remoteHead.includes('aria-current="page"'), 'Remote is the current nav item there');
 });
+
+test('logo: egg icon + egg-dot wordmark in header and footer, egg favicon and Home Screen icon', opts, () => {
+  const html = read('index.html');
+  const head = (html.match(/<header[\s\S]*?<\/header>/) || [''])[0];
+  const foot = (html.match(/<footer[\s\S]*?<\/footer>/) || [''])[0];
+  for (const [name, part] of [['header', head], ['footer', foot]]) {
+    assert.ok(/class="brand season-normal"/.test(part), `${name}: brand ships the normal season (the visitor's date picks the rest)`);
+    assert.ok(part.includes('aria-label="ViSUBLY"') && part.includes('class="wm-dot"') && part.includes('href="#logo"'), `${name}: egg logo + wordmark`);
+  }
+  assert.ok(html.includes('<symbol id="logo" viewBox="0 0 64 64">') && html.includes('<symbol id="logo-red"'), 'egg logo symbols (gold, red for Tết Âm lịch)');
+  assert.match(read('favicon.svg'), /Vi tile sitting in the half shell/);
+  const png = readFileSync(out('apple-touch-icon.png'));
+  assert.equal(png.readUInt32BE(16), 180, 'Home Screen icon is 180 px');
+});

@@ -1,6 +1,6 @@
 import { DICT, prefix, type Lang } from '@/content/dict';
 import { LINKS } from '@/content/release';
-import { Icon } from './Icons';
+import Brand from './Brand';
 
 export default function Footer({ lang }: { lang: Lang }) {
   const t = DICT[lang].footer;
@@ -8,7 +8,7 @@ export default function Footer({ lang }: { lang: Lang }) {
   return (
     <footer className="wrap footer">
       <div>
-        <a className="brand" href={`${p}/`}><Icon id="logo" className="" />ViSUBLY</a>
+        <Brand href={`${p}/`} />
         <p>{t.resp}</p>
         <p>{t.aff}</p>
         <p>{t.contact} <a className="contact" href={`mailto:${LINKS.contact}`}>{LINKS.contact}</a></p>

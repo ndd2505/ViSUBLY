@@ -3,6 +3,7 @@ import { LINKS } from '@/content/release';
 import { pathFor, type PageKind } from '@/lib/meta';
 import { Icon } from './Icons';
 import ThemeToggle from './ThemeToggle';
+import Brand from './Brand';
 
 // Fixed top bar. On the home page Story adds .scrolled once the page moves; reading pages start solid.
 export default function Header({ lang, page, solid = false }: { lang: Lang; page: PageKind; solid?: boolean }) {
@@ -15,7 +16,7 @@ export default function Header({ lang, page, solid = false }: { lang: Lang; page
   return (
     <header className={solid ? 'top scrolled' : 'top'} id="top">
       <div className="wrap">
-        <a className="brand" href={onHome ? '#hero' : home} aria-label="ViSUBLY"><Icon id="logo" className="" />ViSUBLY</a>
+        <Brand href={onHome ? '#hero' : home} />
         <nav className="nav" aria-label={t.label}>
           <a href={anchor('grab')}>{t.features}</a>
           <a href={anchor('install')}>{t.install}</a>

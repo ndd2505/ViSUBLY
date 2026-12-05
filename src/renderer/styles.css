@@ -4524,3 +4524,67 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .vault-run-opts > .vault-par-card { flex: 1 1 320px; }
 .vault-par-warn { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--warn); }
 .vault-par-warn svg { flex: none; margin-top: 2px; }
+
+/* ---------- Logo C: "ViSUBLY" whose i-dot is the golden egg (sidebar, launch screen); seasonal dot colours ---------- */
+.wm { display: inline-flex; align-items: flex-end; line-height: 1; }
+.wm-i { position: relative; display: inline-block; }
+.wm-dot { position: absolute; left: 50%; top: -0.1em; width: 0.27em; height: 0.35em; transform: translateX(-50%); border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; background: radial-gradient(circle at 34% 28%, #F3D58E, #E2B04A 42%, #8F6B25); }
+.season-xmas .wm-dot { background: linear-gradient(#C8372D 0 62%, #FFFFFF 62% 100%); }
+.season-lunar .wm-dot { background: radial-gradient(circle at 34% 28%, #FF8A70, #D0201A 48%, #7E0D0B); }
+.season-newyear .wm-dot::after { content: ""; position: absolute; left: 115%; top: -55%; width: 0.4em; height: 0.4em; background: #D7FF61; clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%); }
+
+/* ---------- Launch screen (splash.js): egg wobbles, cracks, lid pops, the tile hatches, then the wordmark ---------- */
+.splash { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; overflow: hidden; background: radial-gradient(circle at 50% 44%, #2E2216 0%, #110D09 62%); color: #F4F1EA; font-family: var(--font-body); transition: opacity 0.3s ease; }
+.splash.season-xmas { background: radial-gradient(circle at 50% 44%, #1E3B2C 0%, #08130D 66%); }
+.splash.season-lunar { background: radial-gradient(circle at 50% 44%, #9A1B1B 0%, #3D0607 70%); }
+.splash.season-newyear { background: radial-gradient(circle at 50% 40%, #1F2A55 0%, #070A18 70%); }
+.splash.is-leaving { opacity: 0; pointer-events: none; }
+.sp-decor { position: absolute; inset: 0; pointer-events: none; }
+.sp-glow { position: absolute; left: 50%; top: 44%; width: 460px; height: 460px; border-radius: 50%; background: radial-gradient(circle, rgba(243, 213, 142, 0.55), rgba(0, 0, 0, 0) 66%); transform: translate(-50%, -50%); opacity: 0.55; animation: sp-glow 2.4s ease-out both; }
+.season-xmas .sp-glow { background: radial-gradient(circle, rgba(255, 236, 200, 0.5), rgba(0, 0, 0, 0) 66%); }
+.season-lunar .sp-glow { background: radial-gradient(circle, rgba(255, 214, 120, 0.6), rgba(0, 0, 0, 0) 66%); }
+.season-newyear .sp-glow { background: radial-gradient(circle, rgba(190, 210, 255, 0.5), rgba(0, 0, 0, 0) 66%); }
+.sp-stage { position: relative; display: flex; flex-direction: column; align-items: center; gap: 22px; transform: translateY(14px); }
+.sp-egg { position: relative; width: 180px; height: 234px; animation: sp-in 2.4s ease-out both; }
+.sp-wobble { position: absolute; inset: 0; transform-origin: 50% 90%; animation: sp-wob 2.4s ease-in-out both; }
+.sp-tile { position: absolute; left: 50%; top: 50%; width: 132px; height: 132px; transform: translate(-50%, -50%) translateY(-62px); animation: sp-hatch 2.4s cubic-bezier(.2, .9, .25, 1.2) both; }
+.sp-rim { position: absolute; left: 7%; right: 7%; top: 46%; height: 10%; border-radius: 50%; background: #2A1E10; box-shadow: inset 0 4px 0 rgba(0, 0, 0, 0.35); animation: sp-rim 2.4s linear both; }
+.sp-shell { position: absolute; inset: 0; border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; background: radial-gradient(circle at 34% 28%, #F3D58E, #E2B04A 42%, #8F6B25); }
+.sp-bottom { clip-path: polygon(0% 52.3%, 20% 45.4%, 30% 53.8%, 41% 44.6%, 52% 54.6%, 63% 44.6%, 74% 53.8%, 84% 46.2%, 100% 51.5%, 100% 100%, 0% 100%); }
+.sp-top { clip-path: polygon(0% 0%, 100% 0%, 100% 51.5%, 84% 46.2%, 74% 53.8%, 63% 44.6%, 52% 54.6%, 41% 44.6%, 30% 53.8%, 20% 45.4%, 0% 52.3%); }
+.season-xmas .sp-top { background: radial-gradient(circle at 34% 28%, #F07A6E, #C8372D 45%, #7A1A14); }
+.season-lunar .sp-top { background: radial-gradient(circle at 34% 28%, #FF8A70, #D0201A 48%, #7E0D0B); }
+.sp-lid { position: absolute; inset: 0; opacity: 0; animation: sp-lid 2.4s cubic-bezier(.3, .7, .3, 1) both; }
+.sp-lid svg, .sp-crack { position: absolute; inset: 0; width: 100%; height: 100%; }
+.sp-crack polyline { opacity: 0; animation: sp-crack 2.4s linear both; }
+.sp-words { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.sp-word { font: 800 52px/1 var(--font-display); letter-spacing: -0.02em; animation: sp-word 2.4s ease-out both; }
+.sp-dot { animation: sp-dot 2.4s cubic-bezier(.3, 1.5, .5, 1) both; }
+.sp-tag { font: 600 13px var(--font-mono); letter-spacing: 0.14em; color: #D7FF61; animation: sp-tag 2.4s ease-out both; }
+.season-xmas .sp-tag, .season-lunar .sp-tag { color: #F3D58E; }
+.sp-greet { font: 600 18px var(--font-body); color: #F3D58E; animation: sp-tag 2.4s ease-out both; }
+.sp-snow { position: absolute; top: -10px; border-radius: 50%; background: rgba(255, 255, 255, 0.85); animation: sp-fall 3s linear infinite; }
+.sp-petal { position: absolute; top: -20px; width: 14px; height: 14px; border-radius: 50%; background: radial-gradient(circle, #FFE9A0 22%, #F9C623 24%, #F3B10E 70%); animation: sp-drift 3.4s linear infinite; }
+.sp-lantern { position: absolute; top: 0; width: 2px; height: 60px; background: #E2B04A; transform-origin: 50% 0; animation: sp-swing 3.6s ease-in-out infinite; }
+.sp-lantern::after { content: ""; position: absolute; left: -30px; top: 56px; width: 62px; height: 74px; border-radius: 40%; background: radial-gradient(circle at 40% 35%, #FF6A4D, #D0201A 55%, #8C0F0C); border-top: 6px solid #E2B04A; border-bottom: 6px solid #E2B04A; }
+.sp-burst { position: absolute; width: 0; height: 0; opacity: 0; animation: sp-burst 1.4s ease-out both; }
+.sp-ray { position: absolute; left: -2px; top: -56px; width: 4px; height: 24px; border-radius: 2px; background: #F3D58E; transform-origin: 2px 56px; }
+.sp-confetti { position: absolute; top: -20px; width: 6px; height: 12px; border-radius: 2px; animation: sp-drift 3s linear infinite; }
+@keyframes sp-in { 0% { opacity: 0; transform: scale(.9); } 12%, 100% { opacity: 1; transform: none; } }
+@keyframes sp-wob { 0%, 8% { transform: rotate(0); } 12% { transform: rotate(-6deg); } 16% { transform: rotate(6deg); } 20% { transform: rotate(-5deg); } 24% { transform: rotate(4deg); } 28% { transform: rotate(-2deg); } 32%, 100% { transform: rotate(0); } }
+@keyframes sp-crack { 0%, 20% { stroke-dashoffset: 320; opacity: 1; } 36% { stroke-dashoffset: 0; opacity: 1; } 40% { opacity: 1; } 42%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes sp-lid { 0%, 40% { transform: none; opacity: 1; } 50% { transform: translate(80px, -170px) rotate(42deg); opacity: 1; } 60%, 100% { transform: translate(130px, -260px) rotate(80deg); opacity: 0; } }
+@keyframes sp-rim { 0%, 40% { opacity: 0; } 44%, 100% { opacity: 1; } }
+@keyframes sp-hatch { 0%, 41% { transform: translate(-50%, -50%) translateY(46px) scale(.5); opacity: 0; } 50% { transform: translate(-50%, -50%) translateY(-74px) scale(1.06); opacity: 1; } 56%, 100% { transform: translate(-50%, -50%) translateY(-62px) scale(1); opacity: 1; } }
+@keyframes sp-glow { 0%, 38% { transform: translate(-50%, -50%) scale(.3); opacity: 0; } 46% { transform: translate(-50%, -50%) scale(1.25); opacity: 1; } 70%, 100% { transform: translate(-50%, -50%) scale(1); opacity: .55; } }
+@keyframes sp-word { 0%, 56% { opacity: 0; transform: translateY(12px); } 66%, 100% { opacity: 1; transform: none; } }
+@keyframes sp-dot { 0%, 66% { transform: translate(-50%, -40px); opacity: 0; } 74% { transform: translate(-50%, 0) scale(1.15, .85); opacity: 1; } 78%, 100% { transform: translateX(-50%); opacity: 1; } }
+@keyframes sp-tag { 0%, 70% { opacity: 0; transform: translateY(8px); } 80%, 100% { opacity: 1; transform: none; } }
+@keyframes sp-fall { from { transform: translateY(0); } to { transform: translateY(110vh); } }
+@keyframes sp-drift { from { transform: translate(0, 0) rotate(0); } to { transform: translate(60px, 110vh) rotate(320deg); } }
+@keyframes sp-swing { 0%, 100% { transform: rotate(-6deg); } 50% { transform: rotate(6deg); } }
+@keyframes sp-burst { 0% { transform: scale(.1); opacity: 0; } 25% { opacity: 1; } 70% { transform: scale(1); opacity: .9; } 100% { transform: scale(1.15); opacity: 0; } }
+/* Reduce motion: the finished logo only (lid gone, tile out, wordmark shown). */
+.splash.is-still *, .splash.is-still *::after { animation: none !important; }
+.splash.is-still .sp-burst, .splash.is-still .sp-snow, .splash.is-still .sp-petal, .splash.is-still .sp-confetti { display: none; }
+@media (prefers-reduced-motion: reduce) { .splash * { animation: none !important; } }

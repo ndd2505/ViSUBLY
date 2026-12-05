@@ -89,6 +89,7 @@ const defaultSettings = Object.freeze({
   notifyOnComplete: true,
   // "Giữ máy chạy tới khi xong": no system sleep while downloads or vault jobs run (screen may turn off / lock).
   keepAwakeUntilDone: true,
+  seasonalTheme: true, // logo + launch screen follow Giáng sinh / Tết Dương lịch / Tết Âm lịch (src/renderer/season.js)
   saveResume: true, // "Lưu vị trí xem tiếp" for ordinary videos (PC + iPhone); Kho riêng always keeps its own
   // Last choice of the capture dialog's “Gắn ảnh bìa” box (shown only with “Lưu thẳng vào Kho riêng”): MP4 downloads
   // into the vault get the page image the Chrome extension sends as cover art, else a representative frame.
@@ -202,7 +203,8 @@ if (!gotSingleInstanceLock) {
   });
   queueOpenFiles(extractOpenPaths(process.argv, process.cwd()));
   // Trusted phones are stored next to the other user data; the PNG icon is served to the phone page.
-  airplayServer.configure({ dataDir: runtimePaths.userData, iconPath: path.join(projectRoot, "build", "icon.png") });
+  // Home Screen icon of the iPhone Remote: the egg logo on a dark square (iOS shows transparency as black).
+airplayServer.configure({ dataDir: runtimePaths.userData, iconPath: path.join(projectRoot, "build", "apple-touch-icon.png") });
   const legacy = migrateLegacyQueue();
   settings = loadSettings(legacy);
   applySettingsToQueue();
@@ -662,7 +664,15 @@ ipcMain.handle("settings:get", () => ({ ...settings }));
 
 // Read synchronously by the preload so the first paint already uses the right theme.
 ipcMain.on("app:bootInfoSync", (event) => {
-  event.returnValue = { theme: settings.theme, resolvedTheme: resolvedTheme(), version: app.getVersion() };
+  event.returnValue = {
+    theme: settings.theme, resolvedTheme: resolvedTheme(), version: app.getVersion(),
+    seasonal: settings.seasonalTheme !== false,
+    // The launch screen (splash.js); VISUBLY_NO_SPLASH=1 turns it off (automated tests).
+    splash: process.env.VISUBLY_NO_SPLASH !== "1",
+    // Preview a season without changing the clock: VISUBLY_SEASON=xmas|newyear|lunar|normal.
+    season: ["xmas", "newyear", "lunar", "normal"].includes(process.env.VISUBLY_SEASON) ? process.env.VISUBLY_SEASON : "",
+    splashHold: process.env.VISUBLY_SPLASH_HOLD === "1" // tests: keep the launch screen until a click
+  };
 });
 
 ipcMain.handle("settings:update", async (_event, partial = {}) => {
@@ -2686,6 +2696,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   if (typeof input.notifyOnComplete === "boolean") next.notifyOnComplete = input.notifyOnComplete;
   if (typeof input.keepAwakeUntilDone === "boolean") next.keepAwakeUntilDone = input.keepAwakeUntilDone;
   if (typeof input.saveResume === "boolean") next.saveResume = input.saveResume;
+  if (typeof input.seasonalTheme === "boolean") next.seasonalTheme = input.seasonalTheme;
   if (typeof input.coverOnDownload === "boolean") next.coverOnDownload = input.coverOnDownload;
   if (typeof input.captureBridgeEnabled === "boolean") next.captureBridgeEnabled = input.captureBridgeEnabled;
   next.captureBridgePort = clampInt(input.captureBridgePort, 1024, 65535, next.captureBridgePort);

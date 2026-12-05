@@ -493,9 +493,9 @@ function renderSidebar() {
   const version = state.info?.version || desktop.boot?.version || "";
   return `
     <aside class="sidebar ${state.sidebarCollapsed ? "is-collapsed" : ""}" data-sidebar>
-      <div class="brand">
-        <img class="brand-logo" src="./assets/brand/visubly-logo-small.svg" width="32" height="32" alt="">
-        <span class="brand-word">ViSUBLY</span>
+      <div class="brand season-${currentSeason()}">
+        <img class="brand-logo" src="./assets/brand/${currentSeason() === "lunar" ? "visubly-egg-small-red.svg" : "visubly-egg-small.svg"}" width="32" height="32" alt="">
+        <span class="brand-word wm" aria-label="ViSUBLY">V<span class="wm-i" aria-hidden="true">ı<span class="wm-dot"></span></span><span aria-hidden="true">SUBLY</span></span>
         ${version ? `<span class="version-pill" title="Phiên bản ${escapeAttr(version)}">${escapeHtml(version)}</span>` : ""}
       </div>
       <nav class="nav" aria-label="Điều hướng">
@@ -531,6 +531,13 @@ function navItem(screen, label, iconName, count = 0) {
 }
 
 // Collapsed = icons only (72 px). Kept for this run of the app only: every launch starts expanded.
+/** Season of the logo (season.js); "normal" when the Cài đặt switch is off. */
+function currentSeason() {
+  if (desktop.boot?.season) return desktop.boot.season; // VISUBLY_SEASON preview
+  const on = state.settings ? state.settings.seasonalTheme !== false : desktop.boot?.seasonal !== false;
+  return on && window.visublySeason ? window.visublySeason.seasonFor(new Date()) : "normal";
+}
+
 function renderSidebarToggle() {
   const collapsed = Boolean(state.sidebarCollapsed);
   const label = collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên";
@@ -1113,6 +1120,10 @@ function renderSettings() {
               ${segButton("set-theme", "light", "Sáng", mode === "light")}
               ${segButton("set-theme", "system", "Theo Windows", mode === "system")}
             </div>
+            <div class="setting-row">
+              <div class="setting-text"><span class="setting-label">Logo và màn mở app theo mùa</span><span class="setting-hint">Giáng sinh 1/12–25/12 · Tết Dương lịch 26/12–25/1 · Tết Âm lịch tới mùng 10 tháng Giêng. Tắt thì luôn dùng logo thường.</span></div>
+              <button type="button" class="switch ${s.seasonalTheme !== false ? "is-on" : ""}" role="switch" aria-checked="${s.seasonalTheme !== false}" aria-label="Logo và màn mở app theo mùa" data-action="toggle-seasonal"><span class="switch-knob"></span></button>
+            </div>
           </section>
           ${renderEnhanceSettings()}
 
@@ -1407,7 +1418,7 @@ function renderIntro() {
   return `
     <div class="intro" data-intro data-action="dismiss-intro">
       <div class="intro-inner">
-        <img class="intro-logo" src="./assets/brand/visubly-logo.svg" width="112" height="112" alt="">
+        <img class="intro-logo" src="./assets/brand/visubly-egg.svg" width="112" height="112" alt="">
         <div class="intro-word">ViSUBLY</div>
         <div class="intro-tag">GRAB · SUB · WATCH</div>
       </div>
@@ -2323,6 +2334,7 @@ document.addEventListener("click", async (event) => {
     render();
     return undefined;
   }
+  if (action === "toggle-seasonal") return updateSettings({ seasonalTheme: state.settings?.seasonalTheme === false });
   if (action === "toggle-save-resume") return updateSettings({ saveResume: state.settings?.saveResume === false });
   if (action === "clear-recent") return clearRecentHistory();
   if (action === "toggle-keep-awake") return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Logo A (approved 2026-12-05): the Vi tile hatching from the duytheegg golden egg. Egg box 200×260 scaled into the icon. -->
+  <defs>
+    <radialGradient id="shell" cx="34%" cy="28%" r="80%">
+      <stop offset="0" stop-color="#F3D58E"/>
+      <stop offset="0.42" stop-color="#E2B04A"/>
+      <stop offset="1" stop-color="#8F6B25"/>
+    </radialGradient>
+  </defs>
+  <g transform="translate(24.6 57.4) scale(0.76)">
+    <g transform="translate(38 32) scale(0.484)">
+      <rect x="16" y="16" width="224" height="224" rx="52" fill="#1A1620"/>
+      <g transform="translate(0 -4)">
+        <polygon fill="#FFFFFF" stroke="#FFFFFF" stroke-width="8" stroke-linejoin="round" points="54,54 84,54 102,108 120,54 150,54 118,150 86,150"/>
+        <rect x="170" y="94" width="30" height="60" rx="9" fill="#FFFFFF"/>
+        <polygon fill="#F5C842" stroke="#F5C842" stroke-width="4" stroke-linejoin="round" points="185,44 190.58,56.31 204.02,57.82 194.04,66.94 196.76,80.18 185,73.5 173.24,80.18 175.96,66.94 165.98,57.82 179.42,56.31"/>
+        <rect x="56" y="176" width="144" height="20" rx="10" fill="#D7FF61"/>
+        <rect x="88" y="204" width="80" height="16" rx="8" fill="#FFFDFA"/>
+      </g>
+    </g>
+    <ellipse cx="100" cy="133" rx="86" ry="13" fill="#2A1E10"/>
+    <path fill="url(#shell)" d="M17 136 L40 118 L60 140 L82 116 L104 142 L126 116 L148 140 L168 120 L183 134 C186 200 150 250 100 250 C50 250 14 200 17 136 Z"/>
+    <path fill="url(#shell)" transform="translate(76 -84) rotate(32 100 130)" d="M17 136 C20 80 55 12 100 12 C145 12 180 80 183 134 L168 120 L148 140 L126 116 L104 142 L82 116 L60 140 L40 118 Z"/>
+  </g>
+</svg>

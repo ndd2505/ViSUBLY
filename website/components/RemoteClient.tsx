@@ -1,7 +1,12 @@
 'use client';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { Dict } from '@/content/dict';
-import { AUTO_KEY, DEFAULT_KEY, STORE_KEY, parseManual, parseScan, relativeTime, sanitizePcs, shouldAutoOpen, upsertPc, type SavedPc } from '@/lib/remote-core.mjs';
+import {
+  AUTO_KEY, DEFAULT_KEY, LEGACY_STORE_KEY, STORE_KEY, fallbackUrl, frameUrl, parseLink, parseManual, parseScan, pruneExpired,
+  relativeTime, sanitizePcs, secureOrigin, shouldAutoOpen, touchPc, untilText, upsertPc, upsertSecure,
+  type SavedPc, type SecureLink,
+} from '@/lib/remote-core.mjs';
 import { Icon } from './Icons';
 
 type T = Dict['remote'];
@@ -9,19 +14,70 @@ type Lang = 'vi' | 'en';
 type Scan = 'off' | 'starting' | 'on';
 // Chromium's install prompt (Android); iOS Safari has none, so the page shows the Share › Add to Home Screen steps.
 type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice?: Promise<unknown> };
-const AUTO_SECONDS = 2;
+// What covers the page while a PC opens: the framed Remote, or one of the states drawn in the design (5b).
+type View =
+  | { kind: 'connecting'; name: string }
+  | { kind: 'frame'; pc: SavedPc; src: string; origin: string }
+  | { kind: 'fallback'; name: string; url: string; addr: string; left: number }
+  | { kind: 'expired'; name: string }
+  | { kind: 'qrUsed' }
+  | { kind: 'unreachable'; name: string; retry: SavedPc | null };
+type Answer = { status: number; data: Record<string, unknown> | null };
 
-const fill = (s: string, name: string) => s.replace('{name}', name);
+const AUTO_SECONDS = 2;
+const FALLBACK_SECONDS = 2;
+const CHECK_MS = 3000; // saved PC: no HTTPS answer in 3 s → plain http
+const CLAIM_MS = 6000; // first scan: a new name and connection may take a little longer
+const READY_MS = 15000; // the framed Remote says "ready" once its script runs
+
+const fmt = (s: string, v: Record<string, string | number>) => s.replace(/\{(\w+)\}/g, (m, k) => (k in v ? String(v[k]) : m));
+const fill = (s: string, name: string) => fmt(s, { name });
+const DEVICE_TOKEN = /^[0-9a-f]{64}$/i;
 
 function load(): SavedPc[] {
-  try { return sanitizePcs(JSON.parse(localStorage.getItem(STORE_KEY) || '[]')); } catch { return []; }
+  try {
+    let raw = localStorage.getItem(STORE_KEY);
+    if (raw === null) raw = localStorage.getItem(LEGACY_STORE_KEY);
+    return pruneExpired(sanitizePcs(JSON.parse(raw || '[]')));
+  } catch { return []; }
 }
 function store(list: SavedPc[]) {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(list)); } catch { /* storage blocked: the list lasts for this visit only */ }
 }
 
-// The lists of PCs, the camera scanner and the typed address. Only top-level navigation reaches a PC: nothing here
-// fetches or probes a LAN address (Safari blocks mixed content and private-network requests from an https page).
+/** POST to a PC's HTTPS address. Throws when it does not answer in time (or at all). */
+async function postJson(url: string, body: unknown, ms: number): Promise<Answer> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const res = await fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      signal: ctl.signal, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+    });
+    let data: Record<string, unknown> | null = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    return { status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const Lock = ({ size = 14 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7.5a4 4 0 0 1 8 0V11" /></svg>
+);
+const Monitor = ({ size = 32 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></svg>
+);
+const ScanIcon = ({ size = 30 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" /><rect x="8" y="8" width="8" height="8" rx="1" /></svg>
+);
+const Wifi = ({ size = 30 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0" /><path d="M8.5 16a5 5 0 0 1 7 0" /><circle cx="12" cy="19.5" r="1" /></svg>
+);
+
+// The lists of PCs, the camera scanner and the typed address. A PC with an HTTPS name
+// (<id>.lan.visubly.duytheegg.xyz, see website/worker/lan.js) opens inside this page in a frame; every other PC is
+// reached by top-level navigation to its plain http address (an https page may not load http content).
 export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
   const [pcs, setPcs] = useState<SavedPc[]>([]);
   const [now, setNow] = useState<Date | null>(null);
@@ -35,14 +91,23 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
   const [sheet, setSheet] = useState(false);
   const [defaultId, setDefaultId] = useState<string | null>(null);
   const [auto, setAuto] = useState<{ pc: SavedPc; left: number } | null>(null);
+  const [view, setView] = useState<View | null>(null);
   const autoTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const run = useRef(0);
+  const viewRun = useRef(0);
+  const viewRef = useRef<View | null>(null);
+  const fbTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const readyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const frameOpen = useRef(false);
+  const pushed = useRef(false);
+  viewRef.current = view;
 
   useEffect(() => {
     const list = load();
+    store(list); // moves a v1 list over and drops PCs that forgot this phone
     setPcs(list);
     setNow(new Date());
     const ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -54,30 +119,200 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     setDefaultId(def);
     const onPrompt = (e: Event) => { e.preventDefault(); setInstallEvt(e as InstallPrompt); };
     window.addEventListener('beforeinstallprompt', onPrompt);
-    // Opened from the Home Screen icon: count down, then go straight to the default PC (unless it just failed).
-    let lastAutoAt = 0;
-    try { lastAutoAt = Number(localStorage.getItem(AUTO_KEY)) || 0; } catch { /* storage blocked */ }
-    const pc = shouldAutoOpen({ standalone: alone, defaultId: def, pcs: list, lastAutoAt, stay: new URLSearchParams(location.search).has('stay') });
-    if (pc) {
-      setAuto({ pc, left: AUTO_SECONDS });
-      let left = AUTO_SECONDS;
-      autoTimer.current = setInterval(() => {
-        left -= 1;
-        if (left > 0) { setAuto({ pc, left }); return; }
-        if (autoTimer.current) clearInterval(autoTimer.current);
-        try { localStorage.setItem(AUTO_KEY, String(Date.now())); } catch { /* storage blocked */ }
-        location.href = pc.base;
-      }, 1000);
+
+    // Opened by the HTTPS QR (Camera app or the scanner below): #h=… holds the PC and a one-time QR token.
+    // Drop it from the address bar and history at once, then trade it for this phone's own token. Also when the
+    // page is already open and only the part after # changes (the QR opened in this same tab).
+    const takeHash = () => {
+      const hash = location.hash;
+      if (!hash) return false;
+      try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* ignore */ }
+      if (!/(^#|&)h=/.test(hash)) return false;
+      const r = parseLink(hash);
+      if (r.ok) { closeFrame(); claim(r.link); } else setScanMsg(t.badCode);
+      return true;
+    };
+    const onHash = () => { takeHash(); };
+    window.addEventListener('hashchange', onHash);
+    if (!takeHash()) {
+      // Opened from the Home Screen icon: count down, then open the default PC (unless it just failed).
+      let lastAutoAt = 0;
+      try { lastAutoAt = Number(localStorage.getItem(AUTO_KEY)) || 0; } catch { /* storage blocked */ }
+      const pc = shouldAutoOpen({ standalone: alone, defaultId: def, pcs: list, lastAutoAt, stay: new URLSearchParams(location.search).has('stay') });
+      if (pc) {
+        setAuto({ pc, left: AUTO_SECONDS });
+        let left = AUTO_SECONDS;
+        autoTimer.current = setInterval(() => {
+          left -= 1;
+          if (left > 0) { setAuto({ pc, left }); return; }
+          if (autoTimer.current) clearInterval(autoTimer.current);
+          setAuto(null);
+          try { localStorage.setItem(AUTO_KEY, String(Date.now())); } catch { /* storage blocked */ }
+          openSaved(pc);
+        }, 1000);
+      }
     }
+
+    // Messages from the framed Remote (remote-web/remote.js, embed mode), only from the PC being shown.
+    const onMsg = (e: MessageEvent) => {
+      const v = viewRef.current;
+      const d = e.data as { source?: string; type?: string } | null;
+      if (!v || v.kind !== 'frame' || e.origin !== v.origin || !d || d.source !== 'visubly-remote') return;
+      if (d.type === 'ready') {
+        if (readyTimer.current) clearTimeout(readyTimer.current);
+        readyTimer.current = null;
+      } else if (d.type === 'switch') {
+        closeFrame();
+      } else if (d.type === 'unauthorized') {
+        forget(v.pc.id);
+        closeFrame();
+        setView({ kind: 'expired', name: v.pc.name });
+      }
+    };
+    // Back gesture / button while the Remote is shown: back to the list.
+    const onPop = () => {
+      if (!frameOpen.current) return;
+      frameOpen.current = false;
+      pushed.current = false;
+      clearTimers();
+      setView(null);
+    };
+    window.addEventListener('message', onMsg);
+    window.addEventListener('popstate', onPop);
     return () => {
       window.removeEventListener('beforeinstallprompt', onPrompt);
+      window.removeEventListener('message', onMsg);
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('hashchange', onHash);
       if (autoTimer.current) clearInterval(autoTimer.current);
+      clearTimers();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Nothing scrolls under the framed Remote or a state screen.
+  useEffect(() => {
+    document.documentElement.classList.toggle('rm-locked', Boolean(view));
+    return () => document.documentElement.classList.remove('rm-locked');
+  }, [view]);
+
+  function clearTimers() {
+    if (fbTimer.current) clearInterval(fbTimer.current);
+    fbTimer.current = null;
+    if (readyTimer.current) clearTimeout(readyTimer.current);
+    readyTimer.current = null;
+  }
 
   function cancelAuto() {
     if (autoTimer.current) clearInterval(autoTimer.current);
     setAuto(null);
+  }
+
+  function closeView() {
+    viewRun.current++;
+    clearTimers();
+    setView(null);
+  }
+
+  function forget(id: string) {
+    const next = load().filter((x) => x.id !== id);
+    store(next);
+    setPcs(next);
+  }
+
+  /** Leaves for the PC's plain http address after a short countdown (D in the design). */
+  function startFallback(name: string, url: string) {
+    let addr = url;
+    try { addr = new URL(url).host; } catch { /* keep the text */ }
+    let left = FALLBACK_SECONDS;
+    setView({ kind: 'fallback', name, url, addr, left });
+    fbTimer.current = setInterval(() => {
+      left -= 1;
+      if (left > 0) { setView((v) => (v && v.kind === 'fallback' ? { ...v, left } : v)); return; }
+      clearTimers();
+      location.href = url;
+    }, 1000);
+  }
+
+  function showFrame(pc: SavedPc) {
+    if (!pc.lan || !pc.token) return;
+    setView({ kind: 'frame', pc, src: frameUrl(pc), origin: secureOrigin(pc.lan.h, pc.lan.sp) });
+    frameOpen.current = true;
+    try { history.pushState({ rmFrame: 1 }, ''); pushed.current = true; } catch { pushed.current = false; }
+    const id = viewRun.current;
+    readyTimer.current = setTimeout(() => {
+      if (id !== viewRun.current) return;
+      // The Remote never answered inside the frame: same as no HTTPS answer.
+      closeFrame();
+      if (pc.base) startFallback(pc.name, fallbackUrl(pc));
+      else setView({ kind: 'unreachable', name: pc.name, retry: pc });
+    }, READY_MS);
+  }
+
+  function closeFrame() {
+    clearTimers();
+    frameOpen.current = false;
+    if (pushed.current) {
+      pushed.current = false;
+      try { history.back(); } catch { /* ignore */ }
+    }
+    setView(null);
+  }
+
+  /** Saved HTTPS PC: is this phone still trusted? Then show its Remote in the frame. */
+  async function connect(p: SavedPc) {
+    if (!p.lan || !p.token) return;
+    cancelAuto();
+    clearTimers();
+    const id = ++viewRun.current;
+    setView({ kind: 'connecting', name: p.name });
+    let r: Answer | null = null;
+    try { r = await postJson(`${secureOrigin(p.lan.h, p.lan.sp)}/api/device-check`, { token: p.token }, CHECK_MS); } catch { r = null; }
+    if (id !== viewRun.current) return;
+    if (r && r.status === 200 && r.data && r.data.ok) {
+      const next = touchPc(load(), p.id, { expiresAt: Number(r.data.expiresAt) || undefined });
+      store(next);
+      setPcs(next);
+      showFrame(next.find((x) => x.id === p.id) || p);
+      return;
+    }
+    if (r && r.status === 401) {
+      forget(p.id);
+      setView({ kind: 'expired', name: p.name });
+      return;
+    }
+    if (p.base) startFallback(p.name, fallbackUrl(p));
+    else setView({ kind: 'unreachable', name: p.name, retry: p });
+  }
+
+  /** HTTPS QR: trade the one-time QR token for this phone's token, keep the PC, show its Remote. */
+  async function claim(link: SecureLink) {
+    cancelAuto();
+    clearTimers();
+    const id = ++viewRun.current;
+    setView({ kind: 'connecting', name: link.name });
+    let r: Answer | null = null;
+    try { r = await postJson(`${secureOrigin(link.h, link.sp)}/api/qr-claim`, { token: link.t }, CLAIM_MS); } catch { r = null; }
+    if (id !== viewRun.current) return;
+    const token = r && r.status === 200 && r.data && typeof r.data.token === 'string' ? r.data.token : '';
+    if (DEVICE_TOKEN.test(token)) {
+      const pcName = r && r.data && typeof r.data.pc === 'string' ? r.data.pc : '';
+      const name = link.name === link.h && pcName ? pcName.slice(0, 80) : link.name;
+      const next = upsertSecure(load(), { link: { ...link, name }, token: token.toLowerCase() });
+      store(next);
+      setPcs(next);
+      showFrame(next[0]);
+      return;
+    }
+    if (r && r.status === 401) { setView({ kind: 'qrUsed' }); return; }
+    // No HTTPS answer: the PC's plain address with the same QR token (the PC trades it there itself).
+    if (link.a && link.p) {
+      const m = parseManual(`${link.a}:${link.p}`);
+      if (m.ok) remember({ ...m.pc, name: link.name });
+      startFallback(link.name, `http://${link.a}:${link.p}/?token=${link.t}&n=${encodeURIComponent(link.name)}`);
+      return;
+    }
+    setView({ kind: 'unreachable', name: link.name, retry: null });
   }
 
   function toggleDefault(p: SavedPc) {
@@ -113,6 +348,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
   }
 
   function openSaved(p: SavedPc) {
+    if (p.lan && p.token) { connect(p); return; }
     const r = parseManual(p.base);
     if (!r.ok) return;
     store(upsertPc(load(), { ...r.pc, name: p.name }));
@@ -121,9 +357,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
 
   function removeSaved(p: SavedPc) {
     if (!confirm(fill(t.confirmRemove, p.name))) return;
-    const next = load().filter((x) => x.id !== p.id);
-    store(next);
-    setPcs(next);
+    forget(p.id);
   }
 
   function submitManual(e: React.FormEvent) {
@@ -196,9 +430,10 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       if (text) {
         const r = parseScan(text);
         if (r.ok) {
-          remember(r.pc);
           close();
-          location.href = r.url; // first pairing: the full URL with the token
+          if (r.link) { claim(r.link); return; } // HTTPS: stays on this page
+          remember(r.pc);
+          location.href = r.url; // first pairing over plain http: the full URL with the token
           return;
         }
         setScanMsg(t.badCode);
@@ -208,8 +443,86 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     tick();
   }
 
+  function scanAgain() {
+    closeView();
+    start();
+  }
+
+  function renderState(v: Exclude<View, { kind: 'frame' }>) {
+    if (v.kind === 'connecting') {
+      return (
+        <>
+          <span className="rm-ring">
+            <svg className="rm-spin" width="96" height="96" viewBox="0 0 96 96" aria-hidden="true"><circle cx="48" cy="48" r="44" fill="none" stroke="currentColor" strokeOpacity="0.18" strokeWidth="4" /><path d="M48 4a44 44 0 0 1 44 44" fill="none" stroke="var(--lime)" strokeWidth="4" strokeLinecap="round" /></svg>
+            <Monitor size={36} />
+          </span>
+          <div className="rm-state-text" role="status">
+            <h2 id="rm-state-title">{fill(t.opening, v.name)}</h2>
+            <p className="rm-secure"><Lock />{t.openingSecure}</p>
+          </div>
+          <button type="button" className="rm-linkbtn" onClick={closeView}>{t.cancel}</button>
+        </>
+      );
+    }
+    if (v.kind === 'fallback') {
+      return (
+        <>
+          <span className="rm-badge warn"><Wifi /></span>
+          <div className="rm-state-text" role="status">
+            <h2 id="rm-state-title">{t.fallbackTitle}</h2>
+            <p>{fmt(t.fallbackText, { name: v.name, addr: v.addr })}</p>
+            <p className="rm-state-sub">{fmt(t.fallbackIn, { n: v.left })}</p>
+          </div>
+          <button type="button" className="btn primary rm-open" onClick={() => { clearTimers(); location.href = v.url; }}>{t.openNow}</button>
+          <button type="button" className="rm-linkbtn" onClick={closeView}>{t.stayHere}</button>
+        </>
+      );
+    }
+    if (v.kind === 'expired' || v.kind === 'qrUsed') {
+      return (
+        <>
+          <span className="rm-badge"><ScanIcon /></span>
+          <div className="rm-state-text" role="status">
+            <h2 id="rm-state-title">{v.kind === 'expired' ? t.expiredTitle : t.qrUsedTitle}</h2>
+            <p>{v.kind === 'expired' ? fill(t.expiredText, v.name) : t.qrUsedText}</p>
+            {v.kind === 'expired' && <p className="rm-state-sub">{t.expiredHint}</p>}
+          </div>
+          <button type="button" className="btn primary rm-open" onClick={scanAgain}><Icon id="i-phone" />{t.scan}</button>
+          <button type="button" className="rm-linkbtn" onClick={closeView}>{t.backToList}</button>
+        </>
+      );
+    }
+    return (
+      <>
+        <span className="rm-badge warn"><Monitor size={30} /></span>
+        <div className="rm-state-text" role="status">
+          <h2 id="rm-state-title">{fill(t.unreachableTitle, v.name)}</h2>
+          <p>{t.unreachableText}</p>
+        </div>
+        {v.retry && <button type="button" className="btn primary rm-open" onClick={() => connect(v.retry as SavedPc)}>{t.retry}</button>}
+        <button type="button" className="rm-linkbtn" onClick={closeView}>{t.backToList}</button>
+      </>
+    );
+  }
+
   return (
     <>
+      {/* On <body>: <main> is its own stacking layer under the site header, a layer inside it could not cover it. */}
+      {view && createPortal(
+        <div className="remote rm-layer">
+          {view.kind === 'frame' ? (
+            <div className="rm-framewrap">
+              <iframe className="rm-iframe" src={view.src} title={fill(t.frameTitle, view.pc.name)} allow="fullscreen; picture-in-picture; autoplay; encrypted-media" referrerPolicy="no-referrer" />
+            </div>
+          ) : (
+            <div className="rm-state" role="dialog" aria-modal="true" aria-labelledby="rm-state-title">
+              <div className="rm-state-card">{renderState(view)}</div>
+            </div>
+          )}
+        </div>,
+        document.body,
+      )}
+
       {auto && (
         <div className="rm-auto" role="status">
           <span>{fill(t.autoOpening, auto.pc.name)} <b>{auto.left}</b></span>
@@ -232,8 +545,13 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
               <li key={p.id}>
                 <div className="rm-pc">
                   <strong>{p.name}</strong>
-                  <span>{t.address}: <code>{p.id}</code></span>
-                  <span>{t.lastUsed}: {now ? relativeTime(p.lastUsed, lang, now) : ''}</span>
+                  {p.token
+                    ? <span className="rm-secure"><Lock />{t.secure}</span>
+                    : <span>{t.address}: <code>{p.id}</code></span>}
+                  <span>
+                    {t.lastUsed}: {now ? relativeTime(p.lastUsed, lang, now) : ''}
+                    {now && p.token && p.expiresAt ? ` · ${fmt(t.forgetsIn, { time: untilText(p.expiresAt - now.getTime(), lang) })}` : ''}
+                  </span>
                 </div>
                 <div className="rm-act">
                   <button type="button" className={`btn rm-def${defaultId === p.id ? ' is-on' : ''}`} aria-pressed={defaultId === p.id} aria-label={fill(t.makeDefaultLabel, p.name)} onClick={() => toggleDefault(p)}>{defaultId === p.id ? t.isDefault : t.makeDefault}</button>
@@ -261,6 +579,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
             : <button type="button" className="btn rm-scan" onClick={close}>{t.scanClose}</button>}
         </div>
         <p className="rm-msg" role="status" aria-live="polite">{scanMsg}</p>
+        <p className="rm-help">{t.cameraTip}</p>
       </section>
 
       {sheet && (

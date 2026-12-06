@@ -18,5 +18,14 @@
   "routes": [
     { "pattern": "visubly.duytheegg.xyz", "custom_domain": true }
   ],
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  // HTTPS names for the Remote (worker/lan.js). Secrets, set once with `npx wrangler secret put`:
+  //   LAN_SECRET     random string; signs each PC's key (changing it invalidates every PC's name)
+  //   LAN_DNS_TOKEN  Cloudflare API token, zone duytheegg.xyz: Zone > DNS > Edit + Zone > Zone > Read
+  // Without them /api/lan/* answers 503 and the app keeps the plain http Remote.
+  "ratelimits": [
+    { "name": "LAN_LIMIT", "namespace_id": "4401", "simple": { "limit": 12, "period": 60 } }
+  ],
+  // Daily clean-up of names no PC refreshed for 45 days.
+  "triggers": { "crons": ["23 3 * * *"] }
 }

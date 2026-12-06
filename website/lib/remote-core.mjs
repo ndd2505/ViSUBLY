@@ -1,9 +1,20 @@
 // Plain module (no framework): parsing and storage rules for the /remote page. Imported by the page and by node --test.
-export const STORE_KEY = 'visubly.remote.pcs.v1';
+// v2 adds PCs reached over HTTPS (with their device token); v1 lists (plain http only) are read once and moved over.
+export const STORE_KEY = 'visubly.remote.pcs.v2';
+export const LEGACY_STORE_KEY = 'visubly.remote.pcs.v1';
 export const MAX_PCS = 10;
+/** Each PC has <id>.lan.visubly.duytheegg.xyz pointing at its Wi-Fi address, with its own certificate. */
+export const LAN_SUFFIX = 'lan.visubly.duytheegg.xyz';
+/** The PC forgets a phone it has not seen for 3 days; the page forgets that PC at the same time. */
+export const IDLE_MS = 3 * 24 * 60 * 60 * 1000;
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const TOKEN = /^[0-9a-f]{32}$/i;
+const DEVICE_TOKEN = /^[0-9a-f]{64}$/i;
+const LAN_ID = /^[a-z2-7]{10}$/;
+const SITE = /^https:\/\/visubly\.duytheegg\.xyz\/(en\/)?remote\/?$/;
+
+const portOk = (p) => /^\d{1,5}$/.test(String(p)) && Number(p) >= 1 && Number(p) <= 65535;
 
 /** True for 10/8, 172.16/12, 192.168/16 and names ending in .local. */
 export function isLanHost(host) {
@@ -25,10 +36,34 @@ function pc(url, name) {
   return { id, name: (name || '').trim().slice(0, 80) || host, base: `http://${id}/`, host, port: url.port };
 }
 
-/** Text from the desktop QR: http://<host>:<port>/?token=<32 hex>&n=<name>. Returns { ok, pc, url } or { ok: false }. */
+/**
+ * The part after # of the HTTPS QR (https://visubly.duytheegg.xyz/remote/#h=…): h = PC id, sp = https port,
+ * t = one-time QR token, n = PC name, a/p = the PC's plain http address for the fallback. { ok, link } or { ok: false }.
+ */
+export function parseLink(hash) {
+  const q = new URLSearchParams(String(hash || '').replace(/^#/, ''));
+  const h = q.get('h') || '';
+  const sp = q.get('sp') || '';
+  const t = q.get('t') || '';
+  if (!LAN_ID.test(h) || !portOk(sp) || !TOKEN.test(t)) return { ok: false };
+  const a = q.get('a') || '';
+  const p = q.get('p') || '';
+  const http = IPV4.test(a) && isLanHost(a) && portOk(p);
+  const name = (q.get('n') || '').trim().slice(0, 80) || h;
+  return { ok: true, link: { h, sp: String(Number(sp)), t, name, a: http ? a : '', p: http ? String(Number(p)) : '' } };
+}
+
+/** https://<h>.lan.visubly.duytheegg.xyz:<sp>/ */
+export const secureOrigin = (h, sp) => `https://${h}.${LAN_SUFFIX}:${sp}`;
+
+/**
+ * Text from the desktop QR. New apps: the website link with #h=… ({ ok, link }); older apps or HTTPS not ready:
+ * http://<host>:<port>/?token=<32 hex>&n=<name> ({ ok, pc, url }). Anything else: { ok: false }.
+ */
 export function parseScan(text) {
   let u;
   try { u = new URL(String(text || '').trim()); } catch { return { ok: false }; }
+  if (SITE.test(u.origin + u.pathname)) return parseLink(u.hash);
   if (u.protocol !== 'http:' || !u.port || !isLanHost(u.hostname)) return { ok: false };
   if (!TOKEN.test(u.searchParams.get('token') || '')) return { ok: false };
   return { ok: true, pc: pc(u, u.searchParams.get('n')), url: u.href };
@@ -47,7 +82,7 @@ export function parseManual(input) {
   return { ok: true, pc: pc(u, '') };
 }
 
-/** Adds or refreshes a PC: newest first, one row per id, at most MAX_PCS. Never stores a token. */
+/** Adds or refreshes a plain http PC: newest first, one row per id, at most MAX_PCS. Never stores a token. */
 export function upsertPc(list, entry, now = new Date()) {
   const rest = (Array.isArray(list) ? list : []).filter((p) => p && p.id !== entry.id);
   const prev = (Array.isArray(list) ? list : []).find((p) => p && p.id === entry.id);
@@ -56,12 +91,60 @@ export function upsertPc(list, entry, now = new Date()) {
   return [row, ...rest].slice(0, MAX_PCS);
 }
 
+/**
+ * Adds or refreshes a PC reached over HTTPS after the QR was traded for a device token. The id is the PC's own
+ * (it survives a new Wi-Fi address); a plain http row for the same address is replaced.
+ */
+export function upsertSecure(list, { link, token, expiresAt }, now = new Date()) {
+  const base = link.a && link.p ? `http://${link.a}:${link.p}/` : '';
+  const httpId = base ? `${link.a}:${link.p}` : '';
+  const all = Array.isArray(list) ? list : [];
+  const rest = all.filter((p) => p && p.id !== link.h && (!httpId || p.id !== httpId));
+  const row = {
+    id: link.h, name: link.name, base, lastUsed: now.toISOString(),
+    lan: { h: link.h, sp: link.sp }, token,
+    expiresAt: Number(expiresAt) || now.getTime() + IDLE_MS,
+  };
+  return [row, ...rest].slice(0, MAX_PCS);
+}
+
+/** Opened again: newest first, and the PC's own expiry (it counts 3 days from now). */
+export function touchPc(list, id, { expiresAt } = {}, now = new Date()) {
+  const all = Array.isArray(list) ? list : [];
+  const hit = all.find((p) => p && p.id === id);
+  if (!hit) return all;
+  const row = { ...hit, lastUsed: now.toISOString() };
+  if (hit.token) row.expiresAt = Number(expiresAt) || now.getTime() + IDLE_MS;
+  return [row, ...all.filter((p) => p !== hit)];
+}
+
+/** HTTPS PCs the phone has not used for 3 days: the PC forgot this phone, so the page forgets the PC too. */
+export function pruneExpired(list, now = Date.now()) {
+  return (Array.isArray(list) ? list : []).filter((p) => !p || !p.token || !(Number(p.expiresAt) <= now));
+}
+
+/** The framed Remote's address (https). */
+export const frameUrl = (pc) => `${secureOrigin(pc.lan.h, pc.lan.sp)}/?token=${pc.token}`;
+/** Plain http fallback (same device token: the PC sets its cookie and drops the token from the address). */
+export const fallbackUrl = (pc) => (pc.base ? (pc.token ? `${pc.base}?token=${pc.token}` : pc.base) : '');
+
 /** Reads the saved list defensively (corrupt or foreign data gives []). */
 export function sanitizePcs(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
   for (const p of raw) {
     if (!p || typeof p.id !== 'string' || typeof p.base !== 'string') continue;
+    if (p.lan || p.token) {
+      const lan = p.lan || {};
+      if (!LAN_ID.test(p.id) || lan.h !== p.id || !portOk(lan.sp) || !DEVICE_TOKEN.test(String(p.token || ''))) continue;
+      const fb = p.base ? parseManual(p.base) : null;
+      if (p.base && !(fb && fb.ok)) continue;
+      out.push({
+        id: p.id, name: String(p.name || p.id).slice(0, 80), base: fb ? fb.pc.base : '', lastUsed: String(p.lastUsed || ''),
+        lan: { h: lan.h, sp: String(Number(lan.sp)) }, token: String(p.token).toLowerCase(), expiresAt: Number(p.expiresAt) || 0,
+      });
+      continue;
+    }
     const r = parseManual(p.base);
     if (!r.ok || r.pc.id !== p.id) continue;
     out.push({ id: p.id, name: String(p.name || r.pc.host).slice(0, 80), base: r.pc.base, lastUsed: String(p.lastUsed || '') });
@@ -87,6 +170,15 @@ export function relativeTime(iso, lang, now = new Date()) {
     div = limit;
   }
   return '';
+}
+
+/** "2 ngày" / "5 giờ" / "2 days" / "5 hours" until a time (never below one hour). */
+export function untilText(ms, lang) {
+  const vi = lang !== 'en';
+  const h = Math.max(1, Math.round(Math.max(0, ms) / 3600000));
+  if (h < 24) return vi ? `${h} giờ` : `${h} hour${h === 1 ? '' : 's'}`;
+  const d = Math.round(h / 24);
+  return vi ? `${d} ngày` : `${d} day${d === 1 ? '' : 's'}`;
 }
 
 /** The PC opened straight from the Home Screen icon ("Mở thẳng máy này"). */

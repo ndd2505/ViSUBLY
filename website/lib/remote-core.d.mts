@@ -1,13 +1,26 @@
 export const STORE_KEY: string;
+export const LEGACY_STORE_KEY: string;
 export const MAX_PCS: number;
-export type SavedPc = { id: string; name: string; base: string; lastUsed: string };
+export const LAN_SUFFIX: string;
+export const IDLE_MS: number;
+/** lan + token: reached over HTTPS inside the page; base: plain http address (may be '' for an HTTPS PC). */
+export type SavedPc = { id: string; name: string; base: string; lastUsed: string; lan?: { h: string; sp: string }; token?: string; expiresAt?: number };
 export type ParsedPc = { id: string; name: string; base: string; host: string; port: string };
+export type SecureLink = { h: string; sp: string; t: string; name: string; a: string; p: string };
 export function isLanHost(host: string): boolean;
-export function parseScan(text: string): { ok: true; pc: ParsedPc; url: string } | { ok: false };
+export function parseLink(hash: string): { ok: true; link: SecureLink } | { ok: false };
+export function secureOrigin(h: string, sp: string): string;
+export function parseScan(text: string): { ok: true; link: SecureLink; pc?: undefined; url?: undefined } | { ok: true; pc: ParsedPc; url: string; link?: undefined } | { ok: false };
+export function upsertSecure(list: SavedPc[], entry: { link: SecureLink; token: string; expiresAt?: number }, now?: Date): SavedPc[];
+export function touchPc(list: SavedPc[], id: string, o?: { expiresAt?: number }, now?: Date): SavedPc[];
+export function pruneExpired(list: SavedPc[], now?: number): SavedPc[];
+export function frameUrl(pc: SavedPc): string;
+export function fallbackUrl(pc: SavedPc): string;
 export function parseManual(input: string): { ok: true; pc: ParsedPc } | { ok: false };
 export function upsertPc(list: SavedPc[], entry: ParsedPc, now?: Date): SavedPc[];
 export function sanitizePcs(raw: unknown): SavedPc[];
 export function relativeTime(iso: string, lang: string, now?: Date): string;
+export function untilText(ms: number, lang: string): string;
 export const DEFAULT_KEY: string;
 export const AUTO_KEY: string;
 export const AUTO_GAP_MS: number;

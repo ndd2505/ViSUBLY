@@ -102,3 +102,71 @@ test('Home Screen launch opens the default PC, but never twice in a row (PC off)
   assert.equal(shouldAutoOpen({ ...base, lastAutoAt: base.now - 5000 }), null, 'just tried: show the list');
   assert.equal(shouldAutoOpen({ ...base, lastAutoAt: base.now - AUTO_GAP_MS - 1 })?.name, 'Bếp');
 });
+
+// ---- HTTPS: the QR opens this site with #h=…, the page trades the QR token for a device token ----
+const QR = '0123456789abcdef0123456789abcdef';
+const DEV = 'ab'.repeat(32);
+const SITE_QR = `https://visubly.duytheegg.xyz/remote/#h=abcdefgh23&sp=3589&t=${QR}&n=${encodeURIComponent('Máy của Duy')}&a=192.168.1.20&p=3588`;
+
+test('HTTPS QR: PC id, port, QR token, name and the http fallback from the part after #', async () => {
+  const { parseScan, parseLink, secureOrigin } = await import('../lib/remote-core.mjs');
+  const r = parseScan(SITE_QR);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.link, { h: 'abcdefgh23', sp: '3589', t: QR, name: 'Máy của Duy', a: '192.168.1.20', p: '3588' });
+  assert.equal(secureOrigin(r.link.h, r.link.sp), 'https://abcdefgh23.lan.visubly.duytheegg.xyz:3589');
+  assert.equal(parseScan(SITE_QR.replace('/remote/', '/en/remote/')).ok, true, 'English page');
+  assert.equal(parseLink(SITE_QR.slice(SITE_QR.indexOf('#'))).ok, true, 'hash read on page load');
+  // No fallback address (or a public one): still fine, just no http fallback.
+  const noFb = parseLink(`#h=abcdefgh23&sp=3589&t=${QR}&a=8.8.8.8&p=80`);
+  assert.equal(noFb.ok, true);
+  assert.equal(noFb.link.a, '');
+  assert.equal(noFb.link.name, 'abcdefgh23');
+});
+
+test('HTTPS QR: wrong site, bad id, port or token are rejected', async () => {
+  const { parseScan, parseLink } = await import('../lib/remote-core.mjs');
+  assert.equal(parseScan(SITE_QR.replace('visubly.duytheegg.xyz', 'visubly.evil.xyz')).ok, false);
+  assert.equal(parseScan(SITE_QR.replace('https://', 'http://')).ok, false);
+  assert.equal(parseScan(SITE_QR.replace('/remote/', '/privacy/')).ok, false);
+  assert.equal(parseLink(`#h=ABCDEFGH23&sp=3589&t=${QR}`).ok, false, 'upper case id');
+  assert.equal(parseLink(`#h=abc.evil&sp=3589&t=${QR}`).ok, false);
+  assert.equal(parseLink(`#h=abcdefgh23&sp=0&t=${QR}`).ok, false);
+  assert.equal(parseLink(`#h=abcdefgh23&sp=70000&t=${QR}`).ok, false);
+  assert.equal(parseLink('#h=abcdefgh23&sp=3589&t=short').ok, false);
+  assert.equal(parseLink('').ok, false);
+});
+
+test('HTTPS PC saved with its device token, replaces the http row of the same address, survives sanitize', async () => {
+  const { parseScan, parseManual, upsertPc, upsertSecure, sanitizePcs, frameUrl, fallbackUrl, IDLE_MS } = await import('../lib/remote-core.mjs');
+  const now = new Date('2026-12-07T08:00:00Z');
+  let list = upsertPc([], parseManual('192.168.1.20:3588').pc, now);
+  list = upsertPc(list, parseManual('192.168.1.30:3588').pc, now);
+  list = upsertSecure(list, { link: parseScan(SITE_QR).link, token: DEV }, now);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].id, 'abcdefgh23');
+  assert.equal(list[0].expiresAt, now.getTime() + IDLE_MS);
+  assert.ok(!list.some((p) => p.id === '192.168.1.20:3588'), 'old http row for the same address replaced');
+  assert.ok(!JSON.stringify(list).includes(QR), 'the one-time QR token is never kept');
+  const back = sanitizePcs(JSON.parse(JSON.stringify(list)));
+  assert.deepEqual(back, list);
+  assert.equal(frameUrl(back[0]), `https://abcdefgh23.lan.visubly.duytheegg.xyz:3589/?token=${DEV}`);
+  assert.equal(fallbackUrl(back[0]), `http://192.168.1.20:3588/?token=${DEV}`);
+  assert.equal(fallbackUrl(back[1]), 'http://192.168.1.30:3588/');
+  // Corrupt HTTPS rows are dropped.
+  const good = back[0];
+  for (const bad of [{ ...good, token: 'x' }, { ...good, lan: { h: 'zzzzzzzzzz', sp: '3589' } }, { ...good, lan: { h: good.id, sp: '0' } }, { ...good, base: 'http://8.8.8.8:80/' }]) {
+    assert.equal(sanitizePcs([bad]).length, 0, JSON.stringify(bad));
+  }
+});
+
+test('3 days without use: the HTTPS PC is forgotten; opening it restarts the 3 days', async () => {
+  const { parseScan, upsertSecure, touchPc, pruneExpired, IDLE_MS } = await import('../lib/remote-core.mjs');
+  const t0 = new Date('2026-12-07T08:00:00Z');
+  let list = upsertSecure([{ id: '10.0.0.5:3588', name: 'Old', base: 'http://10.0.0.5:3588/', lastUsed: '' }], { link: parseScan(SITE_QR).link, token: DEV }, t0);
+  assert.equal(pruneExpired(list, t0.getTime() + IDLE_MS - 1).length, 2);
+  const t2 = new Date(t0.getTime() + 2 * 86400000);
+  list = touchPc(list, 'abcdefgh23', { expiresAt: t2.getTime() + IDLE_MS }, t2);
+  assert.equal(pruneExpired(list, t0.getTime() + IDLE_MS + 1).length, 2, 'used on day 2: still there on day 3');
+  const left = pruneExpired(list, t2.getTime() + IDLE_MS);
+  assert.deepEqual(left.map((p) => p.id), ['10.0.0.5:3588'], 'plain http rows never expire here');
+});

@@ -13,6 +13,8 @@ Worker that also answers the download links. It is a satellite of the duytheegg.
 | `/download/windows`, `/download/portable` | Worker | 302 to the newest `ViSUBLY-Setup/Portable-<ver>.exe` on GitHub |
 | `/api/latest.json` | Worker | Version, file names, sizes, SHA-256 (cached 10 min); the page reads it to stay current |
 | `/github` | Worker | 302 to the repository |
+| `/api/lan/register`, `/ip`, `/acme`, `/acme-clear` | Worker (`lan.js`) | HTTPS names for the iPhone Remote: `<id>.lan.visubly.duytheegg.xyz` → the PC's LAN IP, DNS-01 records for its Let's Encrypt certificate. POST only, private IPv4 only, rate limited |
+| `/remote/`, `/en/remote/` | static | iPhone entry: saved PCs, QR scanner; HTTPS PCs open in a full-page frame (`components/RemoteClient.tsx`) |
 | anything else | static `404.html` | from `app/global-not-found.tsx` |
 
 The Worker finds the newest tag through the redirect of `github.com/ndd2505/ViSUBLY/releases/latest`
@@ -28,9 +30,11 @@ components/       Home, Header, Footer, Story (scroll controller + timeline bar)
 content/          dict.ts (all copy, VI + EN), legal.ts (policies), release.ts (fallback release info, links)
 lib/              story.ts (shared scroll/stage state), fonts.ts, meta.ts (SEO metadata, hreflang)
 public/           favicon, og.png, apple-touch-icon.png, robots.txt, sitemap.xml, _headers
-worker/           index.js (entry, default export only) + release.js (routes and GitHub lookup)
+worker/           index.js (entry, default export only: fetch + scheduled) + release.js (routes and GitHub lookup)
+                  + lan.js (HTTPS names for the Remote; daily cleanup cron)
 scripts/          smoke-test.mjs (live checks), social/ (sources of og.png and the touch icon)
-tests/            worker.test.mjs (routes with a fake GitHub), site.test.mjs (checks out/ after a build)
+tests/            worker.test.mjs (routes with a fake GitHub), lan.test.mjs (lan API with a fake Cloudflare DNS),
+                  remote.test.mjs (QR parsing, saved PCs, 3-day expiry), site.test.mjs (checks out/ after a build)
 ```
 
 ## Commands
@@ -56,6 +60,12 @@ Push to `main` touching `website/` runs `.github/workflows/website.yml`: `npm ci
 - `visubly.duytheegg.xyz` is attached as a Custom Domain on the first deploy (Cloudflare creates the DNS
   record and certificate). Never add zone routes on `duytheegg.xyz/*` or `www`.
 - Rollback: `npx wrangler@4.84.1 rollback`, or revert the commit and push.
+- Worker secrets for `/api/lan` (set once in the Cloudflare dashboard › Workers & Pages › visubly-site › Settings ›
+  Variables and Secrets, type Secret; deploys keep them): `LAN_SECRET` (64 random hex characters; changing it makes
+  every PC request a new name) and `LAN_DNS_TOKEN` (API token: Zone › DNS › Edit + Zone › Zone › Read, zone
+  duytheegg.xyz). Optional plain variable `LAN_ZONE_ID` skips the zone lookup. Without the secrets the API answers
+  503 `not-configured` and the app keeps using plain http. The `LAN_LIMIT` rate limit and the daily cron
+  (`23 3 * * *`: names unused for 45 days, challenge records older than a day) are in `wrangler.jsonc`.
 
 ## Changing things
 

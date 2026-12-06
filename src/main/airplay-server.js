@@ -1,5 +1,6 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
 const WebSocket = require('ws');
 const QRCode = require('qrcode');
 const fs = require('fs');
@@ -14,6 +15,12 @@ const { EventEmitter } = require('events');
 // so pairing happens once instead of every time the Remote server restarts.
 const DEVICE_COOKIE = 'visubly_device';
 const DEVICE_TOKEN_BYTES = 32;
+// A phone stays trusted while it keeps using the Remote: unused for 3 days, it is removed and has to scan the QR
+// again (the user's choice, 2026-12-06). Every visit restarts the 3 days.
+const DEVICE_IDLE_MS = 3 * 24 * 60 * 60 * 1000;
+// The website that may show the Remote in a frame (its /remote page) and talk to /api/qr-claim.
+const SITE_ORIGIN = 'https://visubly.duytheegg.xyz';
+const LAN_SUFFIX = 'lan.visubly.duytheegg.xyz';
 const MAX_DEVICES = 20;
 const PAIRING_TTL_MS = 2 * 60 * 1000;
 const sha256 = (value) => crypto.createHash('sha256').update(String(value)).digest('hex');
@@ -70,9 +77,22 @@ class AirplayServer extends EventEmitter {
     constructor() {
         super();
         this.port = Number(process.env.VISUBLY_REMOTE_PORT) || 3588;
+        // HTTPS next to it, once this PC has its name + certificate (lan-https.js): <id>.lan.visubly.duytheegg.xyz.
+        this.httpsPort = Number(process.env.VISUBLY_REMOTE_HTTPS_PORT) || this.port + 1;
         this.app = express();
         this.server = http.createServer(this.app);
-        this.wss = new WebSocket.Server({ server: this.server, path: '/ws' });
+        this.httpsServer = null;
+        this.tls = null; // { host, cert, key }
+        this.httpsError = '';
+        // One WebSocket server for both ports (same clients list for broadcasts and revocation).
+        this.wss = new WebSocket.Server({ noServer: true });
+        this.onUpgrade = (req, socket, head) => {
+            const index = String(req.url || '').indexOf('?');
+            const pathname = index >= 0 ? req.url.slice(0, index) : req.url;
+            if (pathname !== '/ws') return socket.destroy();
+            this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit('connection', ws, req));
+        };
+        this.server.on('upgrade', this.onUpgrade);
 
         this.dataDir = null;
         this.iconPath = null;
@@ -109,6 +129,7 @@ class AirplayServer extends EventEmitter {
 
         return new Promise((resolve) => {
             this.server.listen(this.port, '0.0.0.0', async () => {
+                if (this.tls) this.startHttps();
                 const info = await this.getServerInfo();
                 
                 // Publish Bonjour service for Native App discovery
@@ -134,6 +155,7 @@ class AirplayServer extends EventEmitter {
             this.wss.clients.forEach(client => client.terminate());
             this.server.close();
         }
+        this.stopHttps();
         // Cleanup ffmpeg
         for (const [id, t] of this.activeTranscodes.entries()) {
             if (t.command) {
@@ -146,6 +168,60 @@ class AirplayServer extends EventEmitter {
         this.activeStreamRequests = 0;
         this.emit('server_stopped');
         this.emitActivityChanged('AirPlay server stopped');
+    }
+
+    // ---------- HTTPS (lan-https.js gives the name + certificate) ----------
+    /** { host, cert, key } or null to drop HTTPS. Renewals swap the certificate without dropping connections. */
+    setTls(tls) {
+        if (!tls || !tls.cert || !tls.key || !tls.host) {
+            this.tls = null;
+            this.stopHttps();
+            return;
+        }
+        const changed = !this.tls || this.tls.cert !== tls.cert;
+        this.tls = { host: tls.host, cert: tls.cert, key: tls.key };
+        if (this.httpsServer && changed) {
+            try { this.httpsServer.setSecureContext({ cert: tls.cert, key: tls.key }); } catch (error) { this.httpsError = error.message; }
+        }
+        if (!this.httpsServer && this.server.listening) this.startHttps();
+    }
+
+    startHttps() {
+        if (this.httpsServer || !this.tls) return;
+        let server;
+        try {
+            server = https.createServer({ cert: this.tls.cert, key: this.tls.key, minVersion: 'TLSv1.2' }, this.app);
+        } catch (error) {
+            this.httpsError = error.message;
+            this.emit('https_changed', this.httpsInfo());
+            return;
+        }
+        server.on('upgrade', this.onUpgrade);
+        server.on('error', (error) => {
+            // Port taken (another copy of the app?) or similar: the Remote stays on http.
+            this.httpsError = error.code || error.message;
+            if (this.httpsServer === server) this.httpsServer = null;
+            try { server.close(); } catch {}
+            this.emit('https_changed', this.httpsInfo());
+        });
+        server.listen(this.httpsPort, '0.0.0.0', () => {
+            this.httpsError = '';
+            this.emit('https_changed', this.httpsInfo());
+        });
+        this.httpsServer = server;
+    }
+
+    stopHttps() {
+        if (!this.httpsServer) return;
+        const server = this.httpsServer;
+        this.httpsServer = null;
+        try { server.close(); } catch {}
+        this.emit('https_changed', this.httpsInfo());
+    }
+
+    httpsInfo() {
+        const listening = Boolean(this.httpsServer && this.httpsServer.listening);
+        return { ready: listening, host: this.tls ? this.tls.host : '', port: this.httpsPort, error: this.httpsError };
     }
 
     // ---------- trusted devices ----------
@@ -168,6 +244,24 @@ class AirplayServer extends EventEmitter {
         } catch {
             this.devices = [];
         }
+        this.pruneIdleDevices();
+    }
+
+    isIdle(device, now = Date.now()) {
+        return now - (device.lastSeen || device.createdAt || 0) > DEVICE_IDLE_MS;
+    }
+
+    /** Drops phones that did not use the Remote for DEVICE_IDLE_MS. Returns true when one was removed. */
+    pruneIdleDevices() {
+        const now = Date.now();
+        const keep = this.devices.filter((d) => !this.isIdle(d, now));
+        if (keep.length === this.devices.length) return false;
+        const gone = new Set(this.devices.filter((d) => !keep.includes(d)).map((d) => d.id));
+        this.devices = keep;
+        this.saveDevices();
+        this.wss.clients.forEach((client) => { if (gone.has(client.deviceId)) client.close(4401, 'expired'); });
+        this.emit('devices_changed', this.listDevices());
+        return true;
     }
 
     saveDevices() {
@@ -182,15 +276,16 @@ class AirplayServer extends EventEmitter {
     }
 
     publicDevice(d) {
-        return { id: d.id, name: d.name, via: d.via, createdAt: d.createdAt, lastSeen: d.lastSeen };
+        const last = d.lastSeen || d.createdAt || 0;
+        return { id: d.id, name: d.name, via: d.via, createdAt: d.createdAt, lastSeen: d.lastSeen, expiresAt: last + DEVICE_IDLE_MS };
     }
 
     listDevices() {
-        return this.devices.map((d) => this.publicDevice(d)).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
+        return this.devices.filter((d) => !this.isIdle(d)).map((d) => this.publicDevice(d)).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
     }
 
     hasDevices() {
-        return this.devices.length > 0;
+        return this.devices.some((d) => !this.isIdle(d));
     }
 
     issueDevice(name, via) {
@@ -210,7 +305,12 @@ class AirplayServer extends EventEmitter {
     findDevice(token) {
         if (typeof token !== 'string' || token.length !== DEVICE_TOKEN_BYTES * 2) return null;
         const hash = sha256(token);
-        return this.devices.find((d) => safeEqual(d.tokenHash, hash)) || null;
+        const device = this.devices.find((d) => safeEqual(d.tokenHash, hash)) || null;
+        if (device && this.isIdle(device)) {
+            this.pruneIdleDevices();
+            return null;
+        }
+        return device;
     }
 
     touchDevice(device) {
@@ -244,8 +344,9 @@ class AirplayServer extends EventEmitter {
         return match ? decodeURIComponent(match.slice(DEVICE_COOKIE.length + 1)) : '';
     }
 
+    // Same lifetime as the device on the PC; set again on every visit, so it slides with it.
     setDeviceCookie(res, token) {
-        res.setHeader('Set-Cookie', `${DEVICE_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`);
+        res.setHeader('Set-Cookie', `${DEVICE_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${Math.round(DEVICE_IDLE_MS / 1000)}; HttpOnly; SameSite=Lax`);
     }
 
     // Returns { device } for a trusted phone, { media: true } for the per-start HLS token, else null.
@@ -318,8 +419,17 @@ class AirplayServer extends EventEmitter {
         const addresses = await lanAddresses().catch(() => [{ address: this.getLocalIpAddress(), name: '', virtual: false }]);
         const ip = addresses[0].address;
         const baseUrl = `http://${ip}:${this.port}`;
+        const pcName = encodeURIComponent(os.hostname().slice(0, 40));
         // n = PC name, so visubly.duytheegg.xyz/remote can label the saved PC (the LAN server ignores it).
-        const pairingUrl = `${baseUrl}/?token=${this.qrToken}&n=${encodeURIComponent(os.hostname().slice(0, 40))}`;
+        const httpPairingUrl = `${baseUrl}/?token=${this.qrToken}&n=${pcName}`;
+        // With HTTPS the QR opens the website itself, which keeps the phone on visubly.duytheegg.xyz/remote and
+        // shows this PC in a frame. Everything after # stays on the phone (never sent to the website's server):
+        // h = this PC's id (<h>.lan.visubly.duytheegg.xyz), sp = https port, t = QR token, a/p = http fallback.
+        const https = this.httpsInfo();
+        const id = https.ready && https.host.endsWith('.' + LAN_SUFFIX) ? https.host.slice(0, -LAN_SUFFIX.length - 1) : '';
+        const pairingUrl = id
+            ? `${SITE_ORIGIN}/remote/#h=${id}&sp=${this.httpsPort}&t=${this.qrToken}&n=${pcName}&a=${ip}&p=${this.port}`
+            : httpPairingUrl;
         
         let qrDataUrl = '';
         try {
@@ -334,6 +444,8 @@ class AirplayServer extends EventEmitter {
             port: this.port,
             baseUrl,
             pairingUrl,
+            httpPairingUrl,
+            https,
             pairingToken: this.qrToken,
             running: this.server.listening && !this.stopping,
             devices: this.listDevices(),
@@ -390,7 +502,37 @@ class AirplayServer extends EventEmitter {
         this.app.use((req, res, next) => {
             res.header('Access-Control-Allow-Origin', '*');
             res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
+            if (req.method === 'OPTIONS') {
+                // Preflight from visubly.duytheegg.xyz/remote (JSON POST). Chrome also asks before a public page
+                // may reach a private address (Private Network Access).
+                res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+                res.header('Access-Control-Max-Age', '600');
+                if (req.headers['access-control-request-private-network']) res.header('Access-Control-Allow-Private-Network', 'true');
+                return res.status(204).end();
+            }
             next();
+        });
+
+        // Opened from the website's /remote page (https, same QR): trades the QR token for a device token, which
+        // the page keeps and puts into the framed Remote's address. Same rate limit as the other pairing routes.
+        this.app.post('/api/qr-claim', (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            const ip = req.socket.remoteAddress || '';
+            if (!this.allowPairingAttempt(ip)) return res.status(429).json({ ok: false, error: 'rate-limited' });
+            const qr = String((req.body && req.body.token) || '');
+            if (!qr || !this.qrToken || !safeEqual(qr, this.qrToken)) return res.status(401).json({ ok: false, error: 'bad-token' });
+            const name = cleanDeviceName(req.body && req.body.deviceName, deviceNameFromUserAgent(req.headers['user-agent']));
+            const { token, device } = this.issueDevice(name, 'site');
+            this.emit('pairing_success', device);
+            res.json({ ok: true, token, pc: os.hostname().slice(0, 40), idleDays: DEVICE_IDLE_MS / 86400000 });
+        });
+
+        // Device check for the website before it shows the frame: 200 = still trusted, 401 = scan again.
+        this.app.post('/api/device-check', (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            const auth = this.authorize(String((req.body && req.body.token) || ''));
+            if (!auth || !auth.device) return res.status(401).json({ ok: false });
+            res.json({ ok: true, pc: os.hostname().slice(0, 40), expiresAt: this.publicDevice(auth.device).expiresAt });
         });
 
         // --- Pairing: the phone asks, the PC user clicks "Cho phép" (no code typing) ---
@@ -464,6 +606,8 @@ class AirplayServer extends EventEmitter {
 
         // --- PWA Entry ---
         this.app.get('/', (req, res) => {
+            // Only the website may frame these pages (clickjacking).
+            res.setHeader('Content-Security-Policy', `frame-ancestors 'self' ${SITE_ORIGIN}`);
             // QR / copied link: trust this browser once, then drop the token from the address bar
             // so the bookmark or Home Screen icon has a clean URL.
             if (req.query.token && this.qrToken && safeEqual(req.query.token, this.qrToken)) {
@@ -472,10 +616,17 @@ class AirplayServer extends EventEmitter {
                 this.emit('pairing_success', device);
                 return res.redirect(302, '/');
             }
-            const token = this.cookieToken(req) || String(req.query.token || '');
-            const auth = this.authorize(token);
+            // The token in the address first (the website's frame, the http fallback), like the API; a leftover
+            // cookie of a removed device must not hide it.
+            const fromQuery = String(req.query.token || '');
+            let token = fromQuery;
+            let auth = fromQuery ? this.authorize(fromQuery) : null;
+            if (!(auth && auth.device)) {
+                token = this.cookieToken(req);
+                auth = token ? this.authorize(token) : null;
+            }
             if (auth && auth.device) {
-                if (!this.cookieToken(req)) this.setDeviceCookie(res, token);
+                this.setDeviceCookie(res, token);
                 return this.serveRemotePWA(res, token);
             }
             this.serveConnectPage(res);

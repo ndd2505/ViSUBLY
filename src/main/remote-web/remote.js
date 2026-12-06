@@ -7,6 +7,22 @@
   // PC setting "Lưu vị trí xem tiếp" (ordinary videos only; Kho riêng always keeps its position on the PC).
   var SAVE_RESUME = BOOT.saveResume !== false;
   try { localStorage.setItem('visubly_device_token', TOKEN); } catch (e) {}
+  // Shown inside visubly.duytheegg.xyz/remote (https, a frame): that page keeps the token and handles "scan again".
+  var SITE = 'https://visubly.duytheegg.xyz';
+  var EMBED = (function () { try { return window.parent !== window; } catch (e) { return true; } })();
+  function toSite(type, data) {
+    if (!EMBED) return;
+    try { window.parent.postMessage({ source: 'visubly-remote', type: type, data: data || null }, SITE); } catch (e) {}
+  }
+  // Opened with ?token= (the website's fallback to plain http): the cookie is set, keep the address clean.
+  if (!EMBED && /[?&]token=/.test(location.search)) {
+    try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) {}
+  }
+  // This iPhone was removed on the PC, or was not used for 3 days.
+  function unpaired() {
+    if (EMBED) toSite('unauthorized');
+    else location.replace('/');
+  }
 
   function $(sel, root) { return (root || document).querySelector(sel); }
   var screenEl = $('#screen');
@@ -260,7 +276,9 @@
     return html;
   }
   function renderHome() {
-    return '<div class="wrap"><header class="head"><div style="display:flex;flex-direction:column;gap:4px"><h1 class="h1">ViSUBLY</h1>' + statusLine() + '</div></header>'
+    // In the website's frame: back to its list of PCs (the frame has no address bar or back button of its own).
+    var other = EMBED ? '<button type="button" class="pcbtn" aria-label="Đổi máy tính" data-act="switch-pc"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>' : '';
+    return '<div class="wrap"><header class="head"><div style="display:flex;flex-direction:column;gap:4px"><h1 class="h1">ViSUBLY</h1>' + statusLine() + '</div>' + other + '</header>'
       + searchBox('Tìm video, thư mục') + '<div id="body" class="wrap" style="gap:24px">' + homeBody() + '</div></div>';
   }
 
@@ -758,6 +776,7 @@
       if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
       else if (video.requestFullscreen) video.requestFullscreen().catch(function () {});
     } else if (act === 'cancel-next') { clearCountdown(); refreshNextBox(); }
+    else if (act === 'switch-pc') { try { video.pause(); } catch (e) {} toSite('switch'); }
     else if (act === 'vault-lock') {
       t.disabled = true;
       postJson('/api/vault/lock', {}).then(function () { fetchVault(); });
@@ -789,7 +808,7 @@
   // ---- data loading ------------------------------------------------------------------------------------------------
   function fetchJson(url) {
     return fetch(url + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + enc(TOKEN), { cache: 'no-store' }).then(function (r) {
-      if (r.status === 401) { location.replace('/'); return null; } // this iPhone was removed on the PC
+      if (r.status === 401) { unpaired(); return null; } // this iPhone was removed on the PC (or unused for 3 days)
       return r.ok ? r.json() : null;
     }).catch(function () { return null; });
   }
@@ -866,7 +885,12 @@
       else if (msg.type === 'vault_changed') fetchVault();
       else if (msg.type === 'prefs_changed') { SAVE_RESUME = !(msg.data && msg.data.saveResume === false); fetchVideos(); }
     };
-    ws.onclose = function () { S.online = false; updateStatus(); retry(); };
+    ws.onclose = function (ev) {
+      S.online = false;
+      updateStatus();
+      if (ev && ev.code === 4401) return unpaired();
+      retry();
+    };
   }
   function retry() { setTimeout(connect, wsDelay); wsDelay = Math.min(10000, wsDelay * 2); }
   function updateStatus() {
@@ -877,4 +901,5 @@
   fetchVideos();
   fetchVault();
   connect();
+  toSite('ready', { pc: PC });
 })();

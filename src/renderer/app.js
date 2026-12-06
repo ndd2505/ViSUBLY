@@ -169,7 +169,10 @@ const state = {
     devices: [],
     running: false,
     awake: false,
-    awakeReason: ""
+    awakeReason: "",
+    // HTTPS address for the iPhone (airplay:httpsStatus): { enabled, name: { state, host, notAfter, error, retryAt }, server: { ready, host, port } }
+    https: null,
+    httpsReady: false
   },
   // Real-time GPU video super resolution status from the main process (video:getEnhanceStatus).
   enhance: null
@@ -1476,7 +1479,7 @@ function renderRemoteSettings() {
     <div class="setting-row">
       <div class="setting-text">
         <span class="setting-label">${escapeHtml(device.name || "Thiết bị")}</span>
-        <span class="setting-hint">Lần cuối: ${escapeHtml(formatShortDate(device.lastSeen) || "—")}</span>
+        <span class="setting-hint">Lần cuối: ${escapeHtml(formatShortDate(device.lastSeen) || "—")}${device.expiresAt ? ` · tự gỡ ${escapeHtml(formatShortDate(device.expiresAt))} nếu không dùng` : ""}</span>
       </div>
       <button type="button" class="btn secondary" data-action="remote-revoke" data-id="${escapeAttr(device.id)}">Gỡ</button>
     </div>
@@ -1489,6 +1492,7 @@ function renderRemoteSettings() {
       </div>
       <button type="button" class="btn secondary" data-action="start-remote">${remote.running ? "Hiện mã QR" : "Bật Remote"}</button>
     </div>
+    ${renderRemoteHttpsRow()}
     <div class="setting-row">
       <div class="setting-text">
         <span class="setting-label">Tự bật khi mở ViSUBLY</span>
@@ -1496,10 +1500,80 @@ function renderRemoteSettings() {
       </div>
       <button type="button" class="switch ${autoStart ? "is-on" : ""}" role="switch" aria-checked="${autoStart}" aria-label="Tự bật Remote khi mở ViSUBLY" data-action="toggle-remote-autostart"><span class="switch-knob"></span></button>
     </div>
-    ${devices.length ? `<div class="sg-sub">Thiết bị đã ghép nối (${devices.length})</div>${deviceRows}
+    ${devices.length ? `<div class="sg-sub">Thiết bị đã ghép nối (${devices.length}) · vào lại trong 3 ngày không cần quét mã</div>${deviceRows}
       <div class="sg-tail">${btn("Gỡ tất cả", "remote-revoke-all", "ghost danger-text sg-flush")}</div>`
       : `<div class="setting-row"><span class="setting-hint">Chưa có thiết bị nào được ghép nối.</span></div>`}
   `;
+}
+
+/** One line on the HTTPS address (visubly.duytheegg.xyz/remote) of the iPhone Remote, with its switch. */
+function remoteHttpsText() {
+  const h = state.remote.https;
+  if (state.settings?.remoteHttps === false) return { text: "Tắt · iPhone mở thẳng địa chỉ 192.168… của máy (http).", retry: false };
+  if (!state.remote.running) return { text: "iPhone mở Remote ngay trên visubly.duytheegg.xyz/remote, kết nối an toàn tới máy này. Chuẩn bị khi bật Remote.", retry: false };
+  const name = (h && h.name) || {};
+  const server = (h && h.server) || {};
+  if (server.ready) {
+    const until = name.notAfter ? ` · chứng chỉ tới ${new Date(name.notAfter).toLocaleDateString("vi-VN")}` : "";
+    return { text: `Đang dùng · quét mã QR là mở visubly.duytheegg.xyz/remote, kết nối an toàn tới máy này${until}.`, retry: false, ok: true };
+  }
+  if (name.state === "working" || (!name.state || name.state === "off")) return { text: "Đang chuẩn bị địa chỉ an toàn cho máy này (lần đầu mất khoảng nửa phút)…", retry: false };
+  if (name.error === "no-lan") return { text: "Máy chưa nối mạng nhà (Wi-Fi/LAN) nên iPhone dùng kết nối thường (http).", retry: true };
+  if (name.error === "not-configured") return { text: "Máy chủ visubly chưa sẵn sàng cho việc này; tạm thời iPhone dùng kết nối thường (http).", retry: true };
+  if (server.error && name.state === "ready") return { text: `Không mở được cổng ${server.port || 3589} (${server.error}); iPhone dùng kết nối thường.`, retry: true };
+  const when = name.retryAt ? ` Tự thử lại lúc ${new Date(name.retryAt).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })}.` : "";
+  const why = {
+    offline: "máy chưa vào được Internet",
+    acme: "Let's Encrypt chưa cấp chứng chỉ",
+    "rate-limited": "thử quá nhiều lần, đợi một lúc",
+    full: "máy chủ visubly tạm hết chỗ",
+    "dns-failed": "máy chủ tên miền đang lỗi",
+    "bad-key": "sẽ xin tên mới cho máy này"
+  }[name.error] || name.error || "lỗi không rõ";
+  return { text: `Chưa lấy được địa chỉ an toàn (${why}); iPhone dùng kết nối thường.${when}`, retry: true };
+}
+
+function renderRemoteHttpsRow() {
+  const on = state.settings?.remoteHttps !== false;
+  const info = remoteHttpsText();
+  return `
+    <div class="setting-row">
+      <div class="setting-text">
+        <span class="setting-label">Mở trên visubly.duytheegg.xyz (HTTPS)</span>
+        <span class="setting-hint" data-remote-https>${escapeHtml(info.text)}</span>
+      </div>
+      <div class="setting-actions">
+        ${on && info.retry && state.remote.running ? btn("Thử lại", "remote-https-retry", "ghost") : ""}
+        <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Mở Remote trên visubly.duytheegg.xyz" data-action="toggle-remote-https"><span class="switch-knob"></span></button>
+      </div>
+    </div>`;
+}
+
+async function refreshRemoteHttps() {
+  if (!desktop.airplay?.httpsStatus) return;
+  try {
+    applyRemoteHttps(await desktop.airplay.httpsStatus());
+  } catch {}
+}
+
+function applyRemoteHttps(status) {
+  state.remote.https = status || null;
+  const ready = Boolean(status && status.enabled && status.server && status.server.ready);
+  const changed = ready !== state.remote.httpsReady;
+  state.remote.httpsReady = ready;
+  // The QR is on screen: it switches between the website link and the plain http link.
+  if (changed && state.remote.qrUrl && desktop.airplay?.info) {
+    desktop.airplay.info().then((info) => {
+      if (!state.remote.qrUrl || !info?.qrUrl) return;
+      state.remote.qrUrl = info.qrUrl;
+      state.remote.testUrl = info.pairingUrl || state.remote.testUrl;
+      render();
+    }).catch(() => {});
+  }
+  if (state.screen === "settings") {
+    const hint = document.querySelector("[data-remote-https]");
+    if (hint) render({ preserveScroll: true });
+  }
 }
 
 async function refreshRemoteState() {
@@ -1638,12 +1712,14 @@ function renderRemoteModal() {
     <div class="dialog-overlay">
       <section class="dialog is-narrow is-center" role="dialog" aria-modal="true" aria-labelledby="remoteTitle">
         <h2 id="remoteTitle" class="dialog-title">Remote iPhone</h2>
-        <p class="dialog-text">Quét mã QR bằng camera iPhone để xem video qua Wi-Fi. Chỉ cần quét một lần — lần sau mở lại trang (hoặc biểu tượng trên màn hình chính) là vào.</p>
+        <p class="dialog-text">${state.remote.httpsReady
+          ? "Quét mã QR bằng camera iPhone: Remote mở ngay trên visubly.duytheegg.xyz/remote, kết nối an toàn qua Wi-Fi. Vào lại trong 3 ngày không cần quét mã; bỏ không dùng 3 ngày thì quét lại."
+          : "Quét mã QR bằng camera iPhone để xem video qua Wi-Fi. Vào lại trong 3 ngày không cần quét mã; bỏ không dùng 3 ngày thì quét lại."}</p>
         ${state.remote.loading
           ? `<div class="qr-box is-loading"><span class="spinner" aria-hidden="true"></span><span>Đang bật…</span></div>`
           : `<img class="qr-box" src="${escapeAttr(state.remote.qrUrl)}" alt="Mã QR để mở Remote trên điện thoại" width="232" height="232">`}
         ${!state.remote.loading && state.remote.addresses?.length ? `<p class="dialog-note" data-remote-addresses>Không quét được? Mở Safari trên iPhone, gõ <b>${escapeHtml(state.remote.addresses[0])}</b>${state.remote.addresses.length > 1 ? ` (hoặc ${state.remote.addresses.slice(1).map(escapeHtml).join(", ")})` : ""} rồi bấm Kết nối.</p>` : ""}
-        ${!state.remote.loading && state.remote.qrUrl ? `<p class="dialog-note" data-remote-site>Muốn iPhone nhớ máy này cho lần sau? Mở <b>visubly.duytheegg.xyz/remote</b> trên iPhone, bấm Quét mã rồi quét mã trên.</p>` : ""}
+        ${!state.remote.loading && state.remote.qrUrl && !state.remote.httpsReady ? `<p class="dialog-note" data-remote-site>Muốn iPhone nhớ máy này cho lần sau? Mở <b>visubly.duytheegg.xyz/remote</b> trên iPhone, bấm Quét mã rồi quét mã trên.</p>` : ""}
         <p class="dialog-note">${state.remote.awake ? "Máy tính đang được giữ thức để phát video; màn hình vẫn có thể tắt." : "Khi phát qua Remote, máy tính được giữ thức; màn hình vẫn có thể tắt."}</p>
         <div class="dialog-actions is-center">
           ${state.remote.loading ? "" : btn("Sao chép link", "copy-remote-link", "secondary")}
@@ -2434,6 +2510,13 @@ document.addEventListener("click", async (event) => {
   if (action === "remote-allow") return respondRemotePairing(true);
   if (action === "remote-deny") return respondRemotePairing(false);
   if (action === "toggle-remote-autostart") return updateSettings({ remoteAutoStart: !(state.settings?.remoteAutoStart !== false) });
+  if (action === "toggle-remote-https") return updateSettings({ remoteHttps: !(state.settings?.remoteHttps !== false) }).then(() => refreshRemoteHttps());
+  if (action === "remote-https-retry") {
+    return desktop.airplay?.httpsRetry?.().then((status) => {
+      applyRemoteHttps(status);
+      render({ preserveScroll: true });
+    }).catch(() => {});
+  }
   if (action === "remote-revoke") {
     await desktop.airplay?.revokeDevice?.(id);
     showToast("Đã gỡ thiết bị");
@@ -3604,6 +3687,7 @@ function startRemote() {
       state.remote.qrUrl = info?.qrUrl || null;
       state.remote.testUrl = info?.pairingUrl || (info?.baseUrl ? `${info.baseUrl}/?token=${info.pairingToken}` : null);
       state.remote.running = Boolean(info?.running ?? true);
+      state.remote.httpsReady = Boolean(info?.https?.ready) && state.settings?.remoteHttps !== false;
       // Typed by hand when the QR cannot be scanned (real adapters only; no token, the PC then asks “Cho phép”).
       state.remote.addresses = Array.isArray(info?.addresses) && info?.port ? info.addresses.filter((a) => !a.virtual).slice(0, 3).map((a) => `http://${a.address}:${info.port}`) : [];
       if (Array.isArray(info?.devices)) state.remote.devices = info.devices;
@@ -5290,7 +5374,9 @@ function initAirPlayPairingBridge() {
       if (state.screen === "settings") render();
     });
   }
+  if (desktop.airplay?.onHttpsChanged) desktop.airplay.onHttpsChanged((status) => applyRemoteHttps(status));
   refreshRemoteState();
+  refreshRemoteHttps();
   if (desktop.airplay?.onPowerState) {
     desktop.airplay.onPowerState((payload) => {
       const nextAwake = Boolean(payload?.active);

@@ -51,6 +51,7 @@ jobs:
           node scripts/test-extension-page-image.mjs
           node scripts/test-lan-address.js
           node scripts/test-remote-pairing.js
+          node scripts/test-lan-https.js
           node scripts/test-video-enhance.js
           node scripts/test-upscale-presets.js
           node scripts/test-vault-crypto.js

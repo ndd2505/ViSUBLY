@@ -5033,3 +5033,6 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .au-dl .au-dl-bar { flex: 1 0 100%; }
 @media (max-width: 1100px) { .au-pop-cols { grid-template-columns: minmax(0, 1fr); } .sg-body .au-settings-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (prefers-reduced-motion: reduce) { .au-notice { transition: none; } }
+
+/* Remote iPhone: HTTPS row (status + "Thử lại" + switch) */
+.setting-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }

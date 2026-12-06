@@ -6,6 +6,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const airplayServer = require("./airplay-server");
+const { LanHttps } = require("./lan-https");
+const { lanAddresses } = require("./lan-address");
 const videoEnhance = require("./video-enhance");
 const { resolveFfmpegPath, resolveFfprobePath, resolveUpscalerPath } = require("./ffmpeg-path");
 const audioTools = require("./audio-tools");
@@ -103,6 +105,8 @@ const defaultSettings = Object.freeze({
   theme: "dark",
   // Start the iPhone Remote server with the app once at least one phone is trusted.
   remoteAutoStart: true,
+  // iPhone opens the Remote on visubly.duytheegg.xyz/remote over HTTPS (lan-https.js); off = plain http QR only.
+  remoteHttps: true,
   // Real-time GPU video super resolution when the device supports it (see video-enhance.js).
   videoEnhance: true,
   // Âm thanh: output device, profiles, listening modes, Dolby/DTS handling (audio-tools.js, renderer audio.js).
@@ -641,7 +645,7 @@ if (gotSingleInstanceLock) {
     });
     startCaptureBridge();
     if (settings.remoteAutoStart && airplayServer.hasDevices()) {
-      airplayServer.start().catch((error) => logMain("warn", `Remote auto-start failed: ${error.message}`));
+      startRemoteServer().catch((error) => logMain("warn", `Remote auto-start failed: ${error.message}`));
     }
     setTimeout(cleanupStaleEngineTemp, 15000);
 
@@ -754,6 +758,7 @@ ipcMain.handle("settings:update", async (_event, partial = {}) => {
   const result = await updateSettings(rest);
   if ("keepAwakeUntilDone" in rest) updateDownloadKeepAwake();
   if ("saveResume" in rest) airplayServer.notifyPrefs();
+  if ("remoteHttps" in rest) applyRemoteHttpsSetting();
   if ("seasonalTheme" in rest) applySeasonIcon();
   return result;
 });
@@ -1068,13 +1073,80 @@ function mergeFolderScans(scans) {
   };
 }
 
+// --- HTTPS for the iPhone Remote (name <id>.lan.visubly.duytheegg.xyz + Let's Encrypt certificate) ---
+let lanHttps = null;
+let remoteHttpsTimer = null;
+function getLanHttps() {
+  if (!lanHttps) {
+    lanHttps = new LanHttps({
+      file: path.join(runtimePaths.userData, "remote-https.json"),
+      safeStorage,
+      log: logMain,
+      getIp: async () => {
+        const list = await lanAddresses().catch(() => []);
+        return (list[0] && list[0].address) || "";
+      }
+    });
+    lanHttps.on("tls", (tls) => {
+      if (settings.remoteHttps !== false) airplayServer.setTls(tls);
+    });
+    lanHttps.on("status", () => sendToRenderer("airplay:https-changed", remoteHttpsStatus()));
+  }
+  return lanHttps;
+}
+
+function remoteHttpsStatus() {
+  return { enabled: settings.remoteHttps !== false, name: getLanHttps().status(), server: airplayServer.httpsInfo() };
+}
+
+/** Name, address and certificate check; cheap when nothing changed (no network unless the IP moved). */
+function refreshRemoteHttps(force = false) {
+  if (settings.remoteHttps === false || !airplayServer.server.listening) return Promise.resolve(null);
+  return getLanHttps().ensure({ force }).then((tls) => {
+    if (tls && settings.remoteHttps !== false) airplayServer.setTls(tls);
+    return tls;
+  });
+}
+
+async function startRemoteServer() {
+  if (settings.remoteHttps !== false) {
+    const tls = getLanHttps().cachedTls();
+    if (tls) airplayServer.setTls(tls);
+  }
+  const info = await airplayServer.start();
+  refreshRemoteHttps().catch(() => {});
+  // Every 5 min while the Remote runs: follows a new Wi-Fi address and renews the certificate in time.
+  if (!remoteHttpsTimer) {
+    remoteHttpsTimer = setInterval(() => refreshRemoteHttps().catch(() => {}), 5 * 60 * 1000);
+    if (remoteHttpsTimer.unref) remoteHttpsTimer.unref();
+  }
+  return info;
+}
+
+function applyRemoteHttpsSetting() {
+  if (settings.remoteHttps === false) airplayServer.setTls(null);
+  else refreshRemoteHttps(true).catch(() => {});
+  sendToRenderer("airplay:https-changed", remoteHttpsStatus());
+}
+
+airplayServer.on("https_changed", () => sendToRenderer("airplay:https-changed", remoteHttpsStatus()));
+ipcMain.handle("airplay:httpsStatus", () => remoteHttpsStatus());
+ipcMain.handle("airplay:httpsRetry", async () => {
+  await refreshRemoteHttps(true).catch(() => null);
+  return remoteHttpsStatus();
+});
+
 // --- AirPlay API ---
 ipcMain.handle("airplay:start", async () => {
-  return await airplayServer.start();
+  return await startRemoteServer();
 });
 
 ipcMain.handle("airplay:stop", async () => {
   airplayServer.stop();
+  if (remoteHttpsTimer) {
+    clearInterval(remoteHttpsTimer);
+    remoteHttpsTimer = null;
+  }
   stopAirplayPowerBlocker("AirPlay server stopped.");
   return { ok: true };
 });
@@ -2900,6 +2972,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   if (ignoreShortVideoChoices.has(Number(input.ignoreShortVideosSec))) next.ignoreShortVideosSec = Number(input.ignoreShortVideosSec);
   if (themeModes.has(input.theme)) next.theme = input.theme;
   if (typeof input.remoteAutoStart === "boolean") next.remoteAutoStart = input.remoteAutoStart;
+  if (typeof input.remoteHttps === "boolean") next.remoteHttps = input.remoteHttps;
   if (typeof input.videoEnhance === "boolean") next.videoEnhance = input.videoEnhance;
   next.audio = audioTools.sanitizeAudioSettings(input.audio && typeof input.audio === "object" ? input.audio : {}, next.audio);
   Object.assign(next, sanitizeVaultSettings(input, next));

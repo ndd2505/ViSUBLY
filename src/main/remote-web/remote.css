@@ -210,6 +210,7 @@ body.has-mini .stage > div { display: none !important; }
 .shackle.close { animation: shackleClose .55s cubic-bezier(.3,1.5,.5,1) both .12s; }
 .vault-open .rise { animation: rise .5s cubic-bezier(.2,.8,.2,1) both; }
 .sink { animation: sink .35s ease both; }
+.pcbtn { width: 44px; height: 44px; flex: 0 0 auto; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .lockbtn { height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14px; cursor: pointer; }
 
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }

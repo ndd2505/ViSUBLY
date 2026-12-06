@@ -1,7 +1,11 @@
 // Tests the iPhone Remote pairing: trusted devices that survive restarts, approve-on-PC,
-// one-time QR link, legacy PIN, cookie/localStorage session restore, WebSocket auth, revoke.
-// Usage: node scripts/test-remote-pairing.js   (uses port 3599 and a temp data dir)
+// one-time QR link, legacy PIN, cookie/localStorage session restore, WebSocket auth, revoke,
+// 3-day idle expiry, the website's QR claim + CORS preflight, HTTPS on the second port.
+// Usage: node scripts/test-remote-pairing.js   (uses ports 3599 + 3600 and a temp data dir)
 process.env.VISUBLY_REMOTE_PORT = process.env.VISUBLY_REMOTE_PORT || "3599";
+process.env.VISUBLY_REMOTE_HTTPS_PORT = String(Number(process.env.VISUBLY_REMOTE_PORT) + 1);
+// The HTTPS checks use a self-signed certificate made below; only this test process skips verification.
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -141,6 +145,128 @@ const wsOpen = (query, headers = {}) => new Promise((resolve) => {
   let limited = false;
   for (let i = 0; i < 8; i += 1) if ((await req("/api/request-pairing", json({ deviceName: "spam" }))).status === 429) limited = true;
   check("pairing requests are rate limited", limited);
+
+  // ---- 3-day idle expiry ----
+  {
+    const fresh = server.issueDevice("iPhone mới", "test");
+    res = await req("/?token=" + fresh.token);
+    check("cookie lives 3 days and slides on each visit", /Max-Age=259200/.test(res.headers.get("set-cookie") || ""), res.headers.get("set-cookie") || "");
+    const dev = server.devices.find((d) => d.id === fresh.device.id);
+    dev.lastSeen = Date.now() - 3 * 86400000 + 60000; // 1 minute left
+    check("used within 3 days: still trusted", (await req("/api/videos?token=" + fresh.token)).status === 200);
+    check("…and the visit restarts the 3 days", Date.now() - dev.lastSeen < 5000);
+    dev.lastSeen = Date.now() - 3 * 86400000 - 1000;
+    const changed = [];
+    server.once("devices_changed", (list) => changed.push(list));
+    check("unused for 3 days: token refused", (await req("/api/videos?token=" + fresh.token)).status === 401);
+    check("…and the phone is removed from the list", !server.devices.some((d) => d.id === fresh.device.id) && changed.length === 1);
+    const old = server.issueDevice("iPhone cũ", "test");
+    server.devices.find((d) => d.id === old.device.id).lastSeen = Date.now() - 4 * 86400000;
+    check("hasDevices / listDevices ignore idle phones", !server.hasDevices() && server.listDevices().length === 0);
+    server.saveDevices();
+    server.loadDevices();
+    check("idle phones are pruned when the list is loaded", server.devices.length === 0);
+    check("listed devices carry their expiry", (() => { const d = server.issueDevice("x", "t"); const p = server.listDevices()[0]; server.revokeAllDevices(); return Math.abs(p.expiresAt - (Date.now() + 3 * 86400000)) < 5000 && d.token; })());
+  }
+
+  // ---- website QR claim, device check, CORS preflight, framing ----
+  {
+    res = await req("/api/qr-claim", { method: "OPTIONS", headers: { Origin: "https://visubly.duytheegg.xyz", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type", "Access-Control-Request-Private-Network": "true" } });
+    check("preflight answers 204 with methods and Private Network Access", res.status === 204 && /POST/.test(res.headers.get("access-control-allow-methods") || "") && res.headers.get("access-control-allow-private-network") === "true");
+    // The rate limiter counts per IP: start clean (the spam check above filled it).
+    server.pairingAttempts.clear();
+    res = await req("/api/qr-claim", json({ token: "b".repeat(32) }));
+    check("qr-claim refuses a wrong QR token", res.status === 401);
+    res = await req("/api/qr-claim", json({ token: server.qrToken, deviceName: "iPhone 15" }));
+    const claim = await res.json();
+    check("qr-claim trades the QR token for a device token", res.status === 200 && /^[0-9a-f]{64}$/.test(claim.token) && claim.idleDays === 3 && res.headers.get("access-control-allow-origin") === "*");
+    check("…which opens the API", (await req("/api/videos?token=" + claim.token)).status === 200);
+    res = await req("/api/device-check", json({ token: claim.token }));
+    check("device-check: trusted", res.status === 200 && (await res.json()).expiresAt > Date.now());
+    check("device-check: unknown token 401", (await req("/api/device-check", json({ token: "c".repeat(64) }))).status === 401);
+    res = await req("/?token=" + claim.token);
+    check("Remote page may only be framed by the website", (res.headers.get("content-security-policy") || "") === "frame-ancestors 'self' https://visubly.duytheegg.xyz");
+    res = await req("/");
+    check("…the connect page too", /frame-ancestors/.test(res.headers.get("content-security-policy") || ""));
+    const gone = server.issueDevice("removed", "t");
+    server.revokeDevice(gone.device.id);
+    res = await req("/?token=" + claim.token, { headers: { cookie: "visubly_device=" + gone.token } });
+    html = await res.text();
+    check("the token in the address wins over a leftover cookie of a removed phone", res.status === 200 && html.includes(claim.token));
+  }
+
+  // ---- HTTPS on the second port ----
+  {
+    const forge = require("node-forge");
+    const makeCert = (cn) => {
+      const keys = forge.pki.rsa.generateKeyPair(2048);
+      const cert = forge.pki.createCertificate();
+      cert.publicKey = keys.publicKey;
+      cert.serialNumber = "0" + Date.now().toString(16);
+      cert.validity.notBefore = new Date(Date.now() - 60000);
+      cert.validity.notAfter = new Date(Date.now() + 86400000);
+      const attrs = [{ name: "commonName", value: cn }];
+      cert.setSubject(attrs);
+      cert.setIssuer(attrs);
+      cert.sign(keys.privateKey, forge.md.sha256.create());
+      return { cert: forge.pki.certificateToPem(cert), key: forge.pki.privateKeyToPem(keys.privateKey) };
+    };
+    const host = "abcdefgh23.lan.visubly.duytheegg.xyz";
+    const httpsBase = `https://127.0.0.1:${process.env.VISUBLY_REMOTE_HTTPS_PORT}`;
+    const waitHttps = async (want) => { for (let i = 0; i < 40 && server.httpsInfo().ready !== want; i += 1) await sleep(50); };
+    check("no HTTPS before a certificate", server.httpsInfo().ready === false);
+    info = await server.getServerInfo();
+    check("QR stays the http link without HTTPS", info.pairingUrl.startsWith("http://") && info.pairingUrl.includes("token=" + server.qrToken));
+    const a = makeCert(host);
+    server.setTls({ host, ...a });
+    await waitHttps(true);
+    check("setTls opens HTTPS on port + 1", server.httpsInfo().ready && server.httpsInfo().host === host);
+    const dev = server.issueDevice("iPhone https", "t");
+    res = await fetch(httpsBase + "/api/health");
+    check("HTTPS serves the same API", res.status === 200);
+    res = await fetch(httpsBase + "/?token=" + dev.token);
+    check("HTTPS serves the Remote page", res.status === 200 && (await res.text()).includes("remote.js"));
+    const wss = await new Promise((resolve) => {
+      const ws = new WebSocket(`wss://127.0.0.1:${process.env.VISUBLY_REMOTE_HTTPS_PORT}/ws?token=${dev.token}`, { rejectUnauthorized: false });
+      ws.on("message", (m) => { resolve(String(m)); ws.close(); });
+      ws.on("error", (e) => resolve("error " + e.message));
+      setTimeout(() => resolve("timeout"), 1500);
+    });
+    check("WebSocket works over wss", wss.includes("connected"), wss);
+    info = await server.getServerInfo();
+    const u = new URL(info.pairingUrl);
+    const h = new URLSearchParams(u.hash.slice(1));
+    check("QR opens visubly.duytheegg.xyz/remote with the PC id, ports and QR token after #",
+      u.origin === "https://visubly.duytheegg.xyz" && u.pathname === "/remote/" && u.search === "" && h.get("h") === "abcdefgh23" &&
+      h.get("t") === server.qrToken && h.get("sp") === process.env.VISUBLY_REMOTE_HTTPS_PORT && h.get("p") === process.env.VISUBLY_REMOTE_PORT && !!h.get("a"),
+      info.pairingUrl.replace(server.qrToken, "<t>"));
+    check("the http link is still given for the fallback", info.httpPairingUrl.startsWith("http://"));
+    const tls = require("tls");
+    const peerCn = () => new Promise((resolve) => {
+      const s = tls.connect({ host: "127.0.0.1", port: Number(process.env.VISUBLY_REMOTE_HTTPS_PORT), rejectUnauthorized: false, servername: host }, () => {
+        const cert = s.getPeerCertificate();
+        resolve(cert && cert.fingerprint256);
+        s.end();
+      });
+      s.on("error", () => resolve(""));
+    });
+    const before = await peerCn();
+    const b = makeCert(host);
+    server.setTls({ host, ...b });
+    const after = await peerCn();
+    check("a renewed certificate is served without restarting", before && after && before !== after && server.httpsInfo().ready, `${before} -> ${after}`);
+    server.setTls(null);
+    await waitHttps(false);
+    check("setTls(null) closes HTTPS", !server.httpsInfo().ready);
+    server.setTls({ host, ...b });
+    await waitHttps(true);
+    server.stop();
+    await waitHttps(false);
+    check("stopping the Remote closes HTTPS too", !server.httpsInfo().ready);
+    info = await server.start();
+    await waitHttps(true);
+    check("starting again reopens HTTPS with the kept certificate", server.httpsInfo().ready);
+  }
 
   server.stop();
   fs.rmSync(dataDir, { recursive: true, force: true });

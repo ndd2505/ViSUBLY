@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Dict } from '@/content/dict';
 import {
-  AUTO_KEY, DEFAULT_KEY, LEGACY_STORE_KEY, STORE_KEY, fallbackUrl, frameUrl, parseLink, parseManual, parseScan, pruneExpired,
+  AUTO_KEY, DEFAULT_KEY, LEGACY_STORE_KEY, NOFRAME_KEY, STORE_KEY, fallbackUrl, frameBlockMark, frameBlocked, frameUrl, parseLink, parseManual, parseScan, pruneExpired,
   relativeTime, sanitizePcs, secureOrigin, shouldAutoOpen, touchPc, untilText, upsertPc, upsertSecure,
   type SavedPc, type SecureLink,
 } from '@/lib/remote-core.mjs';
@@ -15,10 +15,13 @@ type Scan = 'off' | 'starting' | 'on';
 // Chromium's install prompt (Android); iOS Safari has none, so the page shows the Share › Add to Home Screen steps.
 type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice?: Promise<unknown> };
 // What covers the page while a PC opens: the framed Remote, or one of the states drawn in the design (5b).
+// Why the page left for another address (small line under the card, for diagnosing a phone from a screenshot).
+type Why = { code: 'timeout' | 'network' | 'status' | 'frame'; n?: number };
 type View =
   | { kind: 'connecting'; name: string }
-  | { kind: 'frame'; pc: SavedPc; src: string; origin: string }
-  | { kind: 'fallback'; name: string; url: string; addr: string; left: number }
+  | { kind: 'frame'; pc: SavedPc; src: string; origin: string; ready: boolean }
+  // secure: the PC's own HTTPS address (the frame stayed empty); otherwise its plain http address.
+  | { kind: 'fallback'; name: string; url: string; addr: string; left: number; secure?: boolean; why?: Why }
   | { kind: 'expired'; name: string }
   | { kind: 'qrUsed' }
   | { kind: 'unreachable'; name: string; retry: SavedPc | null };
@@ -28,11 +31,14 @@ const AUTO_SECONDS = 2;
 const FALLBACK_SECONDS = 2;
 const CHECK_MS = 3000; // saved PC: no HTTPS answer in 3 s → plain http
 const CLAIM_MS = 6000; // first scan: a new name and connection may take a little longer
-const READY_MS = 15000; // the framed Remote says "ready" once its script runs
+const READY_MS = 6000; // the framed Remote says "ready" once its script runs (well under a second on Wi-Fi)
+const LOADED_GRACE_MS = 2000; // the frame finished loading without "ready": an empty frame (Safari, iOS 27)
 
 const fmt = (s: string, v: Record<string, string | number>) => s.replace(/\{(\w+)\}/g, (m, k) => (k in v ? String(v[k]) : m));
 const fill = (s: string, name: string) => fmt(s, { name });
 const DEVICE_TOKEN = /^[0-9a-f]{64}$/i;
+const errWhy = (e: unknown, ms: number): Why =>
+  e && typeof e === 'object' && (e as { name?: string }).name === 'AbortError' ? { code: 'timeout', n: Math.round(ms / 1000) } : { code: 'network' };
 
 function load(): SavedPc[] {
   try {
@@ -103,6 +109,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
   const readyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameOpen = useRef(false);
   const pushed = useRef(false);
+  const frameReady = useRef(false);
   viewRef.current = view;
 
   useEffect(() => {
@@ -161,6 +168,8 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       if (d.type === 'ready') {
         if (readyTimer.current) clearTimeout(readyTimer.current);
         readyTimer.current = null;
+        frameReady.current = true;
+        setView((x) => (x && x.kind === 'frame' ? { ...x, ready: true } : x));
       } else if (d.type === 'switch') {
         closeFrame();
       } else if (d.type === 'unauthorized') {
@@ -221,11 +230,11 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
   }
 
   /** Leaves for the PC's plain http address after a short countdown (D in the design). */
-  function startFallback(name: string, url: string) {
+  function startFallback(name: string, url: string, why?: Why, secure = false) {
     let addr = url;
     try { addr = new URL(url).host; } catch { /* keep the text */ }
     let left = FALLBACK_SECONDS;
-    setView({ kind: 'fallback', name, url, addr, left });
+    setView({ kind: 'fallback', name, url, addr, left, secure, why });
     fbTimer.current = setInterval(() => {
       left -= 1;
       if (left > 0) { setView((v) => (v && v.kind === 'fallback' ? { ...v, left } : v)); return; }
@@ -236,17 +245,42 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
 
   function showFrame(pc: SavedPc) {
     if (!pc.lan || !pc.token) return;
-    setView({ kind: 'frame', pc, src: frameUrl(pc), origin: secureOrigin(pc.lan.h, pc.lan.sp) });
+    const src = frameUrl(pc);
+    // This browser already showed an empty frame this week: open the Remote's own HTTPS address straight away.
+    let blocked = false;
+    try { blocked = frameBlocked(localStorage.getItem(NOFRAME_KEY), navigator.userAgent); } catch { /* storage blocked */ }
+    if (blocked) {
+      clearTimers();
+      location.href = src;
+      return;
+    }
+    frameReady.current = false;
+    setView({ kind: 'frame', pc, src, origin: secureOrigin(pc.lan.h, pc.lan.sp), ready: false });
     frameOpen.current = true;
     try { history.pushState({ rmFrame: 1 }, ''); pushed.current = true; } catch { pushed.current = false; }
     const id = viewRun.current;
-    readyTimer.current = setTimeout(() => {
-      if (id !== viewRun.current) return;
-      // The Remote never answered inside the frame: same as no HTTPS answer.
-      closeFrame();
-      if (pc.base) startFallback(pc.name, fallbackUrl(pc));
-      else setView({ kind: 'unreachable', name: pc.name, retry: pc });
-    }, READY_MS);
+    readyTimer.current = setTimeout(() => { if (id === viewRun.current && !frameReady.current) frameFailed(pc); }, READY_MS);
+  }
+
+  /** The frame finished loading: its Remote says "ready" right away, or the frame is empty. */
+  function onFrameLoad() {
+    const v = viewRef.current;
+    if (!v || v.kind !== 'frame' || frameReady.current) return;
+    const id = viewRun.current;
+    const pc = v.pc;
+    if (readyTimer.current) clearTimeout(readyTimer.current);
+    readyTimer.current = setTimeout(() => { if (id === viewRun.current && !frameReady.current) frameFailed(pc); }, LOADED_GRACE_MS);
+  }
+
+  /**
+   * The PC answered over HTTPS (it was just checked) but its Remote never showed in the frame: Safari on iOS 27 keeps
+   * a public page from framing an address on the home network. Open that HTTPS address directly instead (no pairing
+   * again: the device token goes along), and remember it for this browser.
+   */
+  function frameFailed(pc: SavedPc) {
+    try { localStorage.setItem(NOFRAME_KEY, frameBlockMark(navigator.userAgent)); } catch { /* storage blocked */ }
+    closeFrame();
+    startFallback(pc.name, frameUrl(pc), { code: 'frame' }, true);
   }
 
   function closeFrame() {
@@ -267,7 +301,8 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     const id = ++viewRun.current;
     setView({ kind: 'connecting', name: p.name });
     let r: Answer | null = null;
-    try { r = await postJson(`${secureOrigin(p.lan.h, p.lan.sp)}/api/device-check`, { token: p.token }, CHECK_MS); } catch { r = null; }
+    let why: Why = { code: 'network' };
+    try { r = await postJson(`${secureOrigin(p.lan.h, p.lan.sp)}/api/device-check`, { token: p.token }, CHECK_MS); } catch (e) { r = null; why = errWhy(e, CHECK_MS); }
     if (id !== viewRun.current) return;
     if (r && r.status === 200 && r.data && r.data.ok) {
       const next = touchPc(load(), p.id, { expiresAt: Number(r.data.expiresAt) || undefined });
@@ -281,7 +316,8 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       setView({ kind: 'expired', name: p.name });
       return;
     }
-    if (p.base) startFallback(p.name, fallbackUrl(p));
+    if (r) why = { code: 'status', n: r.status };
+    if (p.base) startFallback(p.name, fallbackUrl(p), why);
     else setView({ kind: 'unreachable', name: p.name, retry: p });
   }
 
@@ -292,7 +328,8 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     const id = ++viewRun.current;
     setView({ kind: 'connecting', name: link.name });
     let r: Answer | null = null;
-    try { r = await postJson(`${secureOrigin(link.h, link.sp)}/api/qr-claim`, { token: link.t }, CLAIM_MS); } catch { r = null; }
+    let why: Why = { code: 'network' };
+    try { r = await postJson(`${secureOrigin(link.h, link.sp)}/api/qr-claim`, { token: link.t }, CLAIM_MS); } catch (e) { r = null; why = errWhy(e, CLAIM_MS); }
     if (id !== viewRun.current) return;
     const token = r && r.status === 200 && r.data && typeof r.data.token === 'string' ? r.data.token : '';
     if (DEVICE_TOKEN.test(token)) {
@@ -309,7 +346,8 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     if (link.a && link.p) {
       const m = parseManual(`${link.a}:${link.p}`);
       if (m.ok) remember({ ...m.pc, name: link.name });
-      startFallback(link.name, `http://${link.a}:${link.p}/?token=${link.t}&n=${encodeURIComponent(link.name)}`);
+      if (r) why = { code: 'status', n: r.status };
+      startFallback(link.name, `http://${link.a}:${link.p}/?token=${link.t}&n=${encodeURIComponent(link.name)}`, why);
       return;
     }
     setView({ kind: 'unreachable', name: link.name, retry: null });
@@ -448,6 +486,13 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     start();
   }
 
+  function whyText(w: Why) {
+    if (w.code === 'timeout') return fmt(t.whyTimeout, { s: w.n ?? 0 });
+    if (w.code === 'status') return fmt(t.whyStatus, { n: w.n ?? 0 });
+    if (w.code === 'frame') return t.whyFrame;
+    return t.whyNetwork;
+  }
+
   function renderState(v: Exclude<View, { kind: 'frame' }>) {
     if (v.kind === 'connecting') {
       return (
@@ -460,18 +505,19 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
             <h2 id="rm-state-title">{fill(t.opening, v.name)}</h2>
             <p className="rm-secure"><Lock />{t.openingSecure}</p>
           </div>
-          <button type="button" className="rm-linkbtn" onClick={closeView}>{t.cancel}</button>
+          <button type="button" className="rm-linkbtn" onClick={() => (viewRef.current && viewRef.current.kind === 'frame' ? closeFrame() : closeView())}>{t.cancel}</button>
         </>
       );
     }
     if (v.kind === 'fallback') {
       return (
         <>
-          <span className="rm-badge warn"><Wifi /></span>
+          <span className={v.secure ? 'rm-badge' : 'rm-badge warn'}>{v.secure ? <Lock size={28} /> : <Wifi />}</span>
           <div className="rm-state-text" role="status">
-            <h2 id="rm-state-title">{t.fallbackTitle}</h2>
-            <p>{fmt(t.fallbackText, { name: v.name, addr: v.addr })}</p>
+            <h2 id="rm-state-title">{v.secure ? t.directTitle : t.fallbackTitle}</h2>
+            <p>{v.secure ? fill(t.directText, v.name) : fmt(t.fallbackText, { name: v.name, addr: v.addr })}</p>
             <p className="rm-state-sub">{fmt(t.fallbackIn, { n: v.left })}</p>
+            {v.why && <p className="rm-why">{fmt(t.why, { why: whyText(v.why) })}</p>}
           </div>
           <button type="button" className="btn primary rm-open" onClick={() => { clearTimers(); location.href = v.url; }}>{t.openNow}</button>
           <button type="button" className="rm-linkbtn" onClick={closeView}>{t.stayHere}</button>
@@ -511,9 +557,18 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       {view && createPortal(
         <div className="remote rm-layer">
           {view.kind === 'frame' ? (
-            <div className="rm-framewrap">
-              <iframe className="rm-iframe" src={view.src} title={fill(t.frameTitle, view.pc.name)} allow="fullscreen; picture-in-picture; autoplay; encrypted-media" referrerPolicy="no-referrer" />
-            </div>
+            <>
+              {/* Hidden until its Remote says "ready" (an empty frame is never shown); the opening card covers it.
+                  local-network(-access): lets the frame reach the PC on the home network where a browser asks for it. */}
+              <div className={view.ready ? 'rm-framewrap' : 'rm-framewrap rm-wait'}>
+                <iframe className="rm-iframe" src={view.src} title={fill(t.frameTitle, view.pc.name)} allow="fullscreen; picture-in-picture; autoplay; encrypted-media; local-network-access; local-network" referrerPolicy="no-referrer" onLoad={onFrameLoad} />
+              </div>
+              {!view.ready && (
+                <div className="rm-state rm-over" role="dialog" aria-modal="true" aria-labelledby="rm-state-title">
+                  <div className="rm-state-card">{renderState({ kind: 'connecting', name: view.pc.name })}</div>
+                </div>
+              )}
+            </>
           ) : (
             <div className="rm-state" role="dialog" aria-modal="true" aria-labelledby="rm-state-title">
               <div className="rm-state-card">{renderState(view)}</div>

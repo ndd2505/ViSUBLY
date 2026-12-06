@@ -170,3 +170,16 @@ test('3 days without use: the HTTPS PC is forgotten; opening it restarts the 3 d
   const left = pruneExpired(list, t2.getTime() + IDLE_MS);
   assert.deepEqual(left.map((p) => p.id), ['10.0.0.5:3588'], 'plain http rows never expire here');
 });
+
+test('a browser that showed an empty frame opens the Remote directly for a week (same user agent only)', async () => {
+  const { frameBlocked, frameBlockMark, NOFRAME_MS } = await import('../lib/remote-core.mjs');
+  const safari = 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) Version/27.2 Mobile/15E148 Safari/604.1';
+  const t0 = 1_800_000_000_000;
+  const mark = frameBlockMark(safari, t0);
+  assert.equal(frameBlocked(mark, safari, t0 + 1000), true);
+  assert.equal(frameBlocked(mark, safari, t0 + NOFRAME_MS - 1), true, 'still within the week');
+  assert.equal(frameBlocked(mark, safari, t0 + NOFRAME_MS), false, 'a week later the frame is tried again');
+  assert.equal(frameBlocked(mark, safari.replace('27_2_1', '27_3'), t0 + 1000), false, 'a browser update tries again');
+  assert.equal(frameBlocked(mark, safari, t0 - 1000), false, 'clock moved back: try again');
+  for (const bad of [null, '', 'x', '{}', '{"ua":1,"at":"y"}', 'null']) assert.equal(frameBlocked(bad, safari, t0), false);
+});

@@ -48,7 +48,11 @@
 html.rm-locked, html.rm-locked body { overflow: hidden; }
 .remote .rm-secure { display: inline-flex; align-items: center; gap: 6px; color: var(--ok); font-weight: 600; }
 .remote .rm-framewrap { position: fixed; inset: 0; z-index: 1000; box-sizing: border-box; background: #0e0c12; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
-.remote .rm-iframe { display: block; width: 100%; height: 100%; border: 0; background: #0e0c12; }
+/* width 1px + min-width 100%: iOS otherwise widens a frame to its content. */
+.remote .rm-iframe { display: block; width: 1px; min-width: 100%; height: 100%; border: 0; background: #0e0c12; }
+.remote .rm-framewrap.rm-wait { opacity: 0; pointer-events: none; }
+.remote .rm-state.rm-over { z-index: 1001; }
+.remote .rm-state .rm-why { color: var(--muted); font-size: 12px; opacity: .8; }
 .remote .rm-state { position: fixed; inset: 0; z-index: 999; display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: calc(24px + env(safe-area-inset-top, 0px)) 24px calc(24px + env(safe-area-inset-bottom, 0px)); background: var(--bg); overflow-y: auto; }
 .remote .rm-state-card { width: min(420px, 100%); display: grid; justify-items: center; gap: 18px; text-align: center; }
 .remote .rm-state-text { display: grid; gap: 8px; }

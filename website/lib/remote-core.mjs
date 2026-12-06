@@ -181,6 +181,26 @@ export function untilText(ms, lang) {
   return vi ? `${d} ngày` : `${d} day${d === 1 ? '' : 's'}`;
 }
 
+/**
+ * Safari (iOS 27) does not show a PC's Remote inside this page's frame: it blocks a public page from framing an
+ * address on the home network, while it still lets the page reach the PC's API. When the frame stays empty, the page
+ * opens the Remote's HTTPS address directly and remembers it for this browser (same user agent) for a week, so the
+ * next opening skips the wait. A browser update (new user agent) or a week later tries the frame again.
+ */
+export const NOFRAME_KEY = 'visubly.remote.noframe.v1';
+export const NOFRAME_MS = 7 * 24 * 60 * 60 * 1000;
+export const frameBlockMark = (ua, now = Date.now()) => JSON.stringify({ ua: String(ua || ''), at: now });
+export function frameBlocked(raw, ua, now = Date.now()) {
+  try {
+    const v = JSON.parse(raw || 'null');
+    if (!v || typeof v.at !== 'number' || v.ua !== String(ua || '')) return false;
+    const age = now - v.at;
+    return age >= 0 && age < NOFRAME_MS;
+  } catch {
+    return false;
+  }
+}
+
 /** The PC opened straight from the Home Screen icon ("Mở thẳng máy này"). */
 export const DEFAULT_KEY = 'visubly.remote.default.v1';
 /** When the page last opened that PC by itself: a second launch within AUTO_GAP_MS shows the list instead (PC off). */

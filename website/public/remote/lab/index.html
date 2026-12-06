@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<title>ViSUBLY · Thử kết nối Remote</title>
+<style>
+  body { margin: 0; padding: calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)); background: #0e0c12; color: #f2efe9; font: 15px/1.45 -apple-system, system-ui, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: #a29dab; font-size: 13px; }
+  ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  li { display: grid; grid-template-columns: 24px 1fr; gap: 8px; padding: 10px 12px; border-radius: 12px; background: #19161f; border: 1px solid #2a2631; }
+  li b { font-weight: 600; }
+  li small { display: block; color: #a29dab; font-size: 12px; word-break: break-word; }
+  .ok { color: #c9f26b; } .bad { color: #ff8a7a; } .wait { color: #a29dab; }
+  video { width: 100%; max-height: 180px; margin-top: 12px; background: #000; border-radius: 10px; }
+  button { margin-top: 12px; height: 44px; padding: 0 16px; border-radius: 12px; border: 0; background: #d9f86b; color: #14120f; font: 600 15px -apple-system, system-ui, sans-serif; }
+  code { font-size: 11px; color: #7d7887; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Thử kết nối Remote</h1>
+<p>Trang kiểm tra trình duyệt này có cho visubly.duytheegg.xyz lấy dữ liệu, ảnh, WebSocket và video từ máy tính trong mạng nhà không. Không gửi gì ra ngoài. Chụp màn hình kết quả gửi lại là được.</p>
+<ol id="out"></ol>
+<video id="v" playsinline muted controls></video>
+<button type="button" id="again">Thử lại</button>
+<p style="margin-top:12px"><code id="ua"></code></p>
+<script>
+(function () {
+  'use strict';
+  var out = document.getElementById('out');
+  document.getElementById('ua').textContent = navigator.userAgent;
+  document.getElementById('again').onclick = function () { location.reload(); };
+  function row(name) {
+    var li = document.createElement('li');
+    li.innerHTML = '<span class="wait">…</span><div><b></b><small>đang thử</small></div>';
+    li.querySelector('b').textContent = name;
+    out.appendChild(li);
+    var t0 = performance.now();
+    return function (ok, detail) {
+      var ms = Math.round(performance.now() - t0);
+      var mark = li.querySelector('span');
+      mark.className = ok === null ? 'wait' : ok ? 'ok' : 'bad';
+      mark.textContent = ok === null ? '–' : ok ? '✓' : '✗';
+      li.querySelector('small').textContent = (detail || '') + (ok === null ? '' : ' · ' + ms + ' ms');
+    };
+  }
+  function timeout(ms, label) { return new Promise(function (_, rej) { setTimeout(function () { rej(new Error(label || ('hết ' + ms / 1000 + ' giây'))); }, ms); }); }
+  function race(p, ms) { return Promise.race([p, timeout(ms)]); }
+  var pcs = [];
+  try { pcs = JSON.parse(localStorage.getItem('visubly.remote.pcs.v2') || '[]'); } catch (e) {}
+  var want = new URLSearchParams(location.search).get('pc');
+  var pc = pcs.filter(function (p) { return p && p.lan && p.token && (!want || p.id === want); })[0];
+  if (!pc) {
+    var r0 = row('Máy đã lưu');
+    r0(false, 'Chưa có máy nào kết nối an toàn trong trình duyệt này. Mở visubly.duytheegg.xyz/remote, quét mã QR trên máy tính rồi quay lại trang này.');
+    return;
+  }
+  var origin = 'https://' + pc.lan.h + '.lan.visubly.duytheegg.xyz:' + pc.lan.sp;
+  var tok = encodeURIComponent(pc.token);
+  var abs = function (u) { return /^https?:/.test(u) ? u : origin + u; };
+  row('Máy: ' + (pc.name || pc.id))(true, origin.replace(/^https:\/\//, ''));
+
+  function post(path, body) {
+    return fetch(origin + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store', credentials: 'omit' });
+  }
+  function testImg(url, cors) {
+    return new Promise(function (res, rej) {
+      var im = new Image();
+      if (cors) im.crossOrigin = 'anonymous';
+      im.onload = function () { res(im.naturalWidth + '×' + im.naturalHeight); };
+      im.onerror = function () { rej(new Error('không tải được')); };
+      im.src = url;
+    });
+  }
+  function testVideo(url, cors) {
+    return new Promise(function (res, rej) {
+      var v = document.getElementById('v');
+      v.removeAttribute('src');
+      if (cors) v.crossOrigin = 'anonymous'; else v.removeAttribute('crossorigin');
+      var done = false;
+      v.onloadedmetadata = function () {
+        var d = Math.round(v.duration || 0);
+        v.play().then(function () {
+          setTimeout(function () { if (!done) { done = true; res('đọc được, dài ' + d + ' giây, phát tới ' + v.currentTime.toFixed(1) + ' giây'); v.pause(); } }, 1500);
+        }).catch(function (e) { if (!done) { done = true; res('đọc được (' + d + ' giây), tự phát bị chặn: ' + e.name); } });
+      };
+      v.onerror = function () { if (!done) { done = true; rej(new Error('lỗi video ' + (v.error ? v.error.code + ' ' + (v.error.message || '') : ''))); } };
+      v.src = url;
+      v.load();
+    });
+  }
+
+  (async function () {
+    var r = row('1. Gọi dữ liệu (fetch, kiểm tra máy)');
+    try {
+      var a = await race(post('/api/device-check', { token: pc.token }), 6000);
+      var j = null; try { j = await a.json(); } catch (e) {}
+      r(a.status === 200 && j && j.ok, 'HTTP ' + a.status + (a.status === 401 ? ' (máy đã quên iPhone này: quét mã lại)' : ''));
+    } catch (e) { r(false, e.message); }
+
+    var list = [];
+    r = row('2. Danh sách video (fetch)');
+    try {
+      var b = await race(fetch(origin + '/api/videos?token=' + tok, { cache: 'no-store', credentials: 'omit' }), 6000);
+      list = (await b.json()) || [];
+      r(b.ok, 'HTTP ' + b.status + ', ' + list.length + ' video trong thư mục đang mở trên PC');
+    } catch (e) { r(false, e.message); }
+    var vault = [];
+    try {
+      var vr = await race(fetch(origin + '/api/vault?token=' + tok, { cache: 'no-store', credentials: 'omit' }), 6000);
+      var vj = await vr.json();
+      vault = (vj && vj.items) || [];
+    } catch (e) {}
+
+    var lib = list[0];
+    var thumb = lib ? origin + '/api/thumb/' + tok + '/' + encodeURIComponent(lib.id) : (vault[0] && vault[0].thumbUrl ? abs(vault[0].thumbUrl) : '');
+    r = row('3. Ảnh thu nhỏ (thẻ img)');
+    if (!thumb) r(null, 'bỏ qua: PC chưa mở thư mục video nào');
+    else { try { r(true, await race(testImg(thumb, false), 8000)); } catch (e) { r(false, e.message); } }
+    r = row('4. Ảnh thu nhỏ (img crossorigin)');
+    if (!thumb) r(null, 'bỏ qua');
+    else { try { r(true, await race(testImg(thumb, true), 8000)); } catch (e) { r(false, e.message); } }
+
+    r = row('5. WebSocket (wss)');
+    try {
+      var msg = await race(new Promise(function (res, rej) {
+        var ws = new WebSocket('wss://' + pc.lan.h + '.lan.visubly.duytheegg.xyz:' + pc.lan.sp + '/ws?token=' + tok);
+        var opened = false;
+        ws.onopen = function () { opened = true; setTimeout(function () { res('mở được'); ws.close(); }, 600); };
+        ws.onclose = function (ev) { if (!opened) rej(new Error('đóng ngay, mã ' + ev.code)); };
+        ws.onerror = function () { if (!opened) rej(new Error('lỗi kết nối')); };
+      }), 8000);
+      r(true, msg);
+    } catch (e) { r(false, e.message); }
+
+    var src = '';
+    if (lib) {
+      var ext = String(lib.name || '').split('.').pop().toLowerCase();
+      src = ['mp4', 'mov', 'm4v'].indexOf(ext) >= 0 ? origin + '/api/video/' + encodeURIComponent(lib.id) + '?token=' + tok : origin + '/api/hls/' + tok + '/' + encodeURIComponent(lib.id) + '/playlist.m3u8';
+    } else if (vault[0]) {
+      var it = vault[0];
+      src = abs(it.directUrl || it.hlsUrl || it.txUrl);
+    }
+    r = row('6. Phát video (thẻ video, crossorigin)');
+    if (!src) r(null, 'bỏ qua: PC chưa mở thư mục video nào (hoặc Kho riêng đang khoá)');
+    else { try { r(true, await race(testVideo(src, true), 15000)); } catch (e) { r(false, e.message); } }
+    r = row('7. Phát video (không crossorigin)');
+    if (!src) r(null, 'bỏ qua');
+    else { try { r(true, await race(testVideo(src, false), 15000)); } catch (e) { r(false, e.message); } }
+
+    r = row('8. Tải mã Remote (fetch remote.js)');
+    try {
+      var c = await race(fetch(origin + '/remote.js', { cache: 'no-store', credentials: 'omit' }), 6000);
+      var txt = await c.text();
+      r(c.ok && txt.length > 1000, 'HTTP ' + c.status + ', ' + Math.round(txt.length / 1024) + ' KB');
+    } catch (e) { r(false, e.message); }
+    row('Xong')(true, 'Chụp màn hình gửi lại nhé');
+  })();
+})();
+</script>
+</body>
+</html>

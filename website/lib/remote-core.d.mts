@@ -3,6 +3,10 @@ export const LEGACY_STORE_KEY: string;
 export const MAX_PCS: number;
 export const LAN_SUFFIX: string;
 export const IDLE_MS: number;
+export const NOFRAME_KEY: string;
+export const NOFRAME_MS: number;
+export function frameBlockMark(ua: string, now?: number): string;
+export function frameBlocked(raw: string | null, ua: string, now?: number): boolean;
 /** lan + token: reached over HTTPS inside the page; base: plain http address (may be '' for an HTTPS PC). */
 export type SavedPc = { id: string; name: string; base: string; lastUsed: string; lan?: { h: string; sp: string }; token?: string; expiresAt?: number };
 export type ParsedPc = { id: string; name: string; base: string; host: string; port: string };

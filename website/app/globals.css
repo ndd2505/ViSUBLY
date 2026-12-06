@@ -106,7 +106,7 @@ main, .solid { position: relative; z-index: 3; }
 .wm-i { position: relative; display: inline-block; }
 .wm-dot { position: absolute; left: 50%; top: -0.1em; width: 0.27em; height: 0.35em; transform: translateX(-50%); border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; background: radial-gradient(circle at 34% 28%, #F3D58E, #E2B04A 42%, #8F6B25); }
 .season-xmas .wm-dot { background: linear-gradient(#C8372D 0 62%, #FFFFFF 62% 100%); }
-.season-lunar .wm-dot { background: radial-gradient(circle at 34% 28%, #FF8A70, #D0201A 48%, #7E0D0B); }
+.season-lunar .wm-dot { background: linear-gradient(90deg, transparent 40%, #EAD7A2 40% 60%, transparent 60%), linear-gradient(180deg, transparent 52%, #EAD7A2 52% 66%, transparent 66%), radial-gradient(circle at 34% 30%, #7BC062, #2F7A32 50%, #143F1B); }
 .season-newyear .wm-dot::after { content: ""; position: absolute; left: 115%; top: -55%; width: 0.4em; height: 0.4em; background: #D7FF61; clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%); }
 .nav { display: flex; gap: 24px; margin-left: auto; font-size: 15px; }
 .nav a { color: var(--muted); text-decoration: none; }

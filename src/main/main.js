@@ -8,6 +8,7 @@ const { pathToFileURL } = require("node:url");
 const airplayServer = require("./airplay-server");
 const videoEnhance = require("./video-enhance");
 const { resolveFfmpegPath, resolveFfprobePath, resolveUpscalerPath } = require("./ffmpeg-path");
+const audioTools = require("./audio-tools");
 const { setupUpscale } = require("./upscale-ipc");
 const { setupVault, SCHEME: VAULT_SCHEME, SCHEME_PRIVILEGES: VAULT_SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings } = require("./vault-ipc");
 const { isVaultFolderSync } = require("./vault-store");
@@ -104,6 +105,8 @@ const defaultSettings = Object.freeze({
   remoteAutoStart: true,
   // Real-time GPU video super resolution when the device supports it (see video-enhance.js).
   videoEnhance: true,
+  // Âm thanh: output device, profiles, listening modes, Dolby/DTS handling (audio-tools.js, renderer audio.js).
+  audio: audioTools.AUDIO_DEFAULTS,
   // Vault / "Kho riêng" (vault-ipc.js). vaultDir and vaultKnownDirs change only through vault:setFolder.
   ...VAULT_SETTING_DEFAULTS
 });
@@ -682,6 +685,55 @@ app.on("before-quit", () => {
 
 // --- Settings & app info API ---
 ipcMain.handle("settings:get", () => ({ ...settings }));
+
+// ---- Âm thanh (audio-tools.js) ----
+async function existingFile(filePath) {
+  const file = typeof filePath === "string" ? filePath : "";
+  if (!file || !path.isAbsolute(file)) throw new Error("Đường dẫn không hợp lệ.");
+  const st = await fs.promises.stat(file);
+  if (!st.isFile()) throw new Error("Không phải file.");
+  return file;
+}
+ipcMain.handle("audio:probe", async (_event, filePath) => {
+  try {
+    return { ok: true, ...(await audioTools.probeAudio(resolveFfprobePath(), await existingFile(filePath))) };
+  } catch (error) {
+    return { ok: false, error: { message: error.message } };
+  }
+});
+ipcMain.handle("audio:loudness", async (_event, filePath) => {
+  try {
+    if (!loudnessCache) loudnessCache = new audioTools.LoudnessCache(path.join(runtimeRoot, "audio-loudness.json"));
+    return { ok: true, lufs: await loudnessCache.get(ffmpegPath, await existingFile(filePath)) };
+  } catch (error) {
+    return { ok: false, error: { message: error.message } };
+  }
+});
+ipcMain.handle("audio:addTrack", async (_event, payload = {}) => {
+  try {
+    const downloadId = String(payload.downloadId || "");
+    const item = downloadId ? downloadQueue.items.find((entry) => entry.id === downloadId && entry.status === "done" && !entry.toVault) : null;
+    if (downloadId && !item) throw new Error("Không còn thấy video này trong Tải xuống.");
+    if (item) return await fixDownloadAudio(item);
+    return await runAudioFix(await existingFile(payload.path));
+  } catch (error) {
+    return { ok: false, error: { message: error.message } };
+  }
+});
+ipcMain.handle("audio:cancelTrack", (_event, payload = {}) => {
+  const downloadId = String(payload.downloadId || "");
+  const item = downloadId ? downloadQueue.items.find((entry) => entry.id === downloadId) : null;
+  const file = item ? item.output : String(payload.path || "");
+  return { ok: Boolean(file) && cancelAudioFix(file) };
+});
+ipcMain.handle("audio:openMixer", async () => {
+  try {
+    await shell.openExternal("ms-settings:apps-volume");
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: { message: error.message } };
+  }
+});
 
 // Read synchronously by the preload so the first paint already uses the right theme.
 ipcMain.on("app:bootInfoSync", (event) => {
@@ -1708,6 +1760,103 @@ function removeFileWithRetry(target, attempt = 0) {
   });
 }
 
+function normalizeAudioFix(raw) {
+  if (!raw || typeof raw !== "object" || !raw.state) return null;
+  // A fix that was running when the app closed did not finish: the file is untouched, offer it again.
+  const state = raw.state === "running" || raw.state === "checking" ? "needed" : String(raw.state);
+  return { state, label: String(raw.label || "").slice(0, 80), percent: state === "done" ? 100 : 0, etaSec: null, error: String(raw.error || "").slice(0, 300), auto: Boolean(raw.auto) };
+}
+
+// ---- "Thêm bản tiếng": AAC track for Dolby / DTS sound (audio-tools.js); one file at a time ----
+const audioFixJobs = new Map(); // resolved path (lower case) -> { child, cancelled, promise }
+let audioFixChain = Promise.resolve();
+let loudnessCache = null;
+
+function audioFixKey(file) { return path.resolve(file).toLowerCase(); }
+
+function runAudioFix(file, { onProgress } = {}) {
+  const key = audioFixKey(file);
+  if (audioFixJobs.has(key)) return audioFixJobs.get(key).promise;
+  const job = { child: null, cancelled: false };
+  job.promise = (audioFixChain = audioFixChain.catch(() => {}).then(async () => {
+    if (job.cancelled) return { ok: false, cancelled: true };
+    sendToRenderer("audio:fixProgress", { path: file, state: "running", percent: 0, etaSec: null });
+    try {
+      const r = await audioTools.addAacTrack({
+        ffmpeg: ffmpegPath, ffprobe: resolveFfprobePath(), input: file,
+        register: (child) => { job.child = child; if (job.cancelled) { try { child.kill(); } catch {} } },
+        onProgress: (p) => { sendToRenderer("audio:fixProgress", { path: file, state: "running", ...p }); if (onProgress) onProgress(p); }
+      });
+      const out = job.cancelled ? { ok: false, cancelled: true } : r;
+      sendToRenderer("audio:fixProgress", { path: file, state: out.ok ? "done" : out.cancelled ? "cancelled" : "failed", percent: out.ok ? 100 : 0, newPath: out.path || file });
+      return out;
+    } catch (error) {
+      sendToRenderer("audio:fixProgress", { path: file, state: "failed", error: error.message });
+      throw error;
+    } finally {
+      audioFixJobs.delete(key);
+    }
+  }));
+  audioFixJobs.set(key, job);
+  return job.promise;
+}
+
+function cancelAudioFix(file) {
+  const job = audioFixJobs.get(audioFixKey(file));
+  if (!job) return false;
+  job.cancelled = true;
+  if (job.child) { try { job.child.kill(); } catch {} }
+  return true;
+}
+
+/** After a normal download: check its sound; Dolby/DTS -> add the AAC track if the box was on, else offer it. */
+async function checkDownloadAudio(item) {
+  if (!item.output || item.toVault || item.kind === "record" || !resolveFfprobePath() || !ffmpegPath) return;
+  if (!/\.(mp4|m4v|mov|mkv|webm|ts|m2ts)$/i.test(item.output)) return;
+  let info;
+  try {
+    info = await audioTools.probeAudio(resolveFfprobePath(), item.output);
+  } catch (error) {
+    logMain("warn", `Audio check failed for ${item.output}: ${error.message}`);
+    return;
+  }
+  if (!info.needsFix) return;
+  const want = item.addAudio === null ? settings.audio.autoAdd !== false : item.addAudio;
+  item.audioFix = { state: want ? "running" : "needed", label: info.main.family, percent: 0, etaSec: null, error: "", auto: want };
+  item.updatedAt = new Date().toISOString();
+  persistAndBroadcastDownloadState({ immediate: true });
+  if (want) fixDownloadAudio(item);
+}
+
+async function fixDownloadAudio(item) {
+  if (!item.output) return { ok: false };
+  item.audioFix = { ...(item.audioFix || {}), state: "running", percent: 0, etaSec: null, error: "" };
+  persistAndBroadcastDownloadState({ immediate: true });
+  let lastPush = 0;
+  try {
+    const r = await runAudioFix(item.output, {
+      onProgress: (p) => {
+        item.audioFix = { ...item.audioFix, percent: p.percent, etaSec: p.etaSec };
+        if (Date.now() - lastPush > 900) { lastPush = Date.now(); persistAndBroadcastDownloadState({ deferred: true }); }
+      }
+    });
+    if (r.ok) {
+      if (r.path && r.path !== item.output) item.output = r.path;
+      item.audioFix = { ...item.audioFix, state: "done", percent: 100, etaSec: null };
+      try { item.fileSize = fs.statSync(item.output).size; } catch {}
+      appendDownloadLog(item, `Added an AAC track (${r.added ? r.added.from : "audio"} kept).`);
+    } else {
+      item.audioFix = { ...item.audioFix, state: r.cancelled ? "needed" : "failed", percent: 0, etaSec: null };
+    }
+  } catch (error) {
+    item.audioFix = { ...item.audioFix, state: "failed", percent: 0, etaSec: null, error: error.message };
+    appendDownloadLog(item, `Adding an AAC track failed: ${error.message}`);
+  }
+  item.updatedAt = new Date().toISOString();
+  persistAndBroadcastDownloadState({ immediate: true });
+  return { ok: item.audioFix.state === "done" };
+}
+
 function finishDownloadSuccess(item, { afterCover = false } = {}) {
   if (afterCover && (!downloadQueue.items.some((entry) => entry.id === item.id) || item.status !== "muxing" || item.cancelRequested)) {
     // Cancelled or removed during the cover step: same as a cancel while muxing, the file this app made goes.
@@ -1721,6 +1870,7 @@ function finishDownloadSuccess(item, { afterCover = false } = {}) {
   else {
     notifyDownloadFinished(item, true);
     if (item.replaces) finishReplacing(item);
+    checkDownloadAudio(item).catch((error) => logMain("warn", `Audio check: ${error.message}`));
   }
   if (afterCover) {
     item.updatedAt = new Date().toISOString();
@@ -2300,6 +2450,9 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     replaces: raw.replaces && typeof raw.replaces === "object" && raw.replaces.kind ? { kind: String(raw.replaces.kind), id: String(raw.replaces.id || ""), name: String(raw.replaces.name || ""), height: Number(raw.replaces.height) || 0 } : null,
     replacedBy: String(raw.replacedBy || ""),
     fileSize: Number(raw.fileSize || 0) || 0,
+    // "Thêm bản tiếng" (AAC track for Dolby/DTS sound): addAudio = the dialog's box; audioFix = what happened after.
+    addAudio: typeof raw.addAudio === "boolean" ? raw.addAudio : null,
+    audioFix: normalizeAudioFix(raw.audioFix),
     finishedAt: raw.finishedAt || "",
     createdAt: raw.createdAt || now,
     updatedAt: raw.updatedAt || now
@@ -2748,6 +2901,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   if (themeModes.has(input.theme)) next.theme = input.theme;
   if (typeof input.remoteAutoStart === "boolean") next.remoteAutoStart = input.remoteAutoStart;
   if (typeof input.videoEnhance === "boolean") next.videoEnhance = input.videoEnhance;
+  next.audio = audioTools.sanitizeAudioSettings(input.audio && typeof input.audio === "object" ? input.audio : {}, next.audio);
   Object.assign(next, sanitizeVaultSettings(input, next));
   return next;
 }
@@ -3019,6 +3173,9 @@ async function runProbe({ url, type, headers }) {
           resolution: String(variant.resolution || ""),
           bandwidth
         };
+        // Dolby / DTS sound the player cannot decode (HLS CODECS): the download dialog offers an AAC track.
+        const audio = audioTools.hlsUnplayableAudio(variant.codecs);
+        if (audio) out.audio = audio;
         if (bandwidth && durationSec) out.estBytes = Math.round((bandwidth * durationSec) / 8);
         return out;
       })
@@ -3301,6 +3458,7 @@ async function confirmCapture(payload = {}) {
   if (toVault !== Boolean(settings.downloadToVault) || coverChoice.coverOnDownload !== undefined) {
     updateSettings({ downloadToVault: toVault, ...coverChoice }).catch((error) => logMain("warn", `Could not save the vault switch: ${error.message}`));
   }
+  if (!toVault && typeof payload.addAudio === "boolean") item.addAudio = payload.addAudio;
   item.pageUrl = capture.pageUrl || "";
   item.pageImage = capture.pageImage || "";
   item.host = capture.host || item.host;

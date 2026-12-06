@@ -63,6 +63,15 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
   readSubtitleText: (filePath) => ipcRenderer.invoke("file:readSubtitleText", filePath),
   checkFiles: (paths) => ipcRenderer.invoke("file:exists", paths),
   openInSystemPlayer: (filePath) => ipcRenderer.invoke("media:openInSystemPlayer", filePath),
+  // Âm thanh (audio-tools.js): sound type of a file, loudness, "Thêm bản tiếng" (AAC track), Windows volume mixer.
+  audio: {
+    probe: (filePath) => ipcRenderer.invoke("audio:probe", filePath),
+    loudness: (filePath) => ipcRenderer.invoke("audio:loudness", filePath),
+    addTrack: (payload) => ipcRenderer.invoke("audio:addTrack", payload || {}),
+    cancelTrack: (payload) => ipcRenderer.invoke("audio:cancelTrack", payload || {}),
+    openMixer: () => ipcRenderer.invoke("audio:openMixer"),
+    onFixProgress: subscribe("audio:fixProgress")
+  },
   toFileUrl: (filePath) => ipcRenderer.invoke("media:toFileUrl", filePath),
   scanVideoFolder: (folderPath, options) => ipcRenderer.invoke("media:scanVideoFolder", folderPath, options),
   scanVideoFolders: (folderPaths) => ipcRenderer.invoke("media:scanVideoFolders", folderPaths),
@@ -185,6 +194,8 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     pauseJobs: () => ipcRenderer.invoke("vault:pauseJobs"),
     resumeJobs: () => ipcRenderer.invoke("vault:resumeJobs"),
     setPlayback: (active) => ipcRenderer.invoke("vault:setPlayback", { active }),
+    // "Đang chờ mã hoá": the player holds a staging copy (job id) or lets it go ("").
+    holdStaging: (jobId) => ipcRenderer.invoke("vault:holdStaging", { jobId: jobId || "" }),
     touch: () => ipcRenderer.invoke("vault:touch"),
     onState: subscribe("vault:state"),
     onJobs: subscribe("vault:jobs"),

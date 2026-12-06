@@ -82,6 +82,10 @@ function sanitizeVaultSettings(input, base) {
   next.vaultParallel = input.vaultParallel === 1 || input.vaultParallel === 2 || input.vaultParallel === null
     ? input.vaultParallel
     : base.vaultParallel === 1 || base.vaultParallel === 2 ? base.vaultParallel : null;
+  // Staging copies (.incoming) still to delete once nothing plays them (sweepStagingLeftovers).
+  next.vaultStagingLeftovers = Array.isArray(input.vaultStagingLeftovers)
+    ? [...new Set(input.vaultStagingLeftovers.filter((p) => typeof p === "string" && path.isAbsolute(p) && /[\\/]\.incoming[\\/][^\\/]+$/i.test(p)).map((p) => path.normalize(p)))].slice(0, 200)
+    : base.vaultStagingLeftovers || [];
   return next;
 }
 
@@ -123,7 +127,8 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   downloadToVault: false,
   // Measured encode speed per encoder / profile / height (sanitizeEncodeStats): calibrates the queue's estimate.
   vaultEncodeStats: {},
-  vaultParallel: null
+  vaultParallel: null,
+  vaultStagingLeftovers: []
 });
 
 function setupVault(ctx) {
@@ -197,6 +202,8 @@ function setupVault(ctx) {
     probe: (file) => probeMedia(file),
     makeThumb: (file, info) => makeThumbnail(file, info),
     trash: (file) => shell.trashItem(file),
+    keepStaging: (file) => Boolean(heldStaging && store.samePath(heldStaging, file)),
+    onStagingLeft: (file) => { addStagingLeftover(file).catch(() => {}); },
     freeSpace: store.freeSpace,
     previewSettings: () => ({ enabled: settings().vaultPreview !== false, sec: settings().vaultPreviewSec || 15 }),
     previewSource: (id) => previewSource(id),
@@ -502,6 +509,7 @@ function setupVault(ctx) {
     rotateMediaKey();
     if (vault.hasLock && !vault.isLocked) session.unlocked();
     else session.locked();
+    sweepStagingLeftovers().catch(() => {});
   }
 
   function rememberKnown(dir, keep = true) {
@@ -680,6 +688,8 @@ function setupVault(ctx) {
     rotateMediaKey();
     session.locked();
     jobs.onLocked();
+    heldStaging = "";
+    sweepStagingLeftovers().catch(() => {});
     send("vault:locked", { reason, background: hold });
     broadcast();
     if (hold) {
@@ -950,6 +960,73 @@ function setupVault(ctx) {
     return playbackViews.get(key);
   }
 
+  // ---- staging copies (downloads into the vault, <vault>/.incoming) ---------------------------------------
+  // "Đang chờ mã hoá": the renderer plays a staging copy through visubly-vault://staging/<job id> while its
+  // import job waits or runs. Node opens files with FILE_SHARE_DELETE, so playing never blocks the job. The copy
+  // being watched (heldStaging) is not deleted at the commit: it is recorded in settings.vaultStagingLeftovers
+  // and deleted when the player lets it go, when the vault locks, or on the next start. Copies that could not be
+  // deleted for another reason (antivirus, open elsewhere) go through the same list.
+  let heldStaging = "";
+
+  function stagingJob(id) {
+    const job = jobs.list().find((j) => j.id === id);
+    if (!job || job.type !== "import" || !job.options || !job.options.discardSource || !job.source) return null;
+    if (!vault || !store.isInside(job.source.path, path.join(vault.dir, store.INCOMING_DIR))) return null;
+    return job;
+  }
+
+  async function addStagingLeftover(file) {
+    const list = settings().vaultStagingLeftovers || [];
+    if (list.some((p) => store.samePath(p, file))) return;
+    await ctx.saveSettings({ vaultStagingLeftovers: [...list, file] });
+  }
+
+  /** Deletes the leftover staging copies that nothing holds any more. */
+  async function sweepStagingLeftovers() {
+    const list = settings().vaultStagingLeftovers || [];
+    if (!list.length) return;
+    const keep = [];
+    for (const file of list) {
+      if (heldStaging && store.samePath(heldStaging, file)) { keep.push(file); continue; }
+      // Only inside a .incoming folder: the list is never a way to delete anything else.
+      if (!/[\\/]\.incoming[\\/][^\\/]+$/i.test(file)) continue;
+      try {
+        await fs.promises.rm(file, { force: true });
+      } catch (error) {
+        keep.push(file);
+        log("warn", `staging copy not deleted yet: ${error.code || error.message}`);
+      }
+    }
+    if (keep.length !== list.length) await ctx.saveSettings({ vaultStagingLeftovers: keep });
+  }
+
+  async function serveStaging(request, id) {
+    const job = stagingJob(id);
+    if (!job) return new Response("Not found", { status: 404 });
+    const file = job.source.path;
+    let stat;
+    try {
+      stat = await fs.promises.stat(file);
+    } catch {
+      return new Response("Gone", { status: 410 });
+    }
+    const size = stat.size;
+    const range = parseRange(request.headers.get("range"), size);
+    if (range === "invalid") return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+    const [start, end] = range || [0, size - 1];
+    const stream = fs.createReadStream(file, { start, end: Math.max(start, end) });
+    stream.on("data", () => session.touch());
+    const headers = {
+      "Content-Type": store.videoMime(path.extname(file)),
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(Math.max(0, end - start + 1)),
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*"
+    };
+    if (range) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+    return new Response(Readable.toWeb(stream), { status: range ? 206 : 200, headers });
+  }
+
   async function handleProtocol(request) {
     let url;
     try {
@@ -962,8 +1039,17 @@ function setupVault(ctx) {
     if (!vault || status !== "ready") return new Response("Vault unavailable", { status: 404 });
     if (vault.isLocked) return new Response("Locked", { status: 403 });
     if (jobs.hasMove()) return new Response("Busy", { status: 409 });
-    if (!store.ITEM_ID_RE.test(id)) return new Response("Not found", { status: 404 });
     if (url.searchParams.get("k") !== mediaKey) return new Response("Expired link", { status: 403 });
+    if (kind === "staging") {
+      session.touch();
+      try {
+        return await serveStaging(request, id);
+      } catch (error) {
+        log("warn", `protocol staging: ${error.code || ""} ${error.message}`);
+        return new Response("Unavailable", { status: 500 });
+      }
+    }
+    if (!store.ITEM_ID_RE.test(id)) return new Response("Not found", { status: 404 });
     session.touch();
     try {
       if (kind === "thumb") {
@@ -1579,6 +1665,14 @@ function setupVault(ctx) {
   handle("vault:pauseJobs", async () => jobs.pauseAll());
   handle("vault:resumeJobs", async () => jobs.resumeAll());
   handle("vault:setPlayback", async ({ active }) => session.setPlayback(Boolean(active)));
+  // The player shows a staging copy (job id) or lets it go (""); letting go deletes it if its job is done.
+  handle("vault:holdStaging", async ({ jobId = "" }) => {
+    const job = jobId ? stagingJob(String(jobId)) : null;
+    if (job) requireOpen();
+    heldStaging = job ? job.source.path : "";
+    await sweepStagingLeftovers();
+    return { held: Boolean(job) };
+  });
   handle("vault:touch", async () => session.touch());
 
   // ---- lifecycle --------------------------------------------------------------------------------------

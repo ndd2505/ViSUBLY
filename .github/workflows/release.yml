@@ -60,6 +60,7 @@ jobs:
           node scripts/test-vault-encode.js
           node scripts/test-vault-remote.js
           node scripts/test-recorder.js
+          node scripts/test-audio-tools.js
           python engine/downloader/test_fastdl.py
 
       - name: Build installer and portable app

@@ -111,7 +111,10 @@ const state = {
   },
   paste: { home: "", download: "", busy: "", error: "", errorFor: "" },
   capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, cover: true, vaultGroup: "", vaultNewName: "", lastVaultGroup: "", dups: [], replaceOn: null, busy: false, error: "" },
-  pairing: { code: "", expiresAt: 0, loading: false, error: "", confirmRevoke: false, notice: "" },
+  pairing: { code: "", expiresAt: 0, loading: false, error: "", confirmRevoke: false, notice: "", showGuide: false },
+  // Settings: which groups are open (null = not loaded from localStorage yet) and the search box text.
+  settingsOpen: null,
+  settingsQuery: "",
   recent: [],
   player: {
     videoPath: "",
@@ -348,6 +351,7 @@ function render(options = {}) {
   lastRenderedScreen = state.screen;
   lastRenderedModalKey = modalKey();
   attachDynamicHandlers({ folderListMemory });
+  if (state.screen === "settings") highlightSettingsMatches();
   if (scrollSnapshot.length) restoreScrollSnapshot(scrollSnapshot, { immediate: sameScreen });
   restoreFocus(focusSnapshot);
 }
@@ -572,7 +576,7 @@ function renderChromeCard() {
       <div class="side-card-status"><span class="status-dot ${connected ? "is-ok" : "is-off"}"></span>${connected ? "Chrome đã kết nối" : "Chưa kết nối Chrome"}</div>
       <div class="side-card-text">${connected
         ? "Bấm “Tải bằng ViSUBLY” ngay trên video đang xem."
-        : `Ghép nối tiện ích Chrome trong <button type="button" class="text-link" data-screen="settings">Cài đặt</button> để tải video bằng một nút bấm.`}</div>
+        : `Ghép nối tiện ích Chrome trong <button type="button" class="text-link" data-screen="settings" data-settings-group="chrome">Cài đặt</button> để tải video bằng một nút bấm.`}</div>
       <button type="button" class="btn secondary side-card-btn" data-action="start-remote" title="Remote iPhone · ${connected ? "Chrome đã kết nối" : "Chưa kết nối Chrome"}">${icon("phone", { size: 16, stroke: 2 })}<span>Remote iPhone</span><span class="side-card-dot status-dot ${connected ? "is-ok" : "is-off"}" aria-hidden="true"></span></button>
     </div>
   `;
@@ -630,7 +634,7 @@ function renderHome() {
             ? `<div class="recent-list">${recent.map(renderRecentRow).join("")}</div>`
             : resumeOn
               ? `<p class="empty-text">Chưa có video nào. Video bạn mở trong Trình phát sẽ hiện ở đây để xem tiếp.</p>`
-              : `<p class="empty-text">Đang tắt lưu vị trí xem tiếp. Bật lại trong <button type="button" class="text-link" data-screen="settings">Cài đặt</button>.</p>`}
+              : `<p class="empty-text">Đang tắt lưu vị trí xem tiếp. Bật lại trong <button type="button" class="text-link" data-screen="settings" data-settings-group="player">Cài đặt</button>.</p>`}
         </section>
       </div>
       ${renderSoonCard("Phụ đề tiếng Việt bằng AI", "Đang hoàn thiện. Trong lúc chờ, bạn vẫn nạp được file .srt ở Trình phát.", true)}
@@ -906,6 +910,7 @@ function renderDownloadRow(item) {
           <div class="dl-top"><strong title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</strong><span class="row-status ${statusClass}">${escapeHtml(statusText)}</span></div>
           ${bar}
           ${meta}
+          ${typeof renderAudioDownloadLine === "function" ? renderAudioDownloadLine(item) : ""}
         </div>
         <div class="dl-actions">${actions}</div>
       </div>
@@ -986,6 +991,7 @@ function renderCaptureDialog() {
           </fieldset>
         ` : ""}
         ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy, c.cover, c.vaultGroup, c.vaultNewName) : ""}
+        ${typeof renderAudioCaptureRow === "function" ? renderAudioCaptureRow(capture, toVault) : ""}
         ${toVault ? "" : `
         <div class="save-row">
           <span class="save-dir">Lưu vào <strong title="${escapeAttr(dir)}">${escapeHtml(dir || "thư mục mặc định")}</strong></span>
@@ -1132,88 +1138,245 @@ function renderQualityChip(variant, all, duration) {
   `;
 }
 
-// ---------- Settings ----------
-function renderSettings() {
+// ---------- Settings (groups that open and close like vault folders) ----------
+const settingsOpenKey = "visubly.settingsOpen";
+const settingsGroupIcons = {
+  look: '<path d="M12 3a9 9 0 0 0 0 18z"/><path d="M12 3a9 9 0 0 1 0 18"/>',
+  player: '<path d="M3 5h18v12H3z"/><path d="m10 8.5 4.5 2.5-4.5 2.5z"/><path d="M8 21h8"/>',
+  audio: '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5M4 20h16"/>',
+  chrome: '<path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/>',
+  remote: '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>',
+  vault: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M12 8.8V7M12 17v-1.8M15.2 12H17M7 12h1.8"/>',
+  ai: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10h10M7 14h4M13 14h4"/>',
+  about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>'
+};
+
+function foldText(value) {
+  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[đĐ]/g, "d").toLowerCase();
+}
+
+function settingsOpenState() {
+  if (state.settingsOpen) return state.settingsOpen;
+  let stored = null;
+  try { stored = JSON.parse(window.localStorage.getItem(settingsOpenKey) || "null"); } catch { stored = null; }
+  if (stored && typeof stored === "object") {
+    state.settingsOpen = stored;
+    return stored;
+  }
+  // First visit: every group closed, except Chrome while it is not paired yet (not saved until the user toggles).
+  return { chrome: state.chrome.known && !(state.chrome.pairedClients > 0) };
+}
+
+function saveSettingsOpen(next) {
+  state.settingsOpen = next;
+  try { window.localStorage.setItem(settingsOpenKey, JSON.stringify(next)); } catch { /* storage unavailable */ }
+}
+
+function toggleSettingsGroup(key) {
+  const open = { ...settingsOpenState() };
+  open[key] = !open[key];
+  saveSettingsOpen(open);
+  render({ preserveScroll: true });
+}
+
+// Open Settings on one group and scroll it into view (used by links elsewhere in the app).
+function openSettingsGroup(key) {
+  saveSettingsOpen({ ...settingsOpenState(), [key]: true });
+  state.settingsQuery = "";
+  setScreen("settings");
+  requestAnimationFrame(() => document.getElementById(`sg-${key}`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
+}
+
+function settingsGroupList() {
   const s = state.settings || {};
   const mode = s.theme || state.theme.mode;
-  const info = state.info;
+  const groups = [];
+  const themeName = { dark: "Tối", light: "Sáng", system: "Theo Windows" }[mode] || "Tối";
+  groups.push({
+    key: "look", cluster: "Xem video", title: "Giao diện",
+    summary: `${themeName} · ${s.seasonalTheme !== false ? "logo và màn mở app theo mùa" : "logo thường quanh năm"}`,
+    body: () => renderLookSettings(mode, s)
+  });
+  const e = state.enhance;
+  const enhanceTech = /RTX/i.test(e?.techLabel || "") ? "RTX" : "";
+  const enhanceText = !e ? "" : e.effective ? `nâng nét${enhanceTech ? ` ${enhanceTech}` : ""} đang bật` : e.setting ? "nâng nét đang bật" : "nâng nét đang tắt";
+  groups.push({
+    key: "player", cluster: "Xem video", title: "Trình phát và hình ảnh",
+    summary: [s.saveResume !== false ? "Nhớ chỗ đang xem" : "Không lưu chỗ đang xem", enhanceText].filter(Boolean).join(" · "),
+    body: () => renderPlayerSettings() + renderEnhanceSettings()
+  });
+  if (typeof audioSettingsGroup === "function") {
+    const audio = audioSettingsGroup();
+    if (audio) groups.push({ key: "audio", cluster: "Xem video", ...audio });
+  }
   const parallel = Number(s.maxParallelDownloads) || state.download.parallelItems || 2;
-  // Connections per video: 8 = automatic (the engine backs off when a site limits connections).
   const conns = Number(s.segmentWorkers) || 8;
+  groups.push({
+    key: "download", cluster: "Tải và kết nối", title: "Tải xuống",
+    summary: `${currentDownloadDir() || "Chưa chọn thư mục"} · ${parallel} video cùng lúc · ${conns === 4 ? "ít kết nối" : conns === 16 ? "nhiều kết nối" : "kết nối tự động"}${s.notifyOnComplete !== false ? " · báo khi xong" : ""}`,
+    body: () => renderDownloadSettings(s, parallel, conns)
+  });
+  const chrome = state.chrome;
+  const shortSec = Number.isFinite(Number(s.ignoreShortVideosSec)) ? Number(s.ignoreShortVideosSec) : 120;
+  const shortText = { 0: "không ẩn video ngắn", 30: "ẩn video ngắn hơn 30 giây", 60: "ẩn video ngắn hơn 1 phút", 120: "ẩn video ngắn hơn 2 phút", 300: "ẩn video ngắn hơn 5 phút" }[shortSec] || "";
+  let chromePill = "";
+  if (!chrome.known) chromePill = "";
+  else if (!chrome.running) chromePill = `<span class="sg-pill is-danger"><span class="sg-dot"></span>Cầu nối chưa chạy</span>`;
+  else if (chrome.pairedClients > 0) chromePill = `<span class="sg-pill is-ok"><span class="sg-dot"></span>${chrome.pairedClients > 1 ? `${chrome.pairedClients} trình duyệt` : "Đã ghép nối"}</span>`;
+  else chromePill = `<span class="sg-pill is-warn"><span class="sg-dot"></span>Chưa ghép nối</span>`;
+  groups.push({
+    key: "chrome", cluster: "Tải và kết nối", title: "Kết nối Chrome",
+    summary: ["Bắt link video từ Chrome", shortText].filter(Boolean).join(" · "),
+    pill: chromePill,
+    body: () => renderChromeSettings()
+  });
+  const remote = state.remote;
+  const devices = Array.isArray(remote.devices) ? remote.devices.length : 0;
+  groups.push({
+    key: "remote", cluster: "Tải và kết nối", title: "Remote iPhone",
+    summary: `${s.remoteAutoStart !== false ? "Tự bật khi mở ViSUBLY" : "Bật tay"} · ${devices ? `${devices} thiết bị đã ghép nối` : "chưa ghép nối thiết bị nào"}`,
+    pill: remote.running ? `<span class="sg-pill is-ok"><span class="sg-dot"></span>Đang bật</span>` : "",
+    body: () => renderRemoteSettings()
+  });
+  if (typeof vaultSettingsGroup === "function") {
+    const vault = vaultSettingsGroup();
+    if (vault) groups.push({ key: "vault", cluster: "Riêng tư", title: "Kho riêng", ...vault });
+  }
+  groups.push({ key: "ai", cluster: "Khác", title: "Phụ đề AI", summary: "Whisper, Claude và ChatGPT sẽ được cấu hình ở đây.", soon: true });
+  const info = state.info;
+  const ready = info ? (info.engine?.ok && info.ffmpeg?.ok ? "trình tải video, ffmpeg sẵn sàng" : "có thành phần chưa sẵn sàng") : "đang kiểm tra";
+  groups.push({
+    key: "about", cluster: "Khác", title: "Giới thiệu",
+    summary: `Phiên bản ${info?.version || desktop.boot?.version || "—"} · ${ready}`,
+    pill: info && !(info.engine?.ok && info.ffmpeg?.ok) ? `<span class="sg-pill is-danger"><span class="sg-dot"></span>Cần kiểm tra</span>` : "",
+    body: () => renderAboutSettings(info)
+  });
+  return groups;
+}
+
+function renderSettings() {
+  const query = String(state.settingsQuery || "").trim();
+  const q = foldText(query);
+  const open = settingsOpenState();
+  const groups = settingsGroupList().map((g) => {
+    const body = g.body ? g.body() : "";
+    const match = !q || foldText(`${g.title} ${g.summary} ${body.replace(/<[^>]+>/g, " ")}`).includes(q);
+    return { ...g, bodyHtml: body, match, open: q ? match && !g.soon : Boolean(open[g.key]) };
+  });
+  const visible = groups.filter((g) => g.match);
+  const allOpen = groups.filter((g) => !g.soon).every((g) => open[g.key]);
+  let lastCluster = "";
+  const list = visible.map((g) => {
+    const head = g.cluster !== lastCluster ? `<span class="sg-cat">${escapeHtml(g.cluster)}</span>` : "";
+    lastCluster = g.cluster;
+    return head + renderSettingsGroup(g);
+  }).join("");
+  return `
+    <section class="screen settings-screen">
+      <div class="sg-top">
+        <h1 class="h1">Cài đặt</h1>
+        <div class="sg-tools">
+          <label class="sg-search">${icon("search", { size: 16 })}<input id="settingsSearch" type="search" data-bind="settings.query" value="${escapeAttr(query)}" placeholder="Tìm cài đặt: khoá, loa, thư mục…" aria-label="Tìm trong cài đặt" autocomplete="off"></label>
+          ${q ? "" : `<button type="button" class="btn secondary" data-action="settings-all">${allOpen ? "Thu gọn hết" : "Mở hết"}</button>`}
+        </div>
+      </div>
+      <div class="sg-list">
+        ${list || `<div class="sg-empty">Không có cài đặt nào khớp “${escapeHtml(query)}”.</div>`}
+      </div>
+    </section>
+  `;
+}
+
+function renderSettingsGroup(g) {
+  const ic = `<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${settingsGroupIcons[g.key] || ""}</svg>`;
+  if (g.soon) {
+    return `
+      <section class="sg is-soon" id="sg-${g.key}">
+        <div class="sg-head is-static">
+          <span class="sg-chev" aria-hidden="true"></span>
+          <span class="sg-tile">${ic}</span>
+          <span class="sg-ttl"><strong>${escapeHtml(g.title)}</strong><span class="sg-sum">${escapeHtml(g.summary)}</span></span>
+          <span class="sg-pill is-soon">Sắp có</span>
+        </div>
+      </section>`;
+  }
+  return `
+    <section class="sg ${g.open ? "is-open" : ""}" id="sg-${g.key}">
+      <button type="button" class="sg-head" data-action="settings-group" data-value="${g.key}" aria-expanded="${g.open}" aria-controls="sg-body-${g.key}">
+        <span class="sg-chev">${icon("chevronRight", { size: 18 })}</span>
+        <span class="sg-tile">${ic}</span>
+        <span class="sg-ttl"><strong>${escapeHtml(g.title)}</strong><span class="sg-sum" title="${escapeAttr(g.summary)}">${escapeHtml(g.summary)}</span></span>
+        ${g.pill || ""}
+      </button>
+      ${g.open ? `<div class="sg-body" id="sg-body-${g.key}" role="region" aria-label="${escapeAttr(g.title)}">${g.bodyHtml}</div>` : ""}
+    </section>`;
+}
+
+// After a search render: mark the rows that contain the words typed.
+function highlightSettingsMatches() {
+  const q = foldText(String(state.settingsQuery || "").trim());
+  if (!q) return;
+  root.querySelectorAll(".sg-body > :not(.vault-settings-grid, .sg-sub), .sg-body .vault-settings-col > :not(.sg-sub)").forEach((row) => {
+    row.classList.toggle("is-match", foldText(row.textContent).includes(q));
+  });
+}
+
+function renderLookSettings(mode, s) {
+  return `
+    <div class="setting-stack">
+      <span class="setting-label" id="themeLabel">Màu giao diện</span>
+      <div class="segmented is-fit" role="group" aria-labelledby="themeLabel">
+        ${segButton("set-theme", "dark", "Tối", mode === "dark")}
+        ${segButton("set-theme", "light", "Sáng", mode === "light")}
+        ${segButton("set-theme", "system", "Theo Windows", mode === "system")}
+      </div>
+    </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Logo và màn mở app theo mùa</span><span class="setting-hint">Giáng sinh 1/12–25/12 · Tết Dương lịch 26/12–25/1 · Tết Âm lịch tới mùng 10 tháng Giêng. Tắt thì luôn dùng logo thường.</span></div>
+      <button type="button" class="switch ${s.seasonalTheme !== false ? "is-on" : ""}" role="switch" aria-checked="${s.seasonalTheme !== false}" aria-label="Logo và màn mở app theo mùa" data-action="toggle-seasonal"><span class="switch-knob"></span></button>
+    </div>`;
+}
+
+function renderDownloadSettings(s, parallel, conns) {
   const notify = s.notifyOnComplete !== false;
   const keepAwake = s.keepAwakeUntilDone !== false;
   const dir = currentDownloadDir();
   return `
-    <section class="screen settings-screen">
-      <h1 class="h1">Cài đặt</h1>
-      <div class="settings-grid">
-        <div class="settings-col">
-          <section class="card settings-card">
-            <h2 class="h2">Giao diện</h2>
-            <div class="segmented is-wide" role="group" aria-label="Giao diện">
-              ${segButton("set-theme", "dark", "Tối", mode === "dark")}
-              ${segButton("set-theme", "light", "Sáng", mode === "light")}
-              ${segButton("set-theme", "system", "Theo Windows", mode === "system")}
-            </div>
-            <div class="setting-row">
-              <div class="setting-text"><span class="setting-label">Logo và màn mở app theo mùa</span><span class="setting-hint">Giáng sinh 1/12–25/12 · Tết Dương lịch 26/12–25/1 · Tết Âm lịch tới mùng 10 tháng Giêng. Tắt thì luôn dùng logo thường.</span></div>
-              <button type="button" class="switch ${s.seasonalTheme !== false ? "is-on" : ""}" role="switch" aria-checked="${s.seasonalTheme !== false}" aria-label="Logo và màn mở app theo mùa" data-action="toggle-seasonal"><span class="switch-knob"></span></button>
-            </div>
-          </section>
-          ${renderEnhanceSettings()}
-
-          <section class="card settings-card">
-            <h2 class="h2">Tải xuống</h2>
-            <div class="setting-row">
-              <div class="setting-text"><span class="setting-label">Thư mục lưu</span><span class="setting-mono" title="${escapeAttr(dir)}">${escapeHtml(dir || "Chưa chọn")}</span></div>
-              <button type="button" class="btn secondary" data-action="change-download-dir">Đổi…</button>
-            </div>
-            <div class="setting-row">
-              <span class="setting-label" id="parallelLabel">Tải cùng lúc</span>
-              <div class="segmented is-compact" role="group" aria-labelledby="parallelLabel">
-                ${[1, 2, 3].map((value) => segButton("set-parallel", String(value), String(value), parallel === value)).join("")}
-              </div>
-            </div>
-            <div class="setting-row">
-              <div class="setting-text"><span class="setting-label" id="connLabel">Số kết nối mỗi video</span><span class="setting-hint">Tự động: tự giảm khi trang giới hạn kết nối. Chọn Ít nếu trang hay báo lỗi.</span></div>
-              <div class="segmented is-nowrap" role="group" aria-labelledby="connLabel">
-                ${segButton("set-connections", "8", "Tự động", conns !== 4 && conns !== 16)}
-                ${segButton("set-connections", "4", "Ít", conns === 4)}
-                ${segButton("set-connections", "16", "Nhiều", conns === 16)}
-              </div>
-            </div>
-            <div class="setting-row">
-              <div class="setting-text"><span class="setting-label">Thông báo khi tải xong</span><span class="setting-hint">Hiện thông báo Windows khi một video tải xong</span></div>
-              <button type="button" class="switch ${notify ? "is-on" : ""}" role="switch" aria-checked="${notify}" aria-label="Thông báo khi tải xong" data-action="toggle-notify"><span class="switch-knob"></span></button>
-            </div>
-            <div class="setting-row">
-              <div class="setting-text"><span class="setting-label">Giữ máy chạy tới khi xong</span><span class="setting-hint">Cho cả Tải xuống và Kho riêng: máy không tự ngủ khi còn việc, khoá máy hay tắt màn hình vẫn chạy tiếp; tự tắt khi hết việc. Gập nắp laptop hoặc bấm Ngủ thì vẫn dừng.</span></div>
-              <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-action="toggle-keep-awake"><span class="switch-knob"></span></button>
-            </div>
-          </section>
-
-          <section class="card settings-card is-tight">
-            <h2 class="h2">Giới thiệu</h2>
-            ${kvRow("Phiên bản", `<span class="mono-text">${escapeHtml(info?.version || desktop.boot?.version || "—")}</span>`)}
-            ${kvRow("Dữ liệu app", `<span class="mono-text" title="${escapeAttr(info?.dataDir || "")}">${escapeHtml(info?.dataDir || "—")}</span>`)}
-            ${kvRow("Trình tải video", readinessText(info ? info.engine?.ok : null, info?.engine?.error))}
-            ${kvRow("ffmpeg", readinessText(info ? info.ffmpeg?.ok : null))}
-          </section>
-        </div>
-
-        <div class="settings-col">
-          ${renderPlayerSettings()}
-          ${renderChromeSettings()}
-          ${renderRemoteSettings()}
-          <section class="soon-card is-column">
-            <div class="soon-title"><h2 class="h2">Phụ đề AI</h2><span class="soon-badge">Sắp có</span></div>
-            <span>Whisper, Claude và ChatGPT sẽ được cấu hình ở đây.</span>
-          </section>
-        </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Thư mục lưu</span><span class="setting-mono" title="${escapeAttr(dir)}">${escapeHtml(dir || "Chưa chọn")}</span></div>
+      <button type="button" class="btn secondary" data-action="change-download-dir">Đổi…</button>
+    </div>
+    <div class="setting-row">
+      <span class="setting-label" id="parallelLabel">Tải cùng lúc</span>
+      <div class="segmented is-compact" role="group" aria-labelledby="parallelLabel">
+        ${[1, 2, 3].map((value) => segButton("set-parallel", String(value), String(value), parallel === value)).join("")}
       </div>
-      ${typeof renderVaultSettings === "function" ? renderVaultSettings() : ""}
-    </section>
-  `;
+    </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label" id="connLabel">Số kết nối mỗi video</span><span class="setting-hint">Tự động: tự giảm khi trang giới hạn kết nối. Chọn Ít nếu trang hay báo lỗi.</span></div>
+      <div class="segmented is-nowrap" role="group" aria-labelledby="connLabel">
+        ${segButton("set-connections", "8", "Tự động", conns !== 4 && conns !== 16)}
+        ${segButton("set-connections", "4", "Ít", conns === 4)}
+        ${segButton("set-connections", "16", "Nhiều", conns === 16)}
+      </div>
+    </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Thông báo khi tải xong</span><span class="setting-hint">Hiện thông báo Windows khi một video tải xong</span></div>
+      <button type="button" class="switch ${notify ? "is-on" : ""}" role="switch" aria-checked="${notify}" aria-label="Thông báo khi tải xong" data-action="toggle-notify"><span class="switch-knob"></span></button>
+    </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Giữ máy chạy tới khi xong</span><span class="setting-hint">Cho cả Tải xuống và Kho riêng: máy không tự ngủ khi còn việc, khoá máy hay tắt màn hình vẫn chạy tiếp; tự tắt khi hết việc. Gập nắp laptop hoặc bấm Ngủ thì vẫn dừng.</span></div>
+      <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-action="toggle-keep-awake"><span class="switch-knob"></span></button>
+    </div>`;
+}
+
+function renderAboutSettings(info) {
+  return `
+    ${kvRow("Phiên bản", `<span class="mono-text">${escapeHtml(info?.version || desktop.boot?.version || "—")}</span>`)}
+    ${kvRow("Dữ liệu app", `<span class="mono-text" title="${escapeAttr(info?.dataDir || "")}">${escapeHtml(info?.dataDir || "—")}</span>`)}
+    ${kvRow("Trình tải video", readinessText(info ? info.engine?.ok : null, info?.engine?.error))}
+    ${kvRow("ffmpeg", readinessText(info ? info.ffmpeg?.ok : null))}`;
 }
 
 function renderEnhanceSettings() {
@@ -1228,23 +1391,18 @@ function renderEnhanceSettings() {
   else if (e.onBattery) status = `Đang bật: ${e.techLabel}, nhưng máy đang chạy pin nên tạm nghỉ (Chromium tắt khi dùng pin). Cắm sạc là chạy lại.`;
   else status = `Đang bật: ${e.techLabel}. Video từ 360p được nâng nét khi hiển thị lớn hơn độ phân giải gốc (cửa sổ lớn, theater, toàn màn hình); ở đúng độ phân giải màn hình thì card khử vết nén. Nhãn trên trình phát cho biết lúc nào card thật sự đang xử lý. Nếu GPU chạy hết sức làm video giật, ViSUBLY tự tạm nghỉ cho video đó.`;
   return `
-    <section class="card settings-card">
-      <div class="setting-row">
-        <div class="setting-text">
-          <h2 class="h2">Nâng chất lượng video</h2>
-          <span class="setting-hint">Card đồ họa nâng nét ngay khi phát — không xử lý trước, không tạo file mới.</span>
-        </div>
-        <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Nâng chất lượng video" data-action="toggle-video-enhance"><span class="switch-knob"></span></button>
-      </div>
-      <div class="enhance-status ${e.effective ? "is-active" : ""}">
-        <span class="enhance-dot" aria-hidden="true"></span>
-        <span>${escapeHtml(status)}</span>
-      </div>
-      ${e.disabledText ? `<div class="note is-warning">${escapeHtml(e.disabledText)}${on ? "" : " Bạn có thể bật lại nếu muốn thử tiếp."}</div>` : ""}
-      ${e.gpu ? kvRow("Card đồ họa", `<span class="mono-text">${escapeHtml(e.gpu)}${e.driver ? ` · driver ${escapeHtml(String(e.driver))}` : ""}</span>`) : ""}
-      ${e.supported && e.hint ? `<span class="setting-hint">${escapeHtml(e.hint)}</span>` : ""}
-      ${e.needsRestart ? `<div class="setting-row is-end">${btn("Khởi động lại ngay", "app-relaunch", "primary")}</div>` : ""}
-    </section>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Nâng chất lượng video</span><span class="setting-hint">Card đồ họa nâng nét ngay khi phát — không xử lý trước, không tạo file mới.</span></div>
+      <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Nâng chất lượng video" data-action="toggle-video-enhance"><span class="switch-knob"></span></button>
+    </div>
+    <div class="enhance-status sg-tail ${e.effective ? "is-active" : ""}">
+      <span class="enhance-dot" aria-hidden="true"></span>
+      <span>${escapeHtml(status)}</span>
+    </div>
+    ${e.disabledText ? `<div class="note is-warning sg-tail">${escapeHtml(e.disabledText)}${on ? "" : " Bạn có thể bật lại nếu muốn thử tiếp."}</div>` : ""}
+    ${e.gpu ? kvRow("Card đồ họa", `<span class="mono-text">${escapeHtml(e.gpu)}${e.driver ? ` · driver ${escapeHtml(String(e.driver))}` : ""}</span>`) : ""}
+    ${e.supported && e.hint ? `<span class="setting-hint sg-tail">${escapeHtml(e.hint)}</span>` : ""}
+    ${e.needsRestart ? `<div class="setting-row is-end sg-tail">${btn("Khởi động lại ngay", "app-relaunch", "primary")}</div>` : ""}
   `;
 }
 
@@ -1320,29 +1478,27 @@ function renderRemoteSettings() {
         <span class="setting-label">${escapeHtml(device.name || "Thiết bị")}</span>
         <span class="setting-hint">Lần cuối: ${escapeHtml(formatShortDate(device.lastSeen) || "—")}</span>
       </div>
-      <button type="button" class="btn ghost danger-text" data-action="remote-revoke" data-id="${escapeAttr(device.id)}">Gỡ</button>
+      <button type="button" class="btn secondary" data-action="remote-revoke" data-id="${escapeAttr(device.id)}">Gỡ</button>
     </div>
   `).join("");
   return `
-    <section class="card settings-card">
-      <div class="setting-row">
-        <div class="setting-text">
-          <h2 class="h2">Remote iPhone</h2>
-          <span class="setting-hint">${remote.running ? "Đang bật · điện thoại đã ghép nối tự kết nối qua Wi-Fi." : "Xem video trên điện thoại qua Wi-Fi. Ghép nối một lần bằng QR hoặc bấm Cho phép."}</span>
-        </div>
-        <button type="button" class="btn secondary" data-action="start-remote">${remote.running ? "Hiện mã QR" : "Bật Remote"}</button>
+    <div class="setting-row">
+      <div class="setting-text">
+        <span class="setting-label">Remote iPhone</span>
+        <span class="setting-hint">${remote.running ? "Đang bật · điện thoại đã ghép nối tự kết nối qua Wi-Fi." : "Xem video trên điện thoại qua Wi-Fi. Ghép nối một lần bằng QR hoặc bấm Cho phép."}</span>
       </div>
-      <div class="setting-row">
-        <div class="setting-text">
-          <span class="setting-label">Tự bật khi mở ViSUBLY</span>
-          <span class="setting-hint">Khi đã có thiết bị ghép nối, điện thoại vào được mà không cần bật tay.</span>
-        </div>
-        <button type="button" class="switch ${autoStart ? "is-on" : ""}" role="switch" aria-checked="${autoStart}" aria-label="Tự bật Remote khi mở ViSUBLY" data-action="toggle-remote-autostart"><span class="switch-knob"></span></button>
+      <button type="button" class="btn secondary" data-action="start-remote">${remote.running ? "Hiện mã QR" : "Bật Remote"}</button>
+    </div>
+    <div class="setting-row">
+      <div class="setting-text">
+        <span class="setting-label">Tự bật khi mở ViSUBLY</span>
+        <span class="setting-hint">Khi đã có thiết bị ghép nối, điện thoại vào được mà không cần bật tay.</span>
       </div>
-      ${devices.length ? `<div class="setting-subhead">Thiết bị đã ghép nối (${devices.length})</div>${deviceRows}
-        <div class="setting-row is-end">${btn("Gỡ tất cả", "remote-revoke-all", "ghost danger-text")}</div>`
-        : `<span class="setting-hint">Chưa có thiết bị nào được ghép nối.</span>`}
-    </section>
+      <button type="button" class="switch ${autoStart ? "is-on" : ""}" role="switch" aria-checked="${autoStart}" aria-label="Tự bật Remote khi mở ViSUBLY" data-action="toggle-remote-autostart"><span class="switch-knob"></span></button>
+    </div>
+    ${devices.length ? `<div class="sg-sub">Thiết bị đã ghép nối (${devices.length})</div>${deviceRows}
+      <div class="sg-tail">${btn("Gỡ tất cả", "remote-revoke-all", "ghost danger-text sg-flush")}</div>`
+      : `<div class="setting-row"><span class="setting-hint">Chưa có thiết bị nào được ghép nối.</span></div>`}
   `;
 }
 
@@ -1372,49 +1528,44 @@ function respondRemotePairing(allow) {
 }
 
 function renderChromeSettings() {
-  const chrome = state.chrome;
   const pairing = state.pairing;
-  let status;
-  if (!chrome.known) status = `<span class="conn-status">Đang kiểm tra…</span>`;
-  else if (!chrome.running) status = `<span class="conn-status is-danger" title="${escapeAttr(chrome.error || "")}"><span class="status-dot is-danger"></span>Cầu nối chưa chạy</span>`;
-  else if (chrome.pairedClients > 0) status = `<span class="conn-status is-ok"><span class="status-dot is-ok"></span>${chrome.pairedClients} trình duyệt đã ghép nối</span>`;
-  else status = `<span class="conn-status"><span class="status-dot is-off"></span>Chưa ghép nối</span>`;
-
   const secondsLeft = pairing.code ? Math.max(0, (pairing.expiresAt - Date.now()) / 1000) : 0;
-  let codeBox;
+  let code;
+  let hint;
   if (pairing.loading) {
-    codeBox = `<span class="code-label">Mã ghép nối</span><span class="pair-code is-muted">··· ···</span><span class="code-label">Đang tạo mã…</span>`;
+    code = `<span class="pair-code is-muted">··· ···</span>`;
+    hint = "Đang tạo mã…";
   } else if (pairing.code && secondsLeft > 0) {
-    codeBox = `<span class="code-label">Mã ghép nối</span><span class="pair-code" aria-label="Mã ghép nối ${escapeAttr(pairing.code.split("").join(" "))}">${escapeHtml(formatPairingCode(pairing.code))}</span><span class="code-label" data-pair-countdown aria-live="off">Hết hạn sau ${formatClock(secondsLeft)}</span>`;
+    code = `<span class="pair-code" aria-label="Mã ghép nối ${escapeAttr(pairing.code.split("").join(" "))}">${escapeHtml(formatPairingCode(pairing.code))}</span>`;
+    hint = `Nhập mã này ở biểu tượng ViSUBLY trên thanh Chrome. <span data-pair-countdown aria-live="off">Hết hạn sau ${formatClock(secondsLeft)}</span>`;
   } else {
-    codeBox = `<span class="code-label">Mã ghép nối</span><span class="pair-code is-muted">— — —</span><span class="code-label ${pairing.error ? "is-danger" : ""}">${escapeHtml(pairing.error || "Mã đã hết hạn. Bấm Tạo mã mới.")}</span>`;
+    code = `<span class="pair-code is-muted">— — —</span>`;
+    hint = `<span class="${pairing.error ? "is-danger" : ""}">${escapeHtml(pairing.error || "Mã đã hết hạn. Bấm Tạo mã mới.")}</span>`;
   }
-
+  const guideOpen = Boolean(pairing.showGuide);
   return `
-    <section class="card settings-card is-featured">
-      <div class="card-head">
-        <h2 class="h2">Kết nối Chrome</h2>
-        ${status}
-      </div>
-      <div class="code-box">${codeBox}</div>
-      <ol class="steps">
-        <li>Mở <strong>chrome://extensions</strong>, bật <strong>Developer mode</strong>, bấm <strong>Load unpacked</strong> và chọn thư mục extension.</li>
-        <li>Bấm biểu tượng ViSUBLY trên thanh Chrome, nhập mã ở trên.</li>
-        <li>Mở trang có video, bấm phát rồi bấm <strong>Tải bằng ViSUBLY</strong>.</li>
-      </ol>
-      ${pairing.notice ? `<div class="note" role="status">${escapeHtml(pairing.notice)}</div>` : ""}
-      <div class="btn-row">
-        <button type="button" class="btn primary" data-action="open-extension-folder">Mở thư mục extension</button>
-        <button type="button" class="btn secondary" data-action="new-pairing-code" ${pairing.loading ? "disabled" : ""}>Tạo mã mới</button>
-        ${pairing.confirmRevoke
-          ? `<span class="confirm-inline" role="group" aria-label="Xác nhận hủy ghép nối">
-              <button type="button" class="btn danger" data-action="confirm-revoke">Hủy ghép nối</button>
-              <button type="button" class="btn ghost" data-action="cancel-revoke">Thôi</button>
-            </span>`
-          : `<button type="button" class="btn danger-text" data-action="ask-revoke">Hủy mọi ghép nối</button>`}
-      </div>
-      ${renderShortVideoSetting()}
-    </section>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Mã ghép nối</span><span class="setting-hint">${hint}</span></div>
+      ${code}
+    </div>
+    <div class="btn-row sg-tail">
+      <button type="button" class="btn secondary" data-action="new-pairing-code" ${pairing.loading ? "disabled" : ""}>Tạo mã mới</button>
+      <button type="button" class="btn secondary" data-action="open-extension-folder">Mở thư mục extension</button>
+      <button type="button" class="btn secondary" data-action="toggle-extension-guide" aria-expanded="${guideOpen}">${guideOpen ? "Ẩn cách cài" : "Cách cài extension"}</button>
+      ${pairing.confirmRevoke
+        ? `<span class="confirm-inline" role="group" aria-label="Xác nhận hủy ghép nối">
+            <button type="button" class="btn danger" data-action="confirm-revoke">Hủy ghép nối</button>
+            <button type="button" class="btn ghost" data-action="cancel-revoke">Thôi</button>
+          </span>`
+        : `<button type="button" class="btn danger-text" data-action="ask-revoke">Hủy mọi ghép nối</button>`}
+    </div>
+    ${guideOpen ? `<ol class="steps sg-tail">
+      <li>Mở <strong>chrome://extensions</strong>, bật <strong>Developer mode</strong>, bấm <strong>Load unpacked</strong> và chọn thư mục extension.</li>
+      <li>Bấm biểu tượng ViSUBLY trên thanh Chrome, nhập mã ở trên.</li>
+      <li>Mở trang có video, bấm phát rồi bấm <strong>Tải bằng ViSUBLY</strong>.</li>
+    </ol>` : ""}
+    ${pairing.notice ? `<div class="note sg-tail" role="status">${escapeHtml(pairing.notice)}</div>` : ""}
+    ${renderShortVideoSetting()}
   `;
 }
 
@@ -1423,12 +1574,12 @@ function renderShortVideoSetting() {
   const current = Number.isFinite(stored) ? stored : 120;
   const choices = [[0, "Tắt"], [30, "30 giây"], [60, "1 phút"], [120, "2 phút"], [300, "5 phút"]];
   return `
-    <div class="setting-stack is-divided">
+    <div class="setting-stack">
       <div class="setting-text">
         <span class="setting-label" id="shortVideosLabel">Ẩn video ngắn hơn</span>
         <span class="setting-hint">Bỏ qua video xem trước và quảng cáo ngắn khi bắt link từ Chrome.</span>
       </div>
-      <div class="segmented is-wide is-five" role="group" aria-labelledby="shortVideosLabel">
+      <div class="segmented is-fit" role="group" aria-labelledby="shortVideosLabel">
         ${choices.map(([value, label]) => segButton("set-short-videos", String(value), label, current === value)).join("")}
       </div>
     </div>
@@ -1539,7 +1690,7 @@ function renderPlayerStudio() {
     <section class="screen player-screen ${m.theater ? "is-theater" : ""} ${p.vault ? "is-vault" : ""}">
       ${renderPlayerHeader(m, side)}
       <div class="${layoutClasses}">
-        <div class="player-main">${renderPlayerStage(m)}</div>
+        <div class="player-main">${renderPlayerStage(m)}${p.vault && p.vault.staging && typeof renderVaultStagingAsk === "function" ? renderVaultStagingAsk() : ""}</div>
         ${showSide ? renderPlayerSide(m, side) : ""}
       </div>
     </section>
@@ -1603,10 +1754,13 @@ function renderPlayerHeader(m, side) {
   const panelBtn = side
     ? `<button type="button" class="btn icon outline pv-panel-btn ${shown ? "is-on" : ""}" data-action="toggle-player-panel" aria-pressed="${shown}" aria-label="${panelLabel}" title="${panelLabel}">${icon("panelRight")}</button>`
     : "";
+  const staging = Boolean(p.vault && p.vault.staging);
   const actions = p.vault
-    ? `<span class="pv-status" title="Video trong Kho chỉ phát được khi Kho đang mở"><span class="status-dot is-ok" aria-hidden="true"></span>Kho đang mở</span>
-       ${m.hasVideo ? `<button type="button" class="btn outline" data-vault="cover-now" aria-label="Đặt làm ảnh bìa" title="Dùng khung hình đang xem làm ảnh bìa">${icon("image")}<span>Đặt làm ảnh bìa</span></button>` : ""}
-       <button type="button" class="btn icon outline" data-vault="lock-now" aria-label="Khoá Kho ngay (dừng phát)" title="Khoá Kho ngay (dừng phát)">${icon("lock")}</button>`
+    ? `${staging
+        ? `<span class="pv-status is-warn" title="Bản tạm trong thư mục ẩn của Kho, xoá hẳn khi đã mã hoá xong"><span class="status-dot is-warn" aria-hidden="true"></span>Bản tạm chưa mã hoá</span>`
+        : `<span class="pv-status" title="Video trong Kho chỉ phát được khi Kho đang mở"><span class="status-dot is-ok" aria-hidden="true"></span>Kho đang mở</span>`}
+       ${m.hasVideo && !staging ? `<button type="button" class="btn outline" data-vault="cover-now" aria-label="Đặt làm ảnh bìa" title="Dùng khung hình đang xem làm ảnh bìa">${icon("image")}<span>Đặt làm ảnh bìa</span></button>` : ""}
+       <button type="button" class="btn icon lock" data-vault="lock-now" aria-label="Khoá Kho ngay (dừng phát)" title="Khoá Kho ngay, dừng phát · Ctrl+L">${icon("lock")}</button>`
     : `${btn("Nạp phụ đề", "choose-srt", "secondary", "captions", 'aria-label="Nạp phụ đề" title="Nạp phụ đề (.srt)"')}${btn("Chọn video", "choose-video", "primary", "folder", 'aria-label="Chọn video" title="Chọn video"')}`;
   return `
     <header class="pv-head">
@@ -1810,7 +1964,7 @@ function renderPlayerVideoElement(m) {
     `;
   }
   if (reuseMainPlayerVideo) return `<span data-main-video-slot hidden></span>`;
-  return `<video id="mainPlayerVideo" class="main-player-video" src="${escapeAttr(p.videoUrl)}" data-source-token="${p.sourceToken}" data-video-url="${escapeAttr(p.videoUrl)}" playsinline preload="metadata"></video>`;
+  return `<video id="mainPlayerVideo" class="main-player-video" ${/^visubly-vault:/i.test(p.videoUrl) ? 'crossorigin="anonymous" ' : ""}src="${escapeAttr(p.videoUrl)}" data-source-token="${p.sourceToken}" data-video-url="${escapeAttr(p.videoUrl)}" playsinline preload="metadata"></video>`;
 }
 
 function renderPlayerFrameLayer(m) {
@@ -1846,7 +2000,8 @@ function playerControlButton(action, iconName, label, options = {}) {
 function renderPlayerConsole(m) {
   const p = m.p;
   const noVideo = !m.hasVideo;
-  const visibleVolume = p.muted ? 0 : p.volume;
+  const volumeMax = typeof playerVolumeMax === "function" ? playerVolumeMax() : 1;
+  const visibleVolume = p.muted ? 0 : Math.min(volumeMax, p.volume);
   const progress = p.duration ? Math.min(100, Math.max(0, (p.currentTime / p.duration) * 100)) : 0;
   const sib = playerSiblings();
   const inFolder = Boolean(sib.inList);
@@ -1866,7 +2021,7 @@ function renderPlayerConsole(m) {
       </div>
       <div class="volume-control">
         ${playerControlButton("toggle-mute", p.muted ? "volumeOff" : "volume", p.muted ? "Bật tiếng (M)" : "Tắt tiếng (M)", { disabled: noVideo, pressed: p.muted, className: p.muted ? "danger" : "" })}
-        <input class="volume-slider" data-volume-slider type="range" min="0" max="1" step="0.01" value="${visibleVolume}" style="--volume-level:${visibleVolume * 100}%" aria-label="Âm lượng" aria-valuetext="${Math.round(visibleVolume * 100)}%" ${noVideo ? "disabled" : ""}>
+        <input class="volume-slider" data-volume-slider type="range" min="0" max="${volumeMax}" step="0.01" value="${visibleVolume}" style="--volume-level:${(visibleVolume / volumeMax) * 100}%" aria-label="Âm lượng" aria-valuetext="${Math.round(visibleVolume * 100)}%" ${noVideo ? "disabled" : ""}>
         <span class="volume-value mono">${Math.round(visibleVolume * 100)}%</span>
       </div>
       <div class="player-scrubber" data-player-scrubber role="slider" tabindex="${noVideo ? "-1" : "0"}" aria-label="Tua video" aria-valuemin="0" aria-valuemax="${Math.round(p.duration || 0)}" aria-valuenow="${Math.round(p.currentTime || 0)}" aria-valuetext="${formatClock(p.currentTime)} trên ${formatClock(p.duration)}">
@@ -1875,11 +2030,13 @@ function renderPlayerConsole(m) {
       </div>
       <span class="player-time mono">${formatClock(p.currentTime)} / ${formatClock(p.duration)}</span>
       <div class="player-view-actions">
+        ${typeof renderAudioChip === "function" ? renderAudioChip(m) : ""}
         ${m.hasSubtitles ? playerControlButton("subtitle-toggle", "captions", p.subtitleOn ? "Ẩn phụ đề" : "Hiện phụ đề", { pressed: p.subtitleOn, className: p.subtitleOn ? "lime" : "" }) : ""}
         ${p.vault && m.theater && !m.fullscreen ? `<button class="btn icon" type="button" data-vault="back-to-vault" title="Về Kho riêng" aria-label="Về Kho riêng">${icon("arrowL")}</button>` : ""}
         ${m.fullscreen ? "" : playerControlButton("toggle-theater", "theater", theaterLabel, { disabled: noVideo, pressed: p.theater, className: p.theater ? "lime" : "" })}
         ${playerControlButton("toggle-fullscreen", m.fullscreen ? "fullscreenExit" : "fullscreen", fullscreenLabel, { disabled: noVideo, pressed: m.fullscreen, className: m.fullscreen ? "lime" : "" })}
       </div>
+      ${typeof renderAudioPop === "function" ? renderAudioPop() : ""}
     </div>
   `;
 }
@@ -2239,6 +2396,7 @@ document.addEventListener("submit", (event) => {
 document.addEventListener("click", async (event) => {
   const nav = event.target.closest("[data-screen]");
   if (nav) {
+    if (nav.dataset.screen === "settings" && nav.dataset.settingsGroup) return openSettingsGroup(nav.dataset.settingsGroup);
     setScreen(nav.dataset.screen);
     return;
   }
@@ -2375,6 +2533,18 @@ document.addEventListener("click", async (event) => {
     return undefined;
   }
   if (action === "toggle-seasonal") return updateSettings({ seasonalTheme: state.settings?.seasonalTheme === false });
+  if (action === "settings-group") return toggleSettingsGroup(actionEl.dataset.value || "");
+  if (action === "settings-all") {
+    const keys = settingsGroupList().filter((g) => !g.soon).map((g) => g.key);
+    const open = settingsOpenState();
+    const allOpen = keys.every((k) => open[k]);
+    saveSettingsOpen(Object.fromEntries(keys.map((k) => [k, !allOpen])));
+    return render({ preserveScroll: true });
+  }
+  if (action === "toggle-extension-guide") {
+    state.pairing.showGuide = !state.pairing.showGuide;
+    return render({ preserveScroll: true });
+  }
   if (action === "toggle-save-resume") return updateSettings({ saveResume: state.settings?.saveResume === false });
   if (action === "clear-recent") return clearRecentHistory();
   if (action === "toggle-keep-awake") return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
@@ -2517,6 +2687,12 @@ document.addEventListener("input", (event) => {
   const bind = event.target.dataset?.bind;
   if (!bind) return;
   const value = event.target.value;
+  if (bind === "settings.query") {
+    state.settingsQuery = value;
+    // An IME (Telex, VNI) is still building the word: wait for compositionend.
+    if (!event.isComposing) scheduleSettingsSearch();
+    return;
+  }
   if (bind === "paste.home" || bind === "paste.download") {
     const where = bind.slice(6);
     state.paste[where] = value;
@@ -2533,8 +2709,28 @@ document.addEventListener("input", (event) => {
   }
 });
 
+let settingsSearchTimer = null;
+function scheduleSettingsSearch() {
+  clearTimeout(settingsSearchTimer);
+  settingsSearchTimer = setTimeout(() => {
+    if (state.screen === "settings") render({ preserveScroll: true });
+  }, 120);
+}
+
+document.addEventListener("compositionend", (event) => {
+  if (event.target?.dataset?.bind !== "settings.query") return;
+  state.settingsQuery = event.target.value;
+  scheduleSettingsSearch();
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Tab") playerKeyboardModality = true;
+  if (event.key === "Escape" && event.target?.id === "settingsSearch" && state.settingsQuery) {
+    event.preventDefault();
+    state.settingsQuery = "";
+    render({ preserveScroll: true });
+    return;
+  }
   if (state.intro && ["Escape", "Enter", " "].includes(event.key)) {
     event.preventDefault();
     dismissIntro();
@@ -2601,6 +2797,7 @@ function attachPlayerStage() {
   stage.onmouseleave = () => {
     // Pointer left the picture (theater mode / second monitor): hide right away.
     if (!state.player.playing || !stage.classList.contains("is-overlay") || playerScrubbing) return;
+    if (typeof audioPopOpen === "function" && audioPopOpen()) return;
     if (playerKeyboardModality && stage.contains(document.activeElement)) return;
     hidePlayerControls(stage);
   };
@@ -2610,7 +2807,7 @@ function attachPlayerStage() {
 
   // Drops on the player are handled by the window-wide drop handler (initDropBridge).
 
-  const ignoreFrameClick = (event) => Boolean(event.target.closest("button, input, a, [data-player-folder-rail], .player-error"));
+  const ignoreFrameClick = (event) => Boolean(event.target.closest("button, input, a, [data-player-folder-rail], .player-error, .au-pop"));
   // Single click toggles playback, double click toggles fullscreen (the two
   // single clicks cancel each other out, like most desktop players).
   playerDrop.onclick = (event) => {
@@ -3111,6 +3308,7 @@ async function confirmCurrentCapture(start) {
       toVault,
       vaultGroup: vaultGroup || "",
       cover: Boolean(state.capture.cover),
+      ...(typeof audioCapturePayload === "function" && !toVault && audioCapturePayload(capture) !== null ? { addAudio: audioCapturePayload(capture) } : {}),
       replace: (() => { const info = captureDupInfo(capture); return info && info.replace ? { kind: info.m.kind, id: info.m.id } : null; })(),
       start
     });
@@ -3425,14 +3623,11 @@ function renderPlayerSettings() {
   const on = state.settings?.saveResume !== false;
   const count = state.recent.length;
   return `
-    <section class="card settings-card">
-      <h2 class="h2">Trình phát</h2>
-      <div class="setting-row">
-        <div class="setting-text"><span class="setting-label">Lưu vị trí xem tiếp</span><span class="setting-hint">Nhớ chỗ đang xem của ${maxRecentEntries} video gần nhất để mở lại đúng chỗ, trên máy này và Remote iPhone. Video trong Kho riêng luôn được nhớ.</span></div>
-        <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Lưu vị trí xem tiếp" data-action="toggle-save-resume"><span class="switch-knob"></span></button>
-      </div>
-      ${count ? `<button type="button" class="btn secondary" data-action="clear-recent">Xoá lịch sử xem tiếp (${count} video)</button>` : ""}
-    </section>`;
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Lưu vị trí xem tiếp</span><span class="setting-hint">Nhớ chỗ đang xem của ${maxRecentEntries} video gần nhất để mở lại đúng chỗ, trên máy này và Remote iPhone. Video trong Kho riêng luôn được nhớ.</span></div>
+      <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Lưu vị trí xem tiếp" data-action="toggle-save-resume"><span class="switch-knob"></span></button>
+    </div>
+    ${count ? `<div class="sg-tail"><button type="button" class="btn secondary" data-action="clear-recent">Xoá lịch sử xem tiếp (${count} video)</button></div>` : ""}`;
 }
 
 function clearRecentHistory() {
@@ -3725,6 +3920,9 @@ function ensureMainPlayerVideoSource(video) {
   if (video.dataset.sourceToken === String(p.sourceToken) && video.dataset.videoUrl === p.videoUrl) return;
   video.dataset.sourceToken = String(p.sourceToken);
   video.dataset.videoUrl = p.videoUrl;
+  // Vault media is served with CORS headers: an anonymous-CORS load lets the sound chain (audio.js) read it.
+  if (/^visubly-vault:/i.test(p.videoUrl)) video.crossOrigin = "anonymous";
+  else video.removeAttribute("crossorigin");
   video.src = p.videoUrl;
   video.load();
 }
@@ -3735,7 +3933,8 @@ function attachMainPlayer() {
 
   ensureMainPlayerVideoSource(video);
   video.muted = state.player.muted;
-  video.volume = state.player.volume;
+  video.volume = Math.min(1, state.player.volume);
+  if (typeof audioAttach === "function") audioAttach(video);
   const sourceToken = video.dataset.sourceToken;
   const isCurrentSource = () => sourceToken === String(state.player.sourceToken);
 
@@ -3804,8 +4003,8 @@ function attachMainPlayer() {
   video.onvolumechange = () => {
     if (!isCurrentSource()) return;
     state.player.muted = video.muted || video.volume === 0;
-    state.player.volume = video.volume;
-    if (video.volume > 0) state.player.lastVolume = video.volume;
+    state.player.volume = volumeFromVideo(video);
+    if (video.volume > 0) state.player.lastVolume = state.player.volume;
     savePlayerPrefs();
     updatePlayerUi();
   };
@@ -4180,9 +4379,9 @@ function loadPlayerPrefs() {
     const prefs = JSON.parse(window.localStorage.getItem(playerPrefsKey) || "null");
     if (!prefs || typeof prefs !== "object") return;
     const volume = Number(prefs.volume);
-    if (Number.isFinite(volume)) state.player.volume = Math.min(1, Math.max(0, volume));
+    if (Number.isFinite(volume)) state.player.volume = Math.min(2, Math.max(0, volume));
     const lastVolume = Number(prefs.lastVolume);
-    if (Number.isFinite(lastVolume) && lastVolume > 0) state.player.lastVolume = Math.min(1, lastVolume);
+    if (Number.isFinite(lastVolume) && lastVolume > 0) state.player.lastVolume = Math.min(2, lastVolume);
     state.player.muted = Boolean(prefs.muted);
     if (typeof prefs.theater === "boolean") state.player.theater = prefs.theater;
     if (typeof prefs.subtitleOn === "boolean") state.player.subtitleOn = prefs.subtitleOn;
@@ -4382,11 +4581,13 @@ function updatePlayerUi() {
     muteButton.classList.toggle("danger", p.muted);
   }
 
-  const visibleVolume = p.muted ? 0 : p.volume;
+  const volumeMax = typeof playerVolumeMax === "function" ? playerVolumeMax() : 1;
+  const visibleVolume = p.muted ? 0 : Math.min(volumeMax, p.volume);
   const volumeSlider = document.querySelector("[data-volume-slider]");
   if (volumeSlider) {
+    if (Number(volumeSlider.max) !== volumeMax) volumeSlider.max = String(volumeMax);
     if (document.activeElement !== volumeSlider || Number(volumeSlider.value) !== visibleVolume) volumeSlider.value = String(visibleVolume);
-    volumeSlider.style.setProperty("--volume-level", `${visibleVolume * 100}%`);
+    volumeSlider.style.setProperty("--volume-level", `${(visibleVolume / volumeMax) * 100}%`);
     volumeSlider.setAttribute("aria-valuetext", `${Math.round(visibleVolume * 100)}%`);
   }
 
@@ -4411,26 +4612,36 @@ function toggleMainMute() {
   const video = document.getElementById("mainPlayerVideo");
   if (!video) return;
   if (video.muted || video.volume === 0) {
-    video.volume = state.player.lastVolume || 0.8;
+    const back = state.player.lastVolume || 0.8;
+    state.player.volume = back;
+    video.volume = Math.min(1, back);
     video.muted = false;
   } else {
     video.muted = true;
   }
   state.player.muted = video.muted;
-  state.player.volume = video.volume;
+  state.player.volume = volumeFromVideo(video);
+  if (typeof audioVolumeChanged === "function") audioVolumeChanged();
   savePlayerPrefs();
   updatePlayerUi();
+}
+
+// The element's volume stops at 1; above that (200 % boost, audio.js) the extra part is a gain in the sound chain.
+function volumeFromVideo(video) {
+  return video.volume >= 0.999 && state.player.volume > 1 ? state.player.volume : video.volume;
 }
 
 function setMainPlayerVolume(value) {
   const video = document.getElementById("mainPlayerVideo");
   if (!video) return;
-  const nextVolume = Math.min(1, Math.max(0, Math.round((Number(value) || 0) * 100) / 100));
-  video.volume = nextVolume;
-  video.muted = nextVolume === 0;
+  const max = typeof playerVolumeMax === "function" ? playerVolumeMax() : 1;
+  const nextVolume = Math.min(max, Math.max(0, Math.round((Number(value) || 0) * 100) / 100));
   state.player.volume = nextVolume;
+  video.volume = Math.min(1, nextVolume);
+  video.muted = nextVolume === 0;
   state.player.muted = video.muted;
   if (nextVolume > 0) state.player.lastVolume = nextVolume;
+  if (typeof audioVolumeChanged === "function") audioVolumeChanged();
   savePlayerPrefs();
   updatePlayerUi();
   showPlayerControls();
@@ -4452,8 +4663,8 @@ function suspendMainPlayerForNavigation() {
   state.player.currentTime = video.currentTime || state.player.currentTime || 0;
   state.player.duration = Number.isFinite(video.duration) ? video.duration : state.player.duration;
   state.player.muted = video.muted || video.volume === 0;
-  state.player.volume = video.volume;
-  if (video.volume > 0) state.player.lastVolume = video.volume;
+  state.player.volume = volumeFromVideo(video);
+  if (video.volume > 0) state.player.lastVolume = state.player.volume;
 
   try {
     video.pause();
@@ -4574,6 +4785,7 @@ function hidePlayerControls(stage) {
 // error, or while a control has keyboard focus.
 function playerControlsPinned(stage) {
   if (playerScrubbing) return true;
+  if (typeof audioPopOpen === "function" && audioPopOpen()) return true;
   if (stage.querySelector(".player-console:hover, .player-folder-rail:hover, .player-error")) return true;
   const active = document.activeElement;
   return Boolean(playerKeyboardModality && active && stage.contains(active) && active.closest(".player-console, .player-folder-rail"));

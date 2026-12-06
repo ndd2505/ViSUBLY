@@ -881,10 +881,20 @@ class VaultJobs extends EventEmitter {
         this._stage(job, "trash");
         const failed = [];
         for (const target of targets) {
+          // A staging copy (download into the vault) that is playing right now stays until the player lets it go;
+          // vault-ipc deletes it then (or on lock / next start). One that cannot be deleted is retried the same way.
+          if (job.options.discardSource && this.o.keepStaging && this.o.keepStaging(target)) {
+            if (this.o.onStagingLeft) this.o.onStagingLeft(target);
+            continue;
+          }
           try {
             if (job.options.discardSource) await fsp.rm(target, { force: true });
             else await this.o.trash(target);
           } catch (error) {
+            if (job.options.discardSource && this.o.onStagingLeft) {
+              this.o.onStagingLeft(target);
+              continue;
+            }
             failed.push({ path: target, reason: (error && error.message) || "" });
           }
         }

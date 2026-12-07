@@ -201,6 +201,76 @@ export function frameBlocked(raw, ua, now = Date.now()) {
   }
 }
 
+/**
+ * Site mode (PC app 1.6.1+, its device check answers site >= 1): this page runs the Remote itself. The PC sends the
+ * whole Remote page (POST /api/remote-bundle) and it runs in a sandboxed srcdoc frame here, so the address bar stays on
+ * visubly.duytheegg.xyz and Safari has no home-network address to refuse framing. The sandbox has no storage and no
+ * access to this page's: each PC's Remote settings (view, auto-next, subtitle size, resume positions) are kept here
+ * per PC and handed in when the frame opens. If the frame cannot reach the PC (the browser blocks it), the page falls
+ * back to framing the PC's address, or opening it, and remembers that for this browser for a week (NODOC_KEY).
+ */
+export const NODOC_KEY = 'visubly.remote.nodoc.v1';
+export const DOC_STORE_KEY = 'visubly.remote.docstore.v1';
+export const DOC_STORE_MAX = 200 * 1024; // characters per PC; past this the oldest resume positions are dropped
+export const DOC_SANDBOX = 'allow-scripts allow-forms allow-presentation allow-popups allow-popups-to-escape-sandbox';
+// local-network(-access): Chromium asks before a frame reaches the home network and needs the frame allowed to ask.
+export const DOC_ALLOW = 'fullscreen; picture-in-picture; autoplay; encrypted-media; local-network-access; local-network';
+
+/** The site-mode version a PC's answer reports (0 = frame its address as before). */
+export const siteMode = (data) => {
+  const n = Number(data && data.site);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+};
+
+/** One PC's saved Remote settings: an object of string values, empty when missing or broken. */
+export function readDocStore(raw, pcId) {
+  try {
+    const all = JSON.parse(raw || '{}');
+    const one = all && typeof all === 'object' ? all[pcId] : null;
+    const out = {};
+    if (one && typeof one === 'object') for (const [k, v] of Object.entries(one)) if (typeof v === 'string') out[k] = v;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** The whole store with one PC's settings replaced (capped; dropped PCs stay as they are). */
+export function writeDocStore(raw, pcId, data) {
+  let all = {};
+  try { const v = JSON.parse(raw || '{}'); if (v && typeof v === 'object' && !Array.isArray(v)) all = v; } catch { /* start over */ }
+  const one = {};
+  if (data && typeof data === 'object') for (const [k, v] of Object.entries(data)) if (typeof k === 'string' && typeof v === 'string') one[k] = v;
+  // Too big: drop resume positions (vs_r:) oldest first, then give up on the rest rather than fill the phone.
+  let size = JSON.stringify(one).length;
+  if (size > DOC_STORE_MAX) {
+    const resumes = Object.keys(one).filter((k) => k.startsWith('vs_r:')).map((k) => {
+      let t = 0;
+      try { t = Number(JSON.parse(one[k]).t) || 0; } catch { /* no time */ }
+      return { k, t };
+    }).sort((a, b) => a.t - b.t);
+    for (const r of resumes) {
+      if (size <= DOC_STORE_MAX) break;
+      size -= JSON.stringify(r.k).length + JSON.stringify(one[r.k]).length + 2;
+      delete one[r.k];
+    }
+    if (JSON.stringify(one).length > DOC_STORE_MAX) return JSON.stringify({ ...all, [pcId]: {} });
+  }
+  all[pcId] = one;
+  return JSON.stringify(all);
+}
+
+/** The PC's Remote page with this PC's saved settings put in before its own script (for the srcdoc frame). */
+export function docWithStore(html, store) {
+  const data = JSON.stringify(store && typeof store === 'object' ? store : {}).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  const tag = '<script>window.__VISUBLY_STORE__ = ' + data + ';</script>';
+  const s = String(html || '');
+  const i = s.search(/<head[^>]*>/i);
+  if (i < 0) return tag + s;
+  const end = s.indexOf('>', i) + 1;
+  return s.slice(0, end) + tag + s.slice(end);
+}
+
 /** The PC opened straight from the Home Screen icon ("Mở thẳng máy này"). */
 export const DEFAULT_KEY = 'visubly.remote.default.v1';
 /** When the page last opened that PC by itself: a second launch within AUTO_GAP_MS shows the list instead (PC off). */

@@ -183,3 +183,34 @@ test('a browser that showed an empty frame opens the Remote directly for a week 
   assert.equal(frameBlocked(mark, safari, t0 - 1000), false, 'clock moved back: try again');
   for (const bad of [null, '', 'x', '{}', '{"ua":1,"at":"y"}', 'null']) assert.equal(frameBlocked(bad, safari, t0), false);
 });
+
+test('site mode: PC version, per-PC Remote settings (capped) and the page with them put in', async () => {
+  const { siteMode, readDocStore, writeDocStore, docWithStore, DOC_STORE_MAX, DOC_SANDBOX } = await import('../lib/remote-core.mjs');
+  assert.equal(siteMode({ site: 1 }), 1);
+  assert.equal(siteMode({}), 0, 'PC app 1.6.0 and older: frame its address');
+  assert.equal(siteMode({ site: 'x' }), 0);
+  assert.equal(siteMode(null), 0);
+  // one store, one entry per PC; other PCs untouched; only string values kept
+  let raw = writeDocStore(null, 'pcaaaaaaaa', { vs_auto: '0', vs_sub: 'l', bad: 3 });
+  raw = writeDocStore(raw, 'pcbbbbbbbb', { vs_view: 'grid' });
+  assert.deepEqual(readDocStore(raw, 'pcaaaaaaaa'), { vs_auto: '0', vs_sub: 'l' });
+  assert.deepEqual(readDocStore(raw, 'pcbbbbbbbb'), { vs_view: 'grid' });
+  assert.deepEqual(readDocStore(raw, 'pccccccccc'), {});
+  assert.deepEqual(readDocStore('not json', 'pcaaaaaaaa'), {});
+  assert.deepEqual(readDocStore(writeDocStore('[1,2]', 'p', { a: 'b' }), 'p'), { a: 'b' }, 'a broken store starts over');
+  // too big: the oldest resume positions go first, settings stay
+  const big = { vs_auto: '1' };
+  for (let i = 0; i < 4000; i++) big['vs_r:folder/video ' + i + '.mp4'] = JSON.stringify({ p: 100 + i, d: 3600, t: 1_000_000 + i });
+  const kept = readDocStore(writeDocStore(null, 'p', big), 'p');
+  assert.ok(JSON.stringify(kept).length <= DOC_STORE_MAX);
+  assert.equal(kept.vs_auto, '1');
+  assert.ok(kept['vs_r:folder/video 3999.mp4'] && !kept['vs_r:folder/video 0.mp4'], 'newest positions kept, oldest dropped');
+  // the page gets the settings before its own script, and saved text cannot end that script early
+  const page = '<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8"></head><body><script>window.__VISUBLY__ = {};</script></body></html>';
+  const doc = docWithStore(page, { 'vs_r:</script><img src=x onerror=alert(1)>': '1' });
+  assert.ok(doc.startsWith('<!DOCTYPE html><html lang="vi"><head><script>window.__VISUBLY_STORE__ = {'));
+  assert.equal((doc.match(/<\/script>/g) || []).length, 2, 'only the two real script ends');
+  assert.ok(doc.indexOf('__VISUBLY_STORE__') < doc.indexOf('__VISUBLY__ ='));
+  // the frame never gets this site's origin
+  assert.ok(!DOC_SANDBOX.includes('allow-same-origin') && DOC_SANDBOX.includes('allow-scripts'));
+});

@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Dict } from '@/content/dict';
 import {
-  AUTO_KEY, DEFAULT_KEY, LEGACY_STORE_KEY, NOFRAME_KEY, STORE_KEY, fallbackUrl, frameBlockMark, frameBlocked, frameUrl, parseLink, parseManual, parseScan, pruneExpired,
+  AUTO_KEY, DEFAULT_KEY, DOC_ALLOW, DOC_SANDBOX, DOC_STORE_KEY, LEGACY_STORE_KEY, NODOC_KEY, NOFRAME_KEY, STORE_KEY, docWithStore, fallbackUrl, frameBlockMark, frameBlocked,
+  frameUrl, parseLink, parseManual, parseScan, pruneExpired, readDocStore, siteMode, writeDocStore,
   relativeTime, sanitizePcs, secureOrigin, shouldAutoOpen, touchPc, untilText, upsertPc, upsertSecure,
   type SavedPc, type SecureLink,
 } from '@/lib/remote-core.mjs';
@@ -19,7 +20,8 @@ type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice?: Promise
 type Why = { code: 'timeout' | 'network' | 'status' | 'frame'; n?: number };
 type View =
   | { kind: 'connecting'; name: string }
-  | { kind: 'frame'; pc: SavedPc; src: string; origin: string; ready: boolean }
+  // doc: site mode, the PC's Remote page run here in a sandboxed srcdoc frame (src is then unused).
+  | { kind: 'frame'; pc: SavedPc; src: string; origin: string; ready: boolean; doc?: string }
   // secure: the PC's own HTTPS address (the frame stayed empty); otherwise its plain http address.
   | { kind: 'fallback'; name: string; url: string; addr: string; left: number; secure?: boolean; why?: Why }
   | { kind: 'expired'; name: string }
@@ -110,6 +112,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
   const frameOpen = useRef(false);
   const pushed = useRef(false);
   const frameReady = useRef(false);
+  const iframe = useRef<HTMLIFrameElement>(null);
   viewRef.current = view;
 
   useEffect(() => {
@@ -160,12 +163,19 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       }
     }
 
-    // Messages from the framed Remote (remote-web/remote.js, embed mode), only from the PC being shown.
+    // Messages from the framed Remote (remote-web/remote.js, embed mode), only from the PC being shown: by its origin,
+    // or in site mode (sandboxed srcdoc, origin "null") by being this page's own frame.
     const onMsg = (e: MessageEvent) => {
       const v = viewRef.current;
-      const d = e.data as { source?: string; type?: string } | null;
-      if (!v || v.kind !== 'frame' || e.origin !== v.origin || !d || d.source !== 'visubly-remote') return;
-      if (d.type === 'ready') {
+      const d = e.data as { source?: string; type?: string; data?: unknown } | null;
+      if (!v || v.kind !== 'frame' || !d || d.source !== 'visubly-remote') return;
+      const mine = v.doc ? Boolean(e.source) && e.source === (iframe.current && iframe.current.contentWindow) : e.origin === v.origin;
+      if (!mine) return;
+      if (d.type === 'store' && v.doc) {
+        try { localStorage.setItem(DOC_STORE_KEY, writeDocStore(localStorage.getItem(DOC_STORE_KEY), v.pc.id, d.data)); } catch { /* storage blocked or full */ }
+      } else if (d.type === 'trouble' && v.doc) {
+        docFailed(v.pc);
+      } else if (d.type === 'ready') {
         if (readyTimer.current) clearTimeout(readyTimer.current);
         readyTimer.current = null;
         frameReady.current = true;
@@ -243,6 +253,45 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     }, 1000);
   }
 
+  /**
+   * PC app 1.6.1+ (site >= 1): run its Remote here, in a sandboxed srcdoc frame, so the address bar stays on this site.
+   * Older PCs, a missing page or a browser that already failed this way: frame the PC's address (showFrame).
+   */
+  async function openPc(pc: SavedPc, site: number) {
+    if (!pc.lan || !pc.token) return;
+    let noDoc = false;
+    try { noDoc = frameBlocked(localStorage.getItem(NODOC_KEY), navigator.userAgent); } catch { /* storage blocked */ }
+    if (!site || noDoc) { showFrame(pc); return; }
+    const id = viewRun.current;
+    let html = '';
+    try {
+      const r = await postJson(`${secureOrigin(pc.lan.h, pc.lan.sp)}/api/remote-bundle`, { token: pc.token }, CLAIM_MS);
+      if (r.status === 200 && r.data && typeof r.data.html === 'string') html = r.data.html;
+    } catch { /* falls back below */ }
+    if (id !== viewRun.current) return;
+    if (!html) { showFrame(pc); return; }
+    let saved: Record<string, string> = {};
+    try { saved = readDocStore(localStorage.getItem(DOC_STORE_KEY), pc.id); } catch { /* storage blocked */ }
+    frameReady.current = false;
+    setView({ kind: 'frame', pc, src: '', origin: secureOrigin(pc.lan.h, pc.lan.sp), ready: false, doc: docWithStore(html, saved) });
+    openLayer();
+    readyTimer.current = setTimeout(() => { if (id === viewRun.current && !frameReady.current) docFailed(pc); }, READY_MS);
+  }
+
+  /** The Remote ran here but this browser keeps it from reaching the PC: frame the PC's address instead (same layer). */
+  function docFailed(pc: SavedPc) {
+    try { localStorage.setItem(NODOC_KEY, frameBlockMark(navigator.userAgent)); } catch { /* storage blocked */ }
+    clearTimers();
+    showFrame(pc);
+  }
+
+  /** The layer over the list gets its own history entry, so the back gesture returns to the list. Once per layer. */
+  function openLayer() {
+    if (frameOpen.current) return;
+    frameOpen.current = true;
+    try { history.pushState({ rmFrame: 1 }, ''); pushed.current = true; } catch { pushed.current = false; }
+  }
+
   function showFrame(pc: SavedPc) {
     if (!pc.lan || !pc.token) return;
     const src = frameUrl(pc);
@@ -256,8 +305,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     }
     frameReady.current = false;
     setView({ kind: 'frame', pc, src, origin: secureOrigin(pc.lan.h, pc.lan.sp), ready: false });
-    frameOpen.current = true;
-    try { history.pushState({ rmFrame: 1 }, ''); pushed.current = true; } catch { pushed.current = false; }
+    openLayer();
     const id = viewRun.current;
     readyTimer.current = setTimeout(() => { if (id === viewRun.current && !frameReady.current) frameFailed(pc); }, READY_MS);
   }
@@ -268,8 +316,9 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
     if (!v || v.kind !== 'frame' || frameReady.current) return;
     const id = viewRun.current;
     const pc = v.pc;
+    const doc = Boolean(v.doc);
     if (readyTimer.current) clearTimeout(readyTimer.current);
-    readyTimer.current = setTimeout(() => { if (id === viewRun.current && !frameReady.current) frameFailed(pc); }, LOADED_GRACE_MS);
+    readyTimer.current = setTimeout(() => { if (id === viewRun.current && !frameReady.current) (doc ? docFailed : frameFailed)(pc); }, LOADED_GRACE_MS);
   }
 
   /**
@@ -308,7 +357,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       const next = touchPc(load(), p.id, { expiresAt: Number(r.data.expiresAt) || undefined });
       store(next);
       setPcs(next);
-      showFrame(next.find((x) => x.id === p.id) || p);
+      await openPc(next.find((x) => x.id === p.id) || p, siteMode(r.data));
       return;
     }
     if (r && r.status === 401) {
@@ -338,7 +387,7 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
       const next = upsertSecure(load(), { link: { ...link, name }, token: token.toLowerCase() });
       store(next);
       setPcs(next);
-      showFrame(next[0]);
+      await openPc(next[0], siteMode(r && r.data));
       return;
     }
     if (r && r.status === 401) { setView({ kind: 'qrUsed' }); return; }
@@ -561,7 +610,13 @@ export default function RemoteClient({ t, lang }: { t: T; lang: Lang }) {
               {/* Hidden until its Remote says "ready" (an empty frame is never shown); the opening card covers it.
                   local-network(-access): lets the frame reach the PC on the home network where a browser asks for it. */}
               <div className={view.ready ? 'rm-framewrap' : 'rm-framewrap rm-wait'}>
-                <iframe className="rm-iframe" src={view.src} title={fill(t.frameTitle, view.pc.name)} allow="fullscreen; picture-in-picture; autoplay; encrypted-media; local-network-access; local-network" referrerPolicy="no-referrer" onLoad={onFrameLoad} />
+                {view.doc ? (
+                  // Site mode: the PC's page runs here without this site's origin (no allow-same-origin), so it can
+                  // read nothing of this page; its settings come in and go out by message (DOC_STORE_KEY).
+                  <iframe key="doc" ref={iframe} className="rm-iframe" srcDoc={view.doc} sandbox={DOC_SANDBOX} title={fill(t.frameTitle, view.pc.name)} allow={DOC_ALLOW} referrerPolicy="no-referrer" onLoad={onFrameLoad} />
+                ) : (
+                  <iframe key="url" ref={iframe} className="rm-iframe" src={view.src} title={fill(t.frameTitle, view.pc.name)} allow="fullscreen; picture-in-picture; autoplay; encrypted-media; local-network-access; local-network" referrerPolicy="no-referrer" onLoad={onFrameLoad} />
+                )}
               </div>
               {!view.ready && (
                 <div className="rm-state rm-over" role="dialog" aria-modal="true" aria-labelledby="rm-state-title">

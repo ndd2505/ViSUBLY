@@ -25,6 +25,15 @@ export function upsertPc(list: SavedPc[], entry: ParsedPc, now?: Date): SavedPc[
 export function sanitizePcs(raw: unknown): SavedPc[];
 export function relativeTime(iso: string, lang: string, now?: Date): string;
 export function untilText(ms: number, lang: string): string;
+export const NODOC_KEY: string;
+export const DOC_STORE_KEY: string;
+export const DOC_STORE_MAX: number;
+export const DOC_SANDBOX: string;
+export const DOC_ALLOW: string;
+export function siteMode(data: unknown): number;
+export function readDocStore(raw: string | null, pcId: string): Record<string, string>;
+export function writeDocStore(raw: string | null, pcId: string, data: unknown): string;
+export function docWithStore(html: string, store: Record<string, string>): string;
 export const DEFAULT_KEY: string;
 export const AUTO_KEY: string;
 export const AUTO_GAP_MS: number;

@@ -93,6 +93,57 @@
     });
   }
 
+  // Site mode (PC app 1.6.1): the Remote runs in a sandboxed srcdoc frame of this page. The same three things from
+  // inside such a frame: fetch, WebSocket, video.
+  function inFrame(o) {
+    function send(k, v) { parent.postMessage({ lab: 1, k: k, v: v }, '*'); }
+    var t0 = Date.now();
+    fetch(o.origin + '/api/device-check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: o.token }), cache: 'no-store' })
+      .then(function (r) { send('fetch', (r.ok ? '' : '✗ ') + 'HTTP ' + r.status + ' · ' + (Date.now() - t0) + ' ms'); }, function (e) { send('fetch', '✗ ' + e.message); })
+      .then(function () {
+        return new Promise(function (res) {
+          var t = Date.now(), opened = false, ws;
+          try { ws = new WebSocket(o.origin.replace(/^https/, 'wss') + '/ws?token=' + encodeURIComponent(o.token)); } catch (e) { send('ws', '✗ ' + e.message); return res(); }
+          ws.onopen = function () { opened = true; send('ws', 'mở được · ' + (Date.now() - t) + ' ms'); ws.close(); res(); };
+          ws.onerror = function () { if (!opened) { opened = true; send('ws', '✗ lỗi kết nối'); res(); } };
+          setTimeout(function () { if (!opened) { opened = true; send('ws', '✗ hết 8 giây'); res(); } }, 8000);
+        });
+      })
+      .then(function () {
+        return new Promise(function (res) {
+          if (!o.src) { send('video', 'bỏ qua'); return res(); }
+          var v = document.getElementById('v'), t = Date.now(), done = false;
+          function end(text) { if (!done) { done = true; send('video', text); res(); } }
+          v.onloadedmetadata = function () { end('đọc được, dài ' + Math.round(v.duration || 0) + ' giây · ' + (Date.now() - t) + ' ms'); };
+          v.onerror = function () { end('✗ lỗi video ' + (v.error ? v.error.code : '')); };
+          setTimeout(function () { end('✗ hết 12 giây'); }, 12000);
+          v.src = o.src;
+          v.load();
+        });
+      })
+      .then(function () { send('done', 1); });
+  }
+  function frameTests(o) {
+    return new Promise(function (res) {
+      var f = document.createElement('iframe');
+      f.setAttribute('sandbox', 'allow-scripts');
+      f.setAttribute('allow', 'autoplay; local-network-access; local-network');
+      f.style.cssText = 'position:absolute;left:-9999px;width:2px;height:2px;border:0';
+      var code = '(' + inFrame.toString() + ')(' + JSON.stringify(o) + ');';
+      f.srcdoc = '<!DOCTYPE html><meta charset="utf-8"><video id="v" playsinline muted></video><script>' + code.replace(/<\//g, '<\\/') + '<' + '/script>';
+      var out = {}, finished = false;
+      function finish() { if (finished) return; finished = true; window.removeEventListener('message', on); f.remove(); res(out); }
+      function on(e) {
+        if (e.source !== f.contentWindow || !e.data || !e.data.lab) return;
+        out[e.data.k] = e.data.v;
+        if (e.data.k === 'done') finish();
+      }
+      window.addEventListener('message', on);
+      document.body.appendChild(f);
+      setTimeout(finish, 25000);
+    });
+  }
+
   (async function () {
     var r = row('1. Gọi dữ liệu (fetch, kiểm tra máy)');
     try {
@@ -157,6 +208,20 @@
       var txt = await c.text();
       r(c.ok && txt.length > 1000, 'HTTP ' + c.status + ', ' + Math.round(txt.length / 1024) + ' KB');
     } catch (e) { r(false, e.message); }
+    r = row('9. Trang Remote cho chế độ mới (app 1.6.1)');
+    try {
+      var bu = await race(post('/api/remote-bundle', { token: pc.token }), 8000);
+      var bj = null; try { bj = await bu.json(); } catch (e) {}
+      r(bu.status === 200 && bj && typeof bj.html === 'string', 'HTTP ' + bu.status + (bu.status === 404 ? ' (app trên máy tính là bản cũ)' : bj && bj.html ? ', ' + Math.round(bj.html.length / 1024) + ' KB' : ''));
+    } catch (e) { r(false, e.message); }
+    var r10 = row('10. Trong khung của trang: fetch');
+    var r11 = row('11. Trong khung của trang: WebSocket');
+    var r12 = row('12. Trong khung của trang: video');
+    var fr = await frameTests({ origin: origin, token: pc.token, src: src });
+    var mark = function (v) { return v === undefined ? false : v === 'bỏ qua' ? null : String(v).charAt(0) !== '✗'; };
+    r10(mark(fr.fetch), fr.fetch || 'không có trả lời từ khung');
+    r11(mark(fr.ws), fr.ws || 'không có trả lời từ khung');
+    r12(mark(fr.video), fr.video || 'không có trả lời từ khung');
     row('Xong')(true, 'Chụp màn hình gửi lại nhé');
   })();
 })();

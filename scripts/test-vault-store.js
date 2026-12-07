@@ -193,6 +193,53 @@ function writeVideo(dir, name, bytes) {
     check("resume runs it", jobsPause.list()[0].status === "done");
     const bigItem = (await vault.listItems()).find((it) => it.size === bigBytes.length);
 
+    // "Tạm dừng" on one card: two imports side by side, only that one stops (1.6.2 fix: it used to pause the queue)
+    {
+      const before2 = (await vault.listItems()).length;
+      const pa = writeVideo(src, "side-a.mp4", crypto.randomBytes(24 * 1024 * 1024));
+      const pb = writeVideo(src, "side-b.mp4", crypto.randomBytes(24 * 1024 * 1024));
+      const jobsSide = makeJobs(() => vault, { forceCopy: true, parallelOk: () => true });
+      const [ia, ib] = jobsSide.enqueueImport([{ path: pa }, { path: pb }], {});
+      const byId = (id) => jobsSide.list().find((j) => j.id === id);
+      const bothRunning = await new Promise((resolve) => {
+        const t = setTimeout(() => resolve(false), 10000);
+        const look = () => {
+          if (byId(ia).status === "running" && byId(ib).status === "running") { clearTimeout(t); jobsSide.off("update", look); resolve(true); }
+        };
+        jobsSide.on("update", look);
+        look();
+      });
+      check("two imports run side by side", bothRunning);
+      check("pause() refuses a job that is not running", jobsSide.pause("nope") === false);
+      check("pause one job", jobsSide.pause(ia) === true && byId(ia).pauseWanted === true && byId(ib).pauseWanted === false);
+      const bDone = await new Promise((resolve) => {
+        const t = setTimeout(() => resolve(false), 30000);
+        const look = () => { if (byId(ib).status === "done") { clearTimeout(t); jobsSide.off("update", look); resolve(true); } };
+        jobsSide.on("update", look);
+        look();
+      });
+      const aWhile = byId(ia);
+      check("the other job runs on to the end", bDone, JSON.stringify([byId(ib).status, byId(ib).error]));
+      check("the paused job waits (not the whole queue)", aWhile.status === "paused" && aWhile.percent < 100 && jobsSide.summary().paused === false, `${aWhile.status} ${aWhile.percent}`);
+      const pctPaused = aWhile.bytesDone;
+      await new Promise((r) => setTimeout(r, 300));
+      check("…and does not move while paused", byId(ia).bytesDone === pctPaused);
+      check("resume that job", jobsSide.resume(ia) === true && byId(ia).pauseWanted === false);
+      await idle(jobsSide);
+      check("resumed job finishes", byId(ia).status === "done", JSON.stringify([byId(ia).status, byId(ia).error]));
+      check("both imported", (await vault.listItems()).length === before2 + 2);
+      // "Tiếp tục tất cả" also resumes a job paused on its own card
+      const pc = writeVideo(src, "side-c.mp4", crypto.randomBytes(24 * 1024 * 1024));
+      const [ic] = jobsSide.enqueueImport([{ path: pc }], {});
+      await new Promise((r) => { const look = () => { if (byId(ic).status === "running") { jobsSide.off("update", look); r(); } }; jobsSide.on("update", look); look(); });
+      jobsSide.pause(ic);
+      jobsSide.pauseAll();
+      jobsSide.resumeAll();
+      await idle(jobsSide);
+      check("resume all clears a single pause", byId(ic).status === "done" && !byId(ic).userPaused, byId(ic).status);
+      for (const it of (await vault.listItems()).filter((x) => /^side-/.test(x.title))) await vault.deleteItem(it.id);
+    }
+
     // "Đưa lên đầu": the prioritized job runs before the ones queued earlier
     const prioCount = (await vault.listItems()).length;
     const startOrder = [];

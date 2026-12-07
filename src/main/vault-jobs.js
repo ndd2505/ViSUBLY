@@ -171,7 +171,9 @@ class VaultJobs extends EventEmitter {
   list() {
     return this.jobs.map((job) => {
       const { ctl, ...rest } = job;
-      return { ...rest, stages: job.stages.map((key) => ({ key, label: STAGE_LABELS[key] || key })) };
+      // pauseWanted: "Tạm dừng" was pressed (this card or "tất cả") and the job stops at its next step.
+      const pauseWanted = (job.status === "running" || job.status === "paused") && Boolean(ctl && ctl.paused);
+      return { ...rest, pauseWanted, stages: job.stages.map((key) => ({ key, label: STAGE_LABELS[key] || key })) };
     });
   }
 
@@ -391,7 +393,7 @@ class VaultJobs extends EventEmitter {
   retry(id) {
     const job = this.jobs.find((j) => j.id === id);
     if (!job || !(job.status === "error" || job.status === "cancelled")) return false;
-    Object.assign(job, { status: "queued", error: null, warning: null, result: null, bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, finishedAt: null, encode: null });
+    Object.assign(job, { status: "queued", userPaused: false, error: null, warning: null, result: null, bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, finishedAt: null, encode: null });
     this._emit(true);
     this._pump();
     return true;
@@ -410,20 +412,47 @@ class VaultJobs extends EventEmitter {
     this._emit(true);
   }
 
+  /** "Tạm dừng tất cả": the running jobs stop at their next step and nothing new starts. */
   pauseAll() {
     this.paused = true;
     for (const r of this.runningList) r.job.ctl.paused = true;
     this._emit(true);
   }
 
+  /** "Tiếp tục tất cả": every job goes on, the ones paused on their own card too. */
   resumeAll() {
     this.paused = false;
+    for (const job of this.jobs) job.userPaused = false;
     for (const r of this.runningList) {
       r.job.ctl.paused = false;
       this._wake(r.job.ctl);
     }
     this._emit(true);
     this._pump();
+  }
+
+  /**
+   * "Tạm dừng" on one running job's card: only that job stops (at its next step); the other one running beside it
+   * and the queue go on. A job started again later (lock, "Chạy ngay") stays paused until it is resumed.
+   */
+  pause(id) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job || !this._runOf(job) || !job.ctl) return false;
+    job.userPaused = true;
+    job.ctl.paused = true;
+    this._emit(true);
+    return true;
+  }
+
+  /** "Tiếp tục" on one card: that job goes on, even while the queue as a whole is paused. */
+  resume(id) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job || !this._runOf(job) || !job.ctl) return false;
+    job.userPaused = false;
+    job.ctl.paused = false;
+    this._wake(job.ctl);
+    this._emit(true);
+    return true;
   }
 
   /**
@@ -515,7 +544,7 @@ class VaultJobs extends EventEmitter {
   }
 
   async _run(job) {
-    job.ctl = { cancelled: false, paused: this.paused, lockedAbort: false, preempted: false, waiters: [], samples: [], abort: new AbortController() };
+    job.ctl = { cancelled: false, paused: this.paused || Boolean(job.userPaused), lockedAbort: false, preempted: false, waiters: [], samples: [], abort: new AbortController() };
     Object.assign(job, { status: "running", startedAt: this.o.now(), bytesDone: 0, percent: 0, speed: 0, etaSec: null, error: null, warning: null, encode: null });
     this._emit(true);
     let outcome = "done";

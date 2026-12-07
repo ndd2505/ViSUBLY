@@ -390,6 +390,7 @@ async function auApplySink() {
     }
   }
   auApply();
+  auSyncVolumeKeys();
 }
 
 /** Called by app.js attachMainPlayer: route the player's <video> through the chain. */
@@ -527,6 +528,7 @@ async function auRefresh(fromChange) {
 }
 
 function auAfterDeviceChange() {
+  auSyncVolumeKeys();
   auPatchPop();
   auPatchChip();
   if (state.screen === "settings") render({ preserveScroll: true });
@@ -1218,4 +1220,39 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   });
 }
 if (desktop.audio && desktop.audio.onFixProgress) desktop.audio.onFixProgress(auOnFixProgress);
+
+// ---------- keyboard volume keys / knob ----------
+// The volume keys turn the Windows default device up or down. While ViSUBLY plays to another one (say the
+// WH-1000XM4 while Windows still points at the desk speakers), they would change a speaker nobody hears, so main
+// takes them for that time and they move the player's volume instead (2 % a step, like Windows). Paused, ended,
+// or playing to the default device: the keys go back to Windows.
+function auVolumeKeysWanted() {
+  const v = document.getElementById("mainPlayerVideo");
+  if (!v || !v.isConnected || v.paused || v.ended) return false;
+  if (!au.sinkLabel) return false; // Windows default: its own keys already reach what plays
+  const dev = auByLabel(au.sinkLabel);
+  return Boolean(dev && !dev.isDefault);
+}
+
+function auSyncVolumeKeys() {
+  const want = auVolumeKeysWanted();
+  if (want === Boolean(au.volumeKeys)) return;
+  au.volumeKeys = want;
+  if (desktop.audio && desktop.audio.volumeKeys) desktop.audio.volumeKeys(want).catch(() => {});
+}
+
+function auOnVolumeKey(key) {
+  if (!document.getElementById("mainPlayerVideo")) return;
+  if (key === "mute") toggleMainMute();
+  else adjustMainPlayerVolume(key === "up" ? 0.02 : -0.02);
+  if (typeof showPlayerControls === "function") showPlayerControls();
+}
+
+// Media events do not bubble: listen in the capture phase for the main player's play / pause / end.
+for (const type of ["play", "playing", "pause", "ended", "emptied"]) {
+  document.addEventListener(type, (event) => {
+    if (event.target && event.target.id === "mainPlayerVideo") auSyncVolumeKeys();
+  }, true);
+}
+if (desktop.audio && desktop.audio.onVolumeKey) desktop.audio.onVolumeKey(auOnVolumeKey);
 setTimeout(() => auRefresh(false), 1200);

@@ -70,7 +70,10 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     addTrack: (payload) => ipcRenderer.invoke("audio:addTrack", payload || {}),
     cancelTrack: (payload) => ipcRenderer.invoke("audio:cancelTrack", payload || {}),
     openMixer: () => ipcRenderer.invoke("audio:openMixer"),
-    onFixProgress: subscribe("audio:fixProgress")
+    onFixProgress: subscribe("audio:fixProgress"),
+    // Volume keys / knob routed to the player while it plays to a non-default speaker (main.js setVolumeKeys).
+    volumeKeys: (on) => ipcRenderer.invoke("media:volumeKeys", Boolean(on)),
+    onVolumeKey: subscribe("media:volumeKey")
   },
   toFileUrl: (filePath) => ipcRenderer.invoke("media:toFileUrl", filePath),
   scanVideoFolder: (folderPath, options) => ipcRenderer.invoke("media:scanVideoFolder", folderPath, options),
@@ -124,7 +127,10 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     // enhance-live.js stutter guard: GPU load samples while a video is being enhanced, and its decisions (logged).
     watchGpu: (on) => ipcRenderer.invoke("video:watchGpu", on),
     onGpuLoad: subscribe("video:gpu-load"),
-    guardEvent: (info) => ipcRenderer.invoke("video:guardEvent", info)
+    guardEvent: (info) => ipcRenderer.invoke("video:guardEvent", info),
+    // Seek bar pictures of a file on this PC: { ok, cloud, data } / keep them (seek-preview.js).
+    seekPreviewOpen: (filePath) => ipcRenderer.invoke("video:seekPreviewOpen", filePath),
+    seekPreviewSave: (filePath, data) => ipcRenderer.invoke("video:seekPreviewSave", filePath, data)
   },
   upscale: {
     getState: () => ipcRenderer.invoke("upscale:getState"),
@@ -196,6 +202,8 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     clearFinishedJobs: () => ipcRenderer.invoke("vault:clearFinishedJobs"),
     pauseJobs: () => ipcRenderer.invoke("vault:pauseJobs"),
     resumeJobs: () => ipcRenderer.invoke("vault:resumeJobs"),
+    pauseJob: (id) => ipcRenderer.invoke("vault:pauseJob", { id }),
+    resumeJob: (id) => ipcRenderer.invoke("vault:resumeJob", { id }),
     setPlayback: (active) => ipcRenderer.invoke("vault:setPlayback", { active }),
     // "Đang chờ mã hoá": the player holds a staging copy (job id) or lets it go ("").
     holdStaging: (jobId) => ipcRenderer.invoke("vault:holdStaging", { jobId: jobId || "" }),

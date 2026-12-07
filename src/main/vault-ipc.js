@@ -21,6 +21,7 @@ const hls = require("./vault-hls");
 const { VaultRemote, parseRange } = require("./vault-remote");
 const { hideVaultFolder } = require("./vault-hide");
 const dups = require("./download-dups");
+const { lowerPriority } = require("./proc-priority");
 
 const { vaultError } = vc;
 const SCHEME = "visubly-vault";
@@ -339,9 +340,9 @@ function setupVault(ctx) {
     return new Promise((resolve) => {
       const chunks = [];
       let bytes = 0;
-      const child = spawn(ctx.ffmpegPath, ["-hide_banner", "-loglevel", "error", ...inputArgs,
+      const child = lowerPriority(spawn(ctx.ffmpegPath, ["-hide_banner", "-loglevel", "error", ...inputArgs,
         "-vf", "scale=320:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
-      { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }));
       const timer = setTimeout(() => { try { child.kill(); } catch {} }, 20000);
       child.stdout.on("data", (d) => {
         bytes += d.length;
@@ -1681,6 +1682,8 @@ function setupVault(ctx) {
   handle("vault:clearFinishedJobs", async () => jobs.clearFinished());
   handle("vault:pauseJobs", async () => jobs.pauseAll());
   handle("vault:resumeJobs", async () => jobs.resumeAll());
+  handle("vault:pauseJob", async ({ id }) => ({ changed: jobs.pause(String(id || "")) }));
+  handle("vault:resumeJob", async ({ id }) => ({ changed: jobs.resume(String(id || "")) }));
   handle("vault:setPlayback", async ({ active }) => session.setPlayback(Boolean(active)));
   // The player shows a staging copy (job id) or lets it go (""); letting go deletes it if its job is done.
   handle("vault:holdStaging", async ({ jobId = "" }) => {

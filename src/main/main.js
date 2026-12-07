@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard, globalShortcut } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -15,6 +15,8 @@ const { setupUpscale } = require("./upscale-ipc");
 const { setupVault, SCHEME: VAULT_SCHEME, SCHEME_PRIVILEGES: VAULT_SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings } = require("./vault-ipc");
 const { isVaultFolderSync } = require("./vault-store");
 const dups = require("./download-dups");
+const { lowerPriority } = require("./proc-priority");
+const { createSeekPreviewStore } = require("./seek-preview");
 const { createAfterAll, powerCommand } = require("./after-all");
 
 // Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
@@ -86,6 +88,9 @@ const airplayPowerBlockerMode =
 const downloadStatePath = path.join(runtimePaths.userData, "download-queue.json");
 const maxParallelDownloadProcesses = 3;
 const downloadStateFlushMs = 300;
+// Progress ticks reach the window every 300 ms but the queue file at most every 2 s: a restart re-queues active
+// items from 0 %, so their progress on disk is never read back. Status changes are still written at once.
+const downloadPersistMs = 2000;
 const defaultSettings = Object.freeze({
   downloadDir: "",
   maxParallelDownloads: 2,
@@ -128,6 +133,7 @@ const downloadQueue = {
   localWorkers: defaultSettings.segmentWorkers
 };
 let downloadStateFlushTimer = null;
+let downloadPersistTimer = null;
 const activeNotifications = new Set();
 
 // Browser capture bridge (src/main/capture-bridge.js is optional; the app runs without it).
@@ -302,7 +308,10 @@ function createWindow() {
     mainWindow.focus();
   });
   // Hidden "Ghi từ trình phát" page windows must not keep the app running once the main window is gone.
-  mainWindow.on("closed", () => { if (pageRecorder) pageRecorder.cancelAll(); });
+  mainWindow.on("closed", () => { if (pageRecorder) pageRecorder.cancelAll(); setVolumeKeys(false); });
+  // A reload starts the page with no video: give the volume keys back until it asks again.
+  mainWindow.webContents.on("did-start-loading", () => setVolumeKeys(false));
+  mainWindow.webContents.on("render-process-gone", () => setVolumeKeys(false));
   mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
   mainWindow.once("ready-to-show", () => mainWindow.show());
   applySeasonIcon();
@@ -498,6 +507,10 @@ ipcMain.handle("video:reportStutter", async (_event, info = {}) => {
   logMain("warn", `Video enhancement turned off after stutter (dropped ${Math.round(Number(info.dropRatio || 0) * 100)}%).`);
   return setVideoEnhance(false, "stutter");
 });
+// Pictures over the seek bar: kept for files on this PC (seek-preview.js); Kho videos never come here.
+const seekPreview = createSeekPreviewStore({ dir: path.join(runtimePaths.cache, "seek-preview"), log: logMain });
+ipcMain.handle("video:seekPreviewOpen", (_event, filePath) => seekPreview.open(String(filePath || "")));
+ipcMain.handle("video:seekPreviewSave", (_event, filePath, data) => seekPreview.save(String(filePath || ""), data));
 ipcMain.handle("app:relaunch", () => {
   app.relaunch();
   app.quit();
@@ -661,6 +674,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  setVolumeKeys(false);
   if (afterAll) afterAll.dispose();
   setGpuLoadWatch(false);
   if (upscale) upscale.shutdown();
@@ -668,10 +682,7 @@ app.on("before-quit", () => {
   stopAirplayPowerBlocker("App is quitting.");
   stopCaptureBridge();
   if (pageRecorder) pageRecorder.cancelAll(); // hidden page windows would keep the app alive
-  if (downloadStateFlushTimer) {
-    clearTimeout(downloadStateFlushTimer);
-    downloadStateFlushTimer = null;
-  }
+  clearDownloadStateTimers();
   if (!gotSingleInstanceLock) return;
   for (const [itemId, child] of downloadQueue.processes.entries()) {
     const item = getDownloadItem(itemId);
@@ -730,6 +741,46 @@ ipcMain.handle("audio:cancelTrack", (_event, payload = {}) => {
   const file = item ? item.output : String(payload.path || "");
   return { ok: Boolean(file) && cancelAudioFix(file) };
 });
+// Keyboard volume keys / knob while ViSUBLY plays to a speaker that is not the Windows default (audio.js asks):
+// Windows would turn the default device up or down, not the one the user hears, so the keys are taken for that
+// time and move the player's volume instead. Released when the video stops, the output is the default again, the
+// page reloads or the app quits; Windows then handles them as usual.
+const volumeKeyMap = { VolumeUp: "up", VolumeDown: "down", VolumeMute: "mute" };
+let volumeKeysTaken = false;
+
+function setVolumeKeys(on) {
+  const want = Boolean(on);
+  if (want === volumeKeysTaken) return { ok: true, on: want };
+  if (want) {
+    const missed = [];
+    for (const [accelerator, key] of Object.entries(volumeKeyMap)) {
+      let taken = false;
+      try {
+        taken = globalShortcut.register(accelerator, () => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("media:volumeKey", key);
+        });
+      } catch {
+        taken = false;
+      }
+      if (!taken) missed.push(accelerator);
+    }
+    if (missed.length) logMain("warn", `Volume keys not taken (another app holds them?): ${missed.join(", ")}`);
+    volumeKeysTaken = true;
+    return { ok: missed.length < 3, on: true, missed };
+  }
+  for (const accelerator of Object.keys(volumeKeyMap)) {
+    try {
+      if (globalShortcut.isRegistered(accelerator)) globalShortcut.unregister(accelerator);
+    } catch {
+      // Nothing to release.
+    }
+  }
+  volumeKeysTaken = false;
+  return { ok: true, on: false };
+}
+
+ipcMain.handle("media:volumeKeys", (_event, on) => setVolumeKeys(on));
+
 ipcMain.handle("audio:openMixer", async () => {
   try {
     await shell.openExternal("ms-settings:apps-volume");
@@ -1722,7 +1773,7 @@ function startDownloadProcess(item) {
     fs.writeFileSync(itemPath, JSON.stringify(itemToRunnerJson(item), null, 2), "utf8");
     const args = ["download", "--item-file", itemPath, "--event-log-file", eventLogPath, "-o", item.output];
     pushFfmpegArg(args);
-    child = spawnEngine(args, ["ignore", "pipe", "pipe"]);
+    child = lowerPriority(spawnEngine(args, ["ignore", "pipe", "pipe"]));
   } catch (error) {
     item.status = "failed";
     item.phase = "failed";
@@ -1962,7 +2013,7 @@ function downloadCoverWanted(item) {
 /** Runs ffmpeg with args + a JPEG output; true when out was written. */
 function ffmpegToJpeg(args, out) {
   return new Promise((resolve) => {
-    const child = spawn(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", ...args, "-q:v", "3", out], { windowsHide: true, stdio: "ignore" });
+    const child = lowerPriority(spawn(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", ...args, "-q:v", "3", out], { windowsHide: true, stdio: "ignore" }));
     const timer = setTimeout(() => { try { child.kill(); } catch {} }, 30000);
     child.on("error", () => { clearTimeout(timer); resolve(false); });
     child.on("close", (code) => {
@@ -2060,7 +2111,8 @@ function applyRunnerEvent(itemId, event) {
   const item = getDownloadItem(itemId);
   if (!item) return;
   item.updatedAt = new Date().toISOString();
-  broadcastDownloadEvent({ ...event, itemId });
+  // The window only listens for a few rare events; progress and log lines reach it through the state snapshot.
+  if (!isNoisyDownloadEvent(event)) broadcastDownloadEvent({ ...event, itemId });
 
   if (event.event === "prepared" && event.item) {
     mergePreparedFields(item, event.item);
@@ -2591,12 +2643,18 @@ function downloadOutputPath(itemId) {
   return item?.output ? path.resolve(item.output) : "";
 }
 
+/**
+ * What the window gets. Request headers (cookies) never leave main, and logs travel only for rows that can show
+ * them ("Xem log" exists on failed / cancelled rows): this keeps every progress tick small.
+ */
 function downloadSnapshot() {
   trimDoneItems();
   return {
     items: downloadQueue.items.map((item) => {
       const copy = { ...item };
       delete copy.cancelRequested;
+      delete copy.headers;
+      if (copy.status !== "failed" && copy.status !== "canceled") delete copy.logs;
       return copy;
     }),
     parallelItems: downloadQueue.parallelItems,
@@ -2612,25 +2670,54 @@ function persistAndBroadcastDownloadState(options = {}) {
     return;
   }
 
+  if (!downloadPersistTimer) {
+    downloadPersistTimer = setTimeout(() => {
+      downloadPersistTimer = null;
+      persistDownloadQueue();
+    }, downloadPersistMs);
+  }
   if (downloadStateFlushTimer) return;
   downloadStateFlushTimer = setTimeout(() => {
     downloadStateFlushTimer = null;
-    flushDownloadState();
+    broadcastDownloadState();
   }, downloadStateFlushMs);
 }
 
-function flushDownloadState() {
+function clearDownloadStateTimers() {
   if (downloadStateFlushTimer) {
     clearTimeout(downloadStateFlushTimer);
     downloadStateFlushTimer = null;
   }
+  if (downloadPersistTimer) {
+    clearTimeout(downloadPersistTimer);
+    downloadPersistTimer = null;
+  }
+}
+
+function flushDownloadState() {
+  clearDownloadStateTimers();
   persistDownloadQueue();
   broadcastDownloadState();
 }
 
+/** The queue file keeps everything the window does not get (headers for retries, logs), written compact. */
 function persistDownloadQueue() {
-  const data = downloadSnapshot();
-  fs.writeFileSync(downloadStatePath, JSON.stringify(data, null, 2), "utf8");
+  trimDoneItems();
+  const data = {
+    items: downloadQueue.items.map((item) => {
+      const copy = { ...item };
+      delete copy.cancelRequested;
+      return copy;
+    }),
+    parallelItems: downloadQueue.parallelItems,
+    localWorkers: downloadQueue.localWorkers,
+    downloadDir: settings.downloadDir
+  };
+  try {
+    fs.writeFileSync(downloadStatePath, JSON.stringify(data), "utf8");
+  } catch (error) {
+    logMain("warn", `Could not save the download queue: ${error.message}`);
+  }
 }
 
 function loadDownloadQueue() {

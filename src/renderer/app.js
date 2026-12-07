@@ -754,7 +754,7 @@ function renderPasteBar(where) {
 
 function progressBar(percent, classes = "") {
   const value = Math.max(0, Math.min(100, Number(percent) || 0));
-  return `<div class="progress ${classes}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(value)}"><div class="progress-fill" style="width:${value}%"></div></div>`;
+  return `<div class="progress ${classes}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(value)}"><div class="progress-fill" style="transform:translateX(${value - 100}%)"></div></div>`;
 }
 
 // ---------- Downloads ----------
@@ -2102,8 +2102,14 @@ function renderPlayerConsole(m) {
         <span class="volume-value mono">${Math.round(visibleVolume * 100)}%</span>
       </div>
       <div class="player-scrubber" data-player-scrubber role="slider" tabindex="${noVideo ? "-1" : "0"}" aria-label="Tua video" aria-valuemin="0" aria-valuemax="${Math.round(p.duration || 0)}" aria-valuenow="${Math.round(p.currentTime || 0)}" aria-valuetext="${formatClock(p.currentTime)} trên ${formatClock(p.duration)}">
+        <div class="player-scrubber-hover" aria-hidden="true"></div>
         <div class="player-scrubber-fill" data-player-scrubber-fill style="width:${progress}%"></div>
-        <span class="player-scrubber-tooltip mono" data-player-scrubber-tooltip>${formatHoverClock(p.currentTime)}</span>
+        <span class="player-scrubber-mark" aria-hidden="true"></span>
+        <div class="scrub-card" data-scrub-card aria-hidden="true">
+          <span class="scrub-card-pic"><img data-scrub-img alt="" hidden><span class="scrub-card-wait">Đang lấy hình…</span></span>
+          <span class="scrub-card-time mono" data-player-scrubber-tooltip>${formatHoverClock(p.currentTime)}</span>
+          <span class="scrub-card-cue" data-scrub-cue hidden></span>
+        </div>
       </div>
       <span class="player-time mono">${formatClock(p.currentTime)} / ${formatClock(p.duration)}</span>
       <div class="player-view-actions">
@@ -2944,6 +2950,16 @@ function scrollChildIntoContainer(container, child, behavior = "auto") {
   container.scrollTo({ top: target, behavior });
 }
 
+/** The player's side panel brought up to date in place: the <video>, its controls and the list's scroll stay. */
+function patchPlayerSide() {
+  if (state.screen !== "player") return;
+  const aside = document.querySelector(".pv-side");
+  if (!aside) return;
+  const m = playerViewModel();
+  const side = playerSideModel(m);
+  if (!side || !morphElement(aside, renderPlayerSide(m, side))) render();
+}
+
 function patchPlayerStage() {
   const stage = document.querySelector("[data-player-stage]");
   if (!stage) return;
@@ -3180,16 +3196,100 @@ function scheduleDownloadRender() {
   }, 180);
 }
 
-// Screens that show downloads re-render; elsewhere only the sidebar badge is patched,
-// so a playing video's controls are never rebuilt by progress ticks.
+// Download ticks patch the screens that show downloads in place (morphElement): only the texts, bars and rows that
+// changed are touched, so an open dialog ("Tải video này?"), a focused field, an open list or a hovered button is
+// never rebuilt. Elsewhere only the sidebar badge is patched, so a playing video's controls stay untouched.
 function onDownloadsChanged() {
-  if (state.screen === "download" || state.screen === "home") render({ preserveScroll: true });
-  else refreshSidebar();
+  if (state.screen === "download" || state.screen === "home") {
+    if (!patchScreen()) render({ preserveScroll: true });
+    refreshSidebar();
+  } else {
+    refreshSidebar();
+  }
+}
+
+/** Brings the current screen up to date in place. False when it cannot (another screen is on, or none yet). */
+function patchScreen() {
+  if (state.screen !== lastRenderedScreen) return false;
+  const screen = root.querySelector(".main > .screen");
+  if (!screen) return false;
+  return morphElement(screen, renderScreen());
 }
 
 function refreshSidebar() {
   const sidebar = document.querySelector("[data-sidebar]");
-  if (sidebar) sidebar.outerHTML = renderSidebar();
+  if (sidebar && !morphElement(sidebar, renderSidebar())) sidebar.outerHTML = renderSidebar();
+}
+
+// ---------- In-place patching ----------
+// morphElement(live, html) makes `live` match the markup without replacing nodes that stay the same: attributes and
+// texts are updated, children are matched by position, or by key for lists (data-download-row, data-morph-key), and
+// only nodes of another kind are swapped. Clicks keep working because every handler is delegated on document.
+function morphElement(live, html) {
+  if (!live) return false;
+  const template = document.createElement("template");
+  template.innerHTML = String(html || "").trim();
+  const next = template.content.firstElementChild;
+  if (!next || next.nodeName !== live.nodeName || template.content.childElementCount !== 1) return false;
+  morphNode(live, next);
+  return true;
+}
+
+function morphKey(node) {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
+  return node.getAttribute("data-download-row") || node.getAttribute("data-morph-key") || "";
+}
+
+function morphNode(from, to) {
+  if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName || morphKey(from) !== morphKey(to)) {
+    from.replaceWith(to);
+    return;
+  }
+  if (from.nodeType !== Node.ELEMENT_NODE) {
+    if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
+    return;
+  }
+  // A field being typed in keeps what the user typed (its value attribute is only the default anyway).
+  const typing = from === document.activeElement && (from.nodeName === "INPUT" || from.nodeName === "TEXTAREA");
+  for (const { name } of [...from.attributes]) {
+    if (!to.hasAttribute(name)) from.removeAttribute(name);
+  }
+  for (const { name, value } of [...to.attributes]) {
+    if (typing && name === "value") continue;
+    if (from.getAttribute(name) !== value) from.setAttribute(name, value);
+  }
+  if (from.nodeName === "INPUT" && (from.type === "checkbox" || from.type === "radio") && from.checked !== to.hasAttribute("checked")) from.checked = to.hasAttribute("checked");
+  if (typing && from.nodeName === "TEXTAREA") return;
+  morphChildren(from, to);
+}
+
+function morphChildren(from, to) {
+  const wanted = [...to.childNodes];
+  const byKey = new Map();
+  for (const child of from.childNodes) {
+    const key = morphKey(child);
+    if (key) byKey.set(key, child);
+  }
+  let index = 0;
+  for (const want of wanted) {
+    const key = morphKey(want);
+    const current = from.childNodes[index] || null;
+    let match = null;
+    if (key) {
+      match = byKey.get(key) || null;
+      byKey.delete(key);
+    } else if (current && !morphKey(current) && current.nodeType === want.nodeType && current.nodeName === want.nodeName) {
+      match = current;
+    }
+    if (match) {
+      if (match !== current) from.insertBefore(match, current);
+      morphNode(match, want);
+    } else {
+      from.insertBefore(want, current);
+    }
+    index += 1;
+  }
+  while (from.childNodes.length > index) from.lastChild.remove();
 }
 
 function applyDownloadResult(result = {}) {
@@ -4606,6 +4706,8 @@ function updateScrubberPreview(scrubber, clientX) {
   scrubber.style.setProperty("--hover-x", `${ratio * 100}%`);
   scrubber.classList.add("previewing");
   if (tooltip) tooltip.textContent = formatHoverClock(previewTime);
+  // The picture at that second and the subtitle line there (seek-preview.js).
+  if (typeof seekPreviewShow === "function") seekPreviewShow(scrubber, previewTime);
 }
 
 function updatePlayerUi() {

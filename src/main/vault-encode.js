@@ -15,6 +15,7 @@
 
 const os = require("node:os");
 const { spawn } = require("node:child_process");
+const { lowerPriority } = require("./proc-priority");
 
 const FAMILIES = {
   hevc: ["hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265"],
@@ -111,7 +112,7 @@ function encoderError(code, message, detail) {
 /** Runs ffmpeg and collects stdout (optional) + the tail of stderr. */
 function run(ffmpegPath, args, { input = null, collect = false, timeoutMs = 0, signal = null, maxBytes = MAX_SAMPLE_BYTES } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(ffmpegPath, args, { windowsHide: true, stdio: [input ? "pipe" : "ignore", collect ? "pipe" : "ignore", "pipe"] });
+    const child = lowerPriority(spawn(ffmpegPath, args, { windowsHide: true, stdio: [input ? "pipe" : "ignore", collect ? "pipe" : "ignore", "pipe"] }));
     const out = [];
     let outBytes = 0;
     let err = "";
@@ -532,7 +533,7 @@ function encode({ ffmpegPath, src, probe, encoder, q, tenBitOk = true, profile =
   const args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:2", "-stats_period", "0.5", "-i", src,
     "-map", "0:V:0", "-map", "0:a?", "-map_chapters", "-1", "-map_metadata", "-1", "-sn", "-dn",
     ...vArgs, ...audioArgs(probe), "-fps_mode", "passthrough", "-max_muxing_queue_size", "4096", ...FRAG_MP4, "pipe:1"];
-  const child = spawn(ffmpegPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const child = lowerPriority(spawn(ffmpegPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
   let errTail = "";
   let current = {};
   let outTimeSec = 0;

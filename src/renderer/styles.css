@@ -946,11 +946,14 @@ img {
   overflow: hidden;
 }
 
+/* The fill slides in (transform) rather than growing (width): download rows are patched in place several times a
+   second, and an animated width would lay the page out on every frame. */
 .progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: var(--fill);
-  transition: width 0.3s ease;
+  transition: transform 0.3s ease;
 }
 
 .progress.is-warn .progress-fill {
@@ -3039,26 +3042,162 @@ body.is-dropping .drop-overlay {
   transform: translateY(-50%) scale(1);
 }
 
-.player-scrubber-tooltip {
+/* Hover on the seek bar (board D): the track lights up to the mouse, a thin line marks the spot, and a card shows
+   the picture at that second, the time and the subtitle line (seek-preview.js). The card is solid: nothing drawn
+   over the video may use backdrop-filter or mix-blend-mode (RTX Video Super Resolution would switch off). */
+.player-scrubber-hover {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: var(--hover-x, 0%);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 20%, transparent);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-scrubber-mark {
   position: absolute;
   left: var(--hover-x, 0%);
-  bottom: calc(100% + 10px);
-  z-index: 8;
-  min-width: 52px;
-  padding: 5px 8px;
-  border-radius: 8px;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
   background: var(--text);
-  color: var(--bg);
-  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-scrubber.previewing .player-scrubber-hover,
+.player-scrubber.previewing .player-scrubber-mark {
+  opacity: 1;
+}
+
+.scrub-card {
+  --scrub-half: 44px;
+  position: absolute;
+  left: clamp(var(--scrub-half), var(--hover-x, 0%), calc(100% - var(--scrub-half)));
+  bottom: calc(100% + 14px);
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid #3a3346;
+  border-radius: 10px;
+  background: #131017;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  color: #f4f1ea;
   opacity: 0;
   pointer-events: none;
   translate: -50% 5px;
   transition: opacity 0.1s ease, translate 0.1s ease;
 }
 
-.player-scrubber.previewing .player-scrubber-tooltip {
+.player-scrubber.previewing .scrub-card {
   opacity: 1;
   translate: -50% 0;
+}
+
+.scrub-card.has-pic,
+.scrub-card.is-wait,
+.scrub-card.has-cue {
+  --scrub-half: 103px;
+}
+
+.scrub-card-pic {
+  display: none;
+  position: relative;
+  width: 192px;
+  height: 108px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #1a1620;
+}
+
+.scrub-card.has-pic .scrub-card-pic,
+.scrub-card.is-wait .scrub-card-pic {
+  display: block;
+}
+
+.scrub-card-pic img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.scrub-card-pic img[hidden] {
+  display: none;
+}
+
+.scrub-card-wait {
+  display: none;
+  position: absolute;
+  inset: 0;
+  place-items: center;
+  background: linear-gradient(90deg, #1a1620 0px, #241f2c 60px, #1a1620 120px) #1a1620;
+  background-size: 400px 100%;
+  color: #a9a1b3;
+  font-size: 11px;
+  animation: scrub-shimmer 1.2s linear infinite;
+}
+
+.scrub-card.is-wait .scrub-card-wait {
+  display: grid;
+}
+
+@keyframes scrub-shimmer {
+  0% { background-position: -200px 0; }
+  100% { background-position: 200px 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrub-card-wait { animation: none; }
+}
+
+.scrub-card-time {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #241f2c;
+  color: #f4f1ea;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.scrub-card-cue {
+  display: -webkit-box;
+  max-width: 192px;
+  overflow: hidden;
+  color: #cfc8d6;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: center;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.scrub-card-cue[hidden] {
+  display: none;
+}
+
+/* Theater / fullscreen: a bigger picture. */
+.player-stage.is-overlay .scrub-card.has-pic,
+.player-stage.is-overlay .scrub-card.is-wait,
+.player-stage.is-overlay .scrub-card.has-cue {
+  --scrub-half: 127px;
+}
+
+.player-stage.is-overlay .scrub-card-pic {
+  width: 240px;
+  height: 135px;
+}
+
+.player-stage.is-overlay .scrub-card-cue {
+  max-width: 240px;
 }
 
 .player-time {
@@ -3256,9 +3395,12 @@ body.is-dropping .drop-overlay {
   background: var(--overlay-fg);
 }
 
-.player-stage.is-overlay .player-scrubber-tooltip {
+.player-stage.is-overlay .player-scrubber-hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.player-stage.is-overlay .player-scrubber-mark {
   background: var(--overlay-fg);
-  color: #14111a;
 }
 
 .player-stage.is-overlay .player-time {
@@ -4145,7 +4287,6 @@ body.is-dropping .drop-overlay {
 .vault-fe-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .vault-fe-file { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 .vault-new { flex: none; padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 11px; font-weight: 700; }
-.vault-watched { flex: 0 0 120px; display: flex; flex-direction: column; gap: 4px; text-align: right; }
 .vault-watched-bar { height: 4px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .vault-watched-bar > span { display: block; height: 100%; background: var(--accent); }
 .vault-sbody { padding: 4px 14px 14px; }
@@ -4902,6 +5043,12 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .vault-pend-state.is-run { color: var(--warn); }
 .vault-pend-bar { height: 4px; overflow: hidden; border-radius: 2px; background: var(--line); }
 .vault-pend-bar > span { display: block; height: 100%; border-radius: 2px; background: var(--warn); transition: width 0.4s ease; }
+/* Player side panel, "Đang chờ mã hoá": the bar is the encryption progress (amber), not how much was watched. */
+.pv-stg-state.is-run { color: var(--warn); }
+.pv-stg-state.is-done { color: var(--ok, var(--mint)); }
+.pv-row.is-now .pv-stg-state { font-weight: 600; }
+/* No width transition here: the bar sits next to a playing video, and an animated width lays the page out every frame. */
+.pv-stg-bar > span, .pv-row.is-now .pv-stg-bar > span { background: var(--warn); }
 .vault-pend-dl { align-self: flex-start; margin-top: 12px; padding: 4px 0; border: 0; background: transparent; color: var(--muted); font-size: 13px; cursor: pointer; }
 .vault-pend-dl:hover { color: var(--text); }
 .vault-sec.vault-pend .vault-sbody { display: flex; flex-direction: column; }

@@ -47,6 +47,8 @@ jobs:
           node scripts/test-job-monitor.js
           node scripts/test-season.js
           node scripts/test-download-dups.js
+          node scripts/test-clean-test-processes.js
+          node scripts/test-seek-preview.js
           node scripts/test-extension-streams.mjs
           node scripts/test-extension-page-image.mjs
           node scripts/test-lan-address.js

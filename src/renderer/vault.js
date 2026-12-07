@@ -227,8 +227,11 @@ function vaultHidesDownloads() {
 }
 
 function vaultRerender() {
-  // Tải xuống / Trang chủ hide or show the rows of downloads going into the vault when it locks or unlocks.
-  if (vaultOnScreen() || state.screen === "settings" || state.screen === "download" || state.screen === "home" || String(modalKey()).startsWith("vault-")) render();
+  // Tải xuống / Trang chủ hide or show the rows of downloads going into the vault when it locks or unlocks: patched
+  // in place there, so a "Tải video này?" dialog open over them is not rebuilt.
+  if (vaultOnScreen() || state.screen === "settings" || String(modalKey()).startsWith("vault-")) render();
+  else if ((state.screen === "download" || state.screen === "home") && typeof patchScreen === "function" && patchScreen()) refreshSidebar();
+  else if (state.screen === "download" || state.screen === "home") render();
   else if (typeof refreshSidebar === "function") refreshSidebar();
 }
 
@@ -261,7 +264,7 @@ function applyVaultState(s) {
 function applyVaultJobs(list) {
   const prev = vs.jobs;
   vs.jobs = Array.isArray(list) ? list : [];
-  const sig = (arr) => arr.map((j) => `${j.id}:${j.order}:${j.status}:${j.stage}:${j.duration || 0}:${j.size || 0}:${j.error ? 1 : 0}:${j.warning ? 1 : 0}:${(j.encode && j.encode.encoder) || ""}:${(j.encode && j.encode.q) || ""}`).join("|");
+  const sig = (arr) => arr.map((j) => `${j.id}:${j.order}:${j.status}:${j.pauseWanted ? 1 : 0}:${j.stage}:${j.duration || 0}:${j.size || 0}:${j.error ? 1 : 0}:${j.warning ? 1 : 0}:${(j.encode && j.encode.encoder) || ""}:${(j.encode && j.encode.q) || ""}`).join("|");
   const newlyDone = vs.jobs.some((j) => j.status === "done" && !prev.some((p) => p.id === j.id && p.status === "done"));
   // "Mã hoá ngay" stays in its busy state from the end of the job until the vault state brings the new counts;
   // otherwise the button comes back for a moment with the old number.
@@ -271,7 +274,11 @@ function applyVaultJobs(list) {
   if (sig(prev) !== sig(vs.jobs)) {
     // Settings shows "Mã hoá ngay" / "Đang mã hoá…" from the job list too.
     if (vaultOnScreen() || state.screen === "settings") render();
-    else if (typeof refreshSidebar === "function") refreshSidebar();
+    else {
+      if (typeof refreshSidebar === "function") refreshSidebar();
+      // The player's "Đang chờ mã hoá" list: rows come and go, states change (the video keeps playing).
+      if (vaultStagingOnScreen() && typeof patchPlayerSide === "function") patchPlayerSide();
+    }
   } else {
     patchVaultJobs();
   }
@@ -622,9 +629,22 @@ function vaultPendingJobs() {
     .sort((a, b) => (a.order || 0) - (b.order || 0));
 }
 
+/** The player is showing a staging copy ("Đang chờ mã hoá"). */
+function vaultStagingOnScreen() {
+  return state.screen === "player" && Boolean(state.player.vault && state.player.vault.staging);
+}
+
+/** The player's "Đang chờ mã hoá" list: the waiting downloads, plus the one on screen even after its job ended. */
+function vaultStagingList() {
+  const v = state.player.vault;
+  const now = (v && v.staging) || "";
+  return vs.jobs.filter((j) => j.type === "import" && j.origin === "download" && (V_ACTIVE.has(j.status) || j.id === now))
+    .sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+
 function vaultPendingStateText(j) {
   if (j.status === "waiting-unlock") return "Chờ mở khoá";
-  if (j.status === "paused") return "Tạm dừng";
+  if (vaultJobPaused(j)) return "Tạm dừng";
   if (j.status === "queued") {
     const pos = vaultQueuedJobs().findIndex((q) => q.id === j.id);
     return pos >= 0 ? `Chờ tới lượt · thứ ${pos + 1}` : "Chờ tới lượt";
@@ -844,8 +864,17 @@ function vaultPlayerHeadInfo() {
   return { group: item.group || "Video lẻ", chip: [vRes(item), vCodec(item)].filter(Boolean).join(" · ") };
 }
 
-/** Prev / next / "Tiếp theo" only inside a real folder: loose videos are not a series. */
+/** Prev / next / "Tiếp theo" only inside a real folder: loose videos are not a series. The staging copies
+ *  ("Đang chờ mã hoá") are a list of their own, in queue order. */
 function vaultPlayerSiblings() {
+  const v = state.player.vault;
+  if (v && v.staging) {
+    const list = vaultStagingList();
+    const i = list.findIndex((j) => j.id === v.staging);
+    if (i < 0 || list.length < 2) return { inList: false };
+    const next = list[i + 1];
+    return { inList: true, hasPrev: i > 0, hasNext: Boolean(next), nextTitle: next ? next.name : "", group: "Đang chờ mã hoá" };
+  }
   const item = vaultPlayerItem();
   if (!item || !item.group) return { inList: false };
   const list = vaultPlayerGroupItems(item);
@@ -856,6 +885,13 @@ function vaultPlayerSiblings() {
 }
 
 function vaultPlayerStep(delta) {
+  const v = state.player.vault;
+  if (v && v.staging) {
+    const list = vaultStagingList();
+    const i = list.findIndex((j) => j.id === v.staging);
+    const target = i >= 0 ? list[i + delta] : null;
+    return target ? vaultPlayStaging(target.id) : undefined;
+  }
   const item = vaultPlayerItem();
   if (!item || !item.group) return undefined;
   const list = vaultPlayerGroupItems(item);
@@ -864,6 +900,7 @@ function vaultPlayerStep(delta) {
 }
 
 function vaultPlayerSide() {
+  if (state.player.vault && state.player.vault.staging) return vaultStagingSide();
   const item = vaultPlayerItem();
   if (!item) return null;
   const folder = Boolean(item.group);
@@ -907,6 +944,60 @@ function vaultPlayerSide() {
   return { listLabel: folder ? `Trong thư mục ${list.length}` : `Video lẻ ${list.length}`, headHtml, listHtml, infoHtml };
 }
 
+/** Side panel while a staging copy plays: the "Đang chờ mã hoá" list, switchable without leaving the player. */
+function vaultStagingSide() {
+  const v = state.player.vault;
+  const list = vaultStagingList();
+  const i = list.findIndex((j) => j.id === v.staging);
+  const cur = i >= 0 ? list[i] : null;
+  const nextId = i >= 0 && list[i + 1] ? list[i + 1].id : "";
+  const running = list.filter((j) => j.status === "running").length;
+  const downloading = (state.download.items || []).filter((x) => x.toVault && (x.status === "queued" || activeStatuses.has(x.status))).length;
+  const clock = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+  const headHtml = `
+    <div class="pv-folder">
+      <span class="pv-folder-cover"><span class="vault-mosaic vault-pend-mos" aria-hidden="true">${icon("video", { size: 20 })}<span class="vault-pend-clock">${clock}</span></span></span>
+      <span class="pv-folder-text">
+        <span class="eyebrow">KHO RIÊNG</span>
+        <strong>Đang chờ mã hoá</strong>
+        <span class="muted up-small">${list.length} video${running ? ` · ${running} đang xử lý` : ""}</span>
+      </span>
+    </div>`;
+  const listHtml = `
+    <div class="pv-list-head"><span class="muted">Bản tạm, xem được ngay</span>${list.length > 1 ? renderAutoNextToggle("Tự phát tiếp") : ""}</div>
+    <div class="pv-list" data-pv-vault-list>${list.map((j) => renderVaultStagingRow(j, j.id === v.staging, j.id === nextId)).join("")}</div>
+    ${downloading ? `<button type="button" class="pv-more" data-screen="download"><span>${downloading} video còn đang tải, tải xong sẽ hiện ở đây</span><span aria-hidden="true">›</span></button>` : ""}
+    <button type="button" class="pv-more" data-vault="back-to-vault"><span>Thư mục và video khác trong Kho</span><span aria-hidden="true">›</span></button>`;
+  const done = cur && !V_ACTIVE.has(cur.status);
+  const info = cur ? [
+    ["Trạng thái", done ? "Đã mã hoá xong, bản trong Kho đã sẵn sàng" : vaultPendingStateText(cur)],
+    ["Sẽ vào", (cur.source && cur.source.group) || "Video lẻ"],
+    ["Bản đang xem", "Bản tạm chưa mã hoá, tự xoá khi video vào Kho"],
+    cur.duration ? ["Thời lượng", formatClock(cur.duration)] : null,
+    cur.size ? ["Dung lượng bản tạm", vBytes(cur.size)] : null
+  ].filter(Boolean) : [];
+  const infoHtml = `
+    <dl class="pv-info">${info.map(([k, val]) => `<div><dt class="muted">${escapeHtml(k)}</dt><dd>${escapeHtml(val)}</dd></div>`).join("")}</dl>
+    <div class="pv-info-actions"><button type="button" class="btn outline small" data-screen="vault-jobs">${icon("sliders", { size: 15 })}<span>Xem ở Tiến trình</span></button></div>`;
+  return { listLabel: `Đang chờ mã hoá ${list.length}`, headHtml, listHtml, infoHtml };
+}
+
+function renderVaultStagingRow(j, now, isNext) {
+  const active = V_ACTIVE.has(j.status);
+  const run = j.status === "running";
+  const lead = now ? "Đang phát" : isNext ? "Tiếp theo" : "";
+  const stateText = active ? vaultPendingStateText(j) : "Đã mã hoá xong";
+  return `
+    <button type="button" class="pv-row pv-stg-row ${now ? "is-now" : ""}" data-morph-key="stg-${escapeAttr(j.id)}" ${now ? 'aria-current="true"' : `data-vault="play-staging" data-id="${escapeAttr(j.id)}"`} title="${escapeAttr(j.name)}">
+      <span class="pv-thumb">${icon("video", { size: 20 })}${j.duration ? `<span class="pv-len mono">${formatClock(j.duration)}</span>` : ""}</span>
+      <span class="pv-row-text">
+        <strong>${escapeHtml(j.name)}</strong>
+        <span class="pv-row-meta">${lead ? `${lead} · ` : ""}<span class="pv-stg-state ${run ? "is-run" : ""} ${active ? "" : "is-done"}" ${active ? `data-vault-pend-state="${escapeAttr(j.id)}"` : ""}>${escapeHtml(stateText)}</span></span>
+        <span class="pv-bar pv-stg-bar"><span ${active ? `data-vault-pend-bar="${escapeAttr(j.id)}"` : ""} style="width:${active ? (run ? Math.min(100, j.percent || 0) : 0).toFixed(1) : "100.0"}%"></span></span>
+      </span>
+    </button>`;
+}
+
 function renderVaultPlayerRow(i, now, isNext) {
   const p = state.player;
   const prog = now ? (p.duration ? (p.currentTime / p.duration) * 100 : vProgress(i)) : i.watched ? 100 : vProgress(i);
@@ -924,6 +1015,7 @@ function renderVaultPlayerRow(i, now, isNext) {
 
 /** "Về Kho riêng": open the video's folder in the grid and scroll to its card. */
 function vaultBackFromPlayer() {
+  if (state.player.vault && state.player.vault.staging) vs.pendingOpen = true;
   const item = vaultPlayerItem();
   if (item) {
     if (!vs.groupOpen) vs.groupOpen = {};
@@ -1794,6 +1886,10 @@ async function handleVaultAction(action, el) {
       return render();
     case "job-cancel":
       return vaultApi.cancelJob(id);
+    case "job-pause":
+      return vaultApi.pauseJob(id);
+    case "job-resume":
+      return vaultApi.resumeJob(id);
     case "job-retry":
       return vaultApi.retryJob(id);
     case "job-top":
@@ -1992,7 +2088,7 @@ async function submitVaultRename() {
 const V_DRAG_TYPE = "application/x-visubly-vault-items";
 // Buttons whose action starts work or waits on the main process: disabled while it runs.
 const V_ONE_SHOT = new Set([
-  "encrypt-existing", "make-previews", "job-cancel", "job-retry", "job-top", "job-now", "job-remove", "jobs-clear",
+  "encrypt-existing", "make-previews", "job-cancel", "job-pause", "job-resume", "job-retry", "job-top", "job-now", "job-remove", "jobs-clear",
   "jobs-pause", "jobs-resume", "lock-now", "drive-move", "folder-remove", "add", "add-folder", "folder-import", "reload", "cover-now"
 ]);
 let vaultDragIds = null;
@@ -2710,14 +2806,6 @@ function vaultNewFolderButton() {
   return `<button type="button" class="btn small secondary" data-vault="folder-new">${icon("folderPlus", { size: 15 })}<span>Thư mục mới</span></button>`;
 }
 
-/** What "Phát tiếp" plays: the episode being watched, else the first one not watched yet. */
-function vaultNextInGroup(items) {
-  const started = items.filter(vIsResume).sort((a, b) => String((b.resume && b.resume.updatedAt) || "").localeCompare(String((a.resume && a.resume.updatedAt) || "")));
-  if (started.length) return { item: started[0], resume: true };
-  const ordered = items.slice().sort((a, b) => vCollator.compare(a.title || "", b.title || ""));
-  return { item: ordered.find((i) => !i.watched) || ordered[0], resume: ordered.some((i) => i.watched) };
-}
-
 /** Re-renders only the list (menus, folders opening): the toolbar and the search box keep their state. */
 function patchVaultItems() {
   const box = document.querySelector("[data-vault-items]");
@@ -2819,11 +2907,9 @@ function renderVaultSection(name, items, index, animate) {
   const label = folder ? name : "Video lẻ";
   const ordered = vaultSortItems(items, folder);
   const size = items.reduce((sum, i) => sum + (i.size || 0), 0);
-  const watched = items.filter((i) => i.watched).length;
   const fresh = items.filter(vIsNew).length;
   const rec = folder ? (vs.folders || {})[name] : null;
   const cover = folder ? vaultFolderCover(name, ordered, rec) : `<span class="vault-mosaic is-loose" aria-hidden="true">${icon("video", { size: 20 })}</span>`;
-  const next = folder ? vaultNextInGroup(items) : null;
   const sid = `vault-sec-${index}`;
   return `
     <section class="vault-sec ${open ? "is-open" : ""} ${items.length ? "" : "is-empty"}" data-vault-drop="${escapeAttr(name)}">
@@ -2834,9 +2920,7 @@ function renderVaultSection(name, items, index, animate) {
           <span class="vault-stext"><strong title="${escapeAttr(label)}">${escapeHtml(label)}</strong>${rec && rec.desc ? `<span class="vault-sdesc" title="${escapeAttr(rec.desc)}">${escapeHtml(rec.desc)}</span>` : ""}<span class="muted up-small">${items.length ? `${items.length} video · ${vBytes(size)}` : "Thư mục trống"}</span></span>
           ${fresh ? `<span class="vault-new">Mới ${fresh}</span>` : ""}
           ${(() => { const n = vaultPendingJobs().filter((j) => ((j.source && j.source.group) || "") === name).length; return n ? `<span class="vault-pend-pill">+${n} đang chờ mã hoá</span>` : ""; })()}
-          ${folder && items.length ? `<span class="vault-watched"><span class="muted up-small">Đã xem ${watched}/${items.length}</span><span class="vault-watched-bar"><span style="width:${((watched / Math.max(1, items.length)) * 100).toFixed(1)}%"></span></span></span>` : ""}
         </button>
-        ${next && next.item ? `<button type="button" class="btn small" data-vault="play" data-id="${escapeAttr(next.item.id)}" aria-label="${next.resume ? "Phát tiếp" : "Phát"}: ${escapeAttr(next.item.title)}" title="${escapeAttr(next.item.title)}">${icon("play", { size: 14 })}<span>${next.resume ? "Phát tiếp" : "Phát"}</span></button>` : ""}
         ${folder ? `<button type="button" class="btn icon ghost small vault-add-btn" data-vault="folder-add" data-value="${escapeAttr(name)}" aria-label="Thêm video vào thư mục ${escapeAttr(label)}" title="Thêm video vào thư mục">${icon("plus", { size: 16 })}</button>` : ""}
         ${folder ? `<button type="button" class="btn icon ghost small vault-fe-btn" data-vault="folder-edit" data-value="${escapeAttr(name)}" aria-label="Sửa thư mục ${escapeAttr(label)}" title="Sửa tên, mô tả, ảnh bìa">${icon("edit", { size: 16 })}</button>` : ""}
         ${folder ? renderVaultMenu(`group:${name}`, `Thao tác với thư mục ${label}`, items.length ? [
@@ -3018,7 +3102,8 @@ function vaultJobsRemaining() {
 function vaultJobsTotalText() {
   const { sec, unknown } = vaultJobsRemaining();
   if (!(sec > 0)) return "";
-  const paused = Boolean(vs.st && vs.st.jobs && vs.st.jobs.paused); // no clock time while paused: it would keep moving
+  // No clock time while something is paused: it would keep moving.
+  const paused = vaultQueuePaused() || vaultRunningJobs().some(vaultJobPaused);
   const rest = unknown ? ` (chưa tính ${unknown} việc)` : "";
   return `tổng ≈ ${sec < 60 ? "dưới 1 phút" : vDuration(sec)}${paused ? "" : ` · xong khoảng ${vClockAt(sec)}`}${rest}`;
 }
@@ -3048,10 +3133,13 @@ function vaultJobsSummary() {
   const runningAll = vaultRunningJobs();
   const running = runningAll[0];
   const queued = vaultQueuedJobs().length;
-  const paused = vs.st && vs.st.jobs && vs.st.jobs.paused;
+  const paused = vaultQueuePaused();
   if (!running && !queued) return "Các việc của Kho riêng: chuyển video vào, lấy ra, mã hoá, đổi thư mục.";
   const parts = [];
-  if (running) parts.push(`${runningAll.length} ${running.status === "paused" || paused ? "đang tạm dừng" : runningAll.length > 1 ? "đang chạy cùng lúc" : "đang chạy"}`);
+  const stopped = runningAll.filter(vaultJobPaused).length;
+  if (running && stopped === runningAll.length) parts.push(`${runningAll.length} đang tạm dừng`);
+  else if (running && stopped) parts.push(`${runningAll.length - stopped} đang chạy · ${stopped} tạm dừng`);
+  else if (running) parts.push(`${runningAll.length} ${runningAll.length > 1 ? "đang chạy cùng lúc" : "đang chạy"}`);
   else if (paused) parts.push("Đã tạm dừng");
   if (queued) parts.push(`${queued} đang chờ`);
   const total = vaultJobsTotalText();
@@ -3090,7 +3178,7 @@ function renderVaultJobStats(j) {
 }
 
 function vaultJobEtaText(j) {
-  if (j.status === "paused" || (vs.st && vs.st.jobs && vs.st.jobs.paused)) return "Đang tạm dừng";
+  if (vaultJobPaused(j) || (vaultQueuePaused() && j.status !== "running")) return "Đang tạm dừng";
   const eta = vaultJobEta(j);
   if (eta != null) return `còn khoảng ${vDuration(eta) || "vài giây"}`;
   return j.stage === "analyze" ? "đang ước tính thời gian…" : "";
@@ -3147,7 +3235,8 @@ function patchVaultMeters() {
 }
 
 function renderVaultNowCard(j, withMeters = true) {
-  const paused = j.status === "paused" || (vs.st && vs.st.jobs && vs.st.jobs.paused);
+  // Each card pauses / resumes its own job: two imports run side by side, one can stop while the other goes on.
+  const paused = vaultJobPaused(j);
   const stages = Array.isArray(j.stages) ? j.stages : [];
   const now = stages.findIndex((s) => s.key === j.stage);
   const steps = stages.length > 1 ? `<ol class="vault-steps" aria-label="Các bước">${stages.map((s, i) => {
@@ -3165,8 +3254,8 @@ function renderVaultNowCard(j, withMeters = true) {
         </div>
         <div class="vault-now-actions">
           ${paused
-            ? `<button type="button" class="btn small primary" data-vault="jobs-resume">${icon("play", { size: 14 })}<span>Tiếp tục</span></button>`
-            : `<button type="button" class="btn small" data-vault="jobs-pause">${icon("pause", { size: 14 })}<span>Tạm dừng</span></button>`}
+            ? `<button type="button" class="btn small primary" data-vault="job-resume" data-id="${escapeAttr(j.id)}">${icon("play", { size: 14 })}<span>Tiếp tục</span></button>`
+            : `<button type="button" class="btn small" data-vault="job-pause" data-id="${escapeAttr(j.id)}">${icon("pause", { size: 14 })}<span>Tạm dừng</span></button>`}
           <button type="button" class="btn small danger-text" data-vault="job-cancel" data-id="${escapeAttr(j.id)}">Huỷ</button>
         </div>
       </div>
@@ -3339,6 +3428,16 @@ function vaultRunningJob() {
   return vaultRunningJobs()[0] || null;
 }
 
+/** This job is paused or stops at its next step (its own "Tạm dừng", or "Tạm dừng tất cả"). */
+function vaultJobPaused(j) {
+  return j.status === "paused" || Boolean(j.pauseWanted);
+}
+
+/** "Tạm dừng tất cả" is on: nothing new starts. */
+function vaultQueuePaused() {
+  return Boolean(vs.st && vs.st.jobs && vs.st.jobs.paused);
+}
+
 /** Every running / paused job, oldest first (up to two imports run side by side). */
 function vaultRunningJobs() {
   return vs.jobs.filter((j) => j.status === "running" || j.status === "paused").sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
@@ -3384,7 +3483,7 @@ async function vaultPrioritize(id, now) {
 function patchVaultJobs() {
   const badge = document.querySelector("[data-vault-nav-badge]");
   if (badge && vaultActiveJobs().length) badge.textContent = vaultNavBadgeText();
-  if (!vaultOnScreen()) return;
+  if (!vaultOnScreen() && !vaultStagingOnScreen()) return;
   const banner = document.querySelector("[data-vault-banner]");
   if (banner) banner.textContent = vaultBannerText();
   const summary = document.querySelector("[data-vj-summary]");

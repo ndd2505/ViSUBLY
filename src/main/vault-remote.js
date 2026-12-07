@@ -477,7 +477,7 @@ class VaultRemote extends EventEmitter {
 
   /** GET /api/vault (device token checked by the caller). */
   async listForClient() {
-    if (!this.provider.available()) return { available: false, items: [] };
+    if (!this.provider.available()) return { available: false, items: [], canUnlock: this.canUnlock() };
     const base = `/api/vault/${this.key}`;
     const items = (await this.provider.list()).filter((item) => !item.broken).map((item) => {
       const { direct, fragmented } = directInfo(item);
@@ -528,6 +528,27 @@ class VaultRemote extends EventEmitter {
     const seconds = Number(position);
     await this.provider.saveResume(id, Number.isFinite(seconds) && seconds > 0 ? seconds : null, typeof watched === "boolean" ? watched : undefined);
     return { ok: true };
+  }
+
+  /** The vault has a PIN, is locked, and the PC lets the iPhone type it ("Cho phép mở khoá từ iPhone"). */
+  canUnlock() {
+    return typeof this.provider.canUnlock === "function" && typeof this.provider.unlock === "function" && Boolean(this.provider.canUnlock());
+  }
+
+  /**
+   * PIN typed on the phone (HTTPS only, checked by the caller). Same check and the same wrong-PIN wait as on the PC:
+   * the provider runs it through the PC's limiter. Never says more than wrong / wait.
+   */
+  async unlock(pin, info = {}) {
+    if (!this.canUnlock()) return { ok: false, code: "no-unlock" };
+    if (!/^\d{4}$/.test(String(pin || ""))) return { ok: false, code: "bad-pin" };
+    try {
+      await this.provider.unlock(String(pin), info);
+      return { ok: true };
+    } catch (error) {
+      const code = error && (error.code === "wrong-pin" || error.code === "wait") ? error.code : "failed";
+      return { ok: false, code, waitMs: (error && error.waitMs) || 0 };
+    }
   }
 
   /** "Khoá" on the phone locks the vault on the PC (only when it has a PIN). */

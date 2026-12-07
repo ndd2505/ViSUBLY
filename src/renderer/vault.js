@@ -353,6 +353,8 @@ if (vaultApi) {
   vaultApi.onState((s) => applyVaultState(s));
   vaultApi.onJobs((list) => applyVaultJobs(list));
   vaultApi.onLocked(() => onVaultLocked());
+  // PIN typed on the iPhone Remote: say so here, the unlock itself arrives as a normal state change.
+  if (vaultApi.onRemoteUnlocked) vaultApi.onRemoteUnlocked((d) => showToast(`Kho riêng vừa được mở khoá từ ${(d && d.device) || "iPhone"}`));
   if (vaultApi.onMonitor) {
     vaultApi.onMonitor((sample) => { vs.meter = sample; patchVaultMeters(); });
     setInterval(syncVaultMonitor, 4000);
@@ -451,6 +453,29 @@ function focusVaultPin() {
   const input = document.getElementById("vaultPinInput") || document.getElementById("vaultRecoveryCode");
   if (input && !input.disabled && !input.closest("[inert]")) input.focus({ preventScroll: true });
 }
+
+// The locked PIN screen takes the keyboard (1.6.1): after every render (the PIN box can appear late, when the vault
+// finishes opening, and a render puts focus back on the sidebar button that was clicked), when the window comes back
+// to the front, and when a digit is typed while the cursor is somewhere else on that screen.
+function vaultPinScreenUp() {
+  const input = document.getElementById("vaultPinInput");
+  return state.screen === "vault" && Boolean(input) && !input.disabled && !input.closest("[inert]");
+}
+function vaultFocusIdle() {
+  const a = document.activeElement;
+  return !a || a === document.body || a === document.documentElement || a.matches(".nav-item, .vlk-key, [data-vault=pin-key], [data-vault-hero]");
+}
+function vaultAfterRender() {
+  if (vaultPinScreenUp() && vaultFocusIdle()) focusVaultPin();
+}
+window.addEventListener("focus", () => setTimeout(vaultAfterRender, 0));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(vaultAfterRender, 0); });
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || !(/^[0-9]$/.test(e.key) || e.key === "Backspace")) return;
+  const t = e.target;
+  if (!vaultPinScreenUp() || (t && t.id === "vaultPinInput") || (t && t.matches && t.matches("input, textarea, select, [contenteditable=true]"))) return;
+  focusVaultPin(); // the key itself then lands in the PIN box
+}, true);
 
 // ---- screen hooks (called by app.js) -------------------------------------------------------------------
 
@@ -1919,6 +1944,8 @@ async function handleVaultAction(action, el) {
       return vaultApi.updatePrefs({ lockOnScreenLock: !(vs.st && vs.st.prefs && vs.st.prefs.lockOnScreenLock) });
     case "pref-remote":
       return vaultApi.updatePrefs({ remote: !(vs.st && vs.st.prefs && vs.st.prefs.remote !== false) });
+    case "pref-remote-unlock":
+      return vaultApi.updatePrefs({ remoteUnlock: !(vs.st && vs.st.prefs && vs.st.prefs.remoteUnlock !== false) });
     case "pref-preview":
       return vaultApi.updatePrefs({ preview: !(vs.st && vs.st.prefs && vs.st.prefs.preview !== false) });
     case "make-previews": {
@@ -3607,6 +3634,10 @@ function renderVaultSettingsBody() {
         <div class="setting-row">
           <div class="setting-text"><span class="setting-label">Hiện trên iPhone (Remote)</span><span class="setting-hint">Chỉ khi Kho đang mở trên máy tính. Khoá Kho là iPhone mất quyền xem ngay.</span></div>
           ${vSwitch("pref-remote", prefs.remote !== false, "Hiện Kho riêng trên iPhone")}
+        </div>
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Cho phép mở khoá từ iPhone</span><span class="setting-hint">Nhập mã PIN ngay trên Remote khi Kho đang khoá. Chỉ qua kết nối an toàn (HTTPS); nhập sai được tính chung với máy tính.</span></div>
+          ${vSwitch("pref-remote-unlock", prefs.remote !== false && prefs.remoteUnlock !== false, "Cho phép mở khoá Kho riêng từ iPhone", prefs.remote === false)}
         </div>
       </div>
       <div class="vault-settings-col">

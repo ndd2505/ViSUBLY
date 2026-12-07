@@ -20,6 +20,8 @@ const DEVICE_TOKEN_BYTES = 32;
 const DEVICE_IDLE_MS = 3 * 24 * 60 * 60 * 1000;
 // The website that may show the Remote in a frame (its /remote page) and talk to /api/qr-claim.
 const SITE_ORIGIN = 'https://visubly.duytheegg.xyz';
+// Version of the website's site mode this PC supports (/api/remote-bundle); 0 or missing = frame the PC's address.
+const SITE_MODE = 1;
 const LAN_SUFFIX = 'lan.visubly.duytheegg.xyz';
 const MAX_DEVICES = 20;
 const PAIRING_TTL_MS = 2 * 60 * 1000;
@@ -350,6 +352,17 @@ class AirplayServer extends EventEmitter {
     }
 
     // Returns { device } for a trusted phone, { media: true } for the per-start HLS token, else null.
+    /** At most 10 PIN tries per minute per address from phones (the vault's own wait grows after 5 wrong ones). */
+    allowUnlockAttempt(ip) {
+        const now = Date.now();
+        if (!this.unlockTries) this.unlockTries = new Map();
+        const list = (this.unlockTries.get(ip) || []).filter((t) => now - t < 60000);
+        if (list.length >= 10) { this.unlockTries.set(ip, list); return false; }
+        list.push(now);
+        this.unlockTries.set(ip, list);
+        return true;
+    }
+
     authorize(token) {
         if (!token) return null;
         const device = this.findDevice(token);
@@ -524,7 +537,7 @@ class AirplayServer extends EventEmitter {
             const name = cleanDeviceName(req.body && req.body.deviceName, deviceNameFromUserAgent(req.headers['user-agent']));
             const { token, device } = this.issueDevice(name, 'site');
             this.emit('pairing_success', device);
-            res.json({ ok: true, token, pc: os.hostname().slice(0, 40), idleDays: DEVICE_IDLE_MS / 86400000 });
+            res.json({ ok: true, token, pc: os.hostname().slice(0, 40), idleDays: DEVICE_IDLE_MS / 86400000, site: SITE_MODE });
         });
 
         // Device check for the website before it shows the frame: 200 = still trusted, 401 = scan again.
@@ -532,7 +545,22 @@ class AirplayServer extends EventEmitter {
             res.setHeader('Cache-Control', 'no-store');
             const auth = this.authorize(String((req.body && req.body.token) || ''));
             if (!auth || !auth.device) return res.status(401).json({ ok: false });
-            res.json({ ok: true, pc: os.hostname().slice(0, 40), expiresAt: this.publicDevice(auth.device).expiresAt });
+            res.json({ ok: true, pc: os.hostname().slice(0, 40), expiresAt: this.publicDevice(auth.device).expiresAt, site: SITE_MODE });
+        });
+
+        // Site mode (1.6.1): the website runs the Remote page itself in a frame of its own, because Safari on iOS 27
+        // will not frame this PC's address from a public page. The page comes from here (same version as this
+        // API), styles and script inlined, with the PC's absolute HTTPS address as its base. Device token only.
+        this.app.post('/api/remote-bundle', (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            const token = String((req.body && req.body.token) || '');
+            const auth = this.authorize(token);
+            if (!auth || !auth.device) return res.status(401).json({ ok: false });
+            const host = String(req.headers.host || '').toLowerCase();
+            if (!req.socket.encrypted || !/^[a-z2-7]{10}\.lan\.visubly\.duytheegg\.xyz(:\d+)?$/.test(host)) return res.status(400).json({ ok: false, error: 'https-name-only' });
+            const html = this.remoteBundle(token, 'https://' + host, host.split('.')[0]);
+            if (!html) return res.status(500).json({ ok: false, error: 'missing' });
+            res.json({ ok: true, v: SITE_MODE, pc: os.hostname().slice(0, 40), html });
         });
 
         // --- Pairing: the phone asks, the PC user clicks "Cho phép" (no code typing) ---
@@ -677,6 +705,20 @@ class AirplayServer extends EventEmitter {
             if (!req.remoteAuth.device || !this.vaultRemote) return res.status(401).json({ ok: false });
             const r = this.vaultRemote.lock();
             res.status(r.ok ? 200 : 409).json(r);
+        });
+        // PIN typed on the phone (1.6.1). Only over HTTPS: on plain http the PIN would cross the Wi-Fi readable.
+        // Wrong tries share the PC's wait (vault-ipc withPin); a few per minute per address on top.
+        this.app.post('/api/vault/unlock', requireToken, async (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            if (!req.remoteAuth.device || !this.vaultRemote || typeof this.vaultRemote.unlock !== 'function') return res.status(401).json({ ok: false });
+            if (!req.socket.encrypted) return res.status(403).json({ ok: false, code: 'https-only' });
+            if (!this.allowUnlockAttempt(req.socket.remoteAddress || '')) return res.status(429).json({ ok: false, code: 'wait', waitMs: 60000 });
+            try {
+                const r = await this.vaultRemote.unlock(String((req.body && req.body.pin) || ''), { device: req.remoteAuth.device.name });
+                res.status(r.ok ? 200 : r.code === 'wrong-pin' ? 403 : r.code === 'wait' ? 429 : 409).json(r);
+            } catch {
+                res.status(500).json({ ok: false, code: 'failed' });
+            }
         });
         this.app.get('/api/vault/:key/*rest', async (req, res) => {
             if (!this.vaultRemote) return res.status(404).end();
@@ -1020,6 +1062,24 @@ button:disabled { opacity:.6; }
 
     // The Remote page lives in src/main/remote-web/ (index.html + remote.css + remote.js). Only the device token
     // and the PC name are put into the page.
+    /** The Remote page as one document (styles and script inlined) for the website's frame; null if files are missing. */
+    remoteBundle(token, base, pcId) {
+        let html, css, js;
+        try {
+            html = fs.readFileSync(path.join(REMOTE_WEB_DIR, 'index.html'), 'utf8');
+            css = fs.readFileSync(path.join(REMOTE_WEB_DIR, 'remote.css'), 'utf8');
+            js = fs.readFileSync(path.join(REMOTE_WEB_DIR, 'remote.js'), 'utf8');
+        } catch {
+            return null;
+        }
+        const boot = JSON.stringify({ token: String(token), pc: os.hostname(), saveResume: this.prefs().saveResume !== false, base, pcId }).replace(/</g, '\\u003c');
+        return html
+            .replace(/<link rel="apple-touch-icon"[^>]*>\s*/, '')
+            .replace('<link rel="stylesheet" href="/remote.css">', () => '<style>' + css.replace(/<\/style/gi, '<\\/style') + '</style>')
+            .replace('<script src="/remote.js"></script>', () => '<script>' + js.replace(/<\/script/gi, '<\\/script') + '</script>')
+            .replace('"__VISUBLY_BOOT__"', () => boot);
+    }
+
     serveRemotePWA(res, token) {
         res.setHeader('Cache-Control', 'no-store');
         let html;

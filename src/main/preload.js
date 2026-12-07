@@ -205,7 +205,9 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     // Live GPU (3D / NVENC / NVDEC / W) and CPU load for the Tiến trình meters, while asked for.
     monitor: (on) => ipcRenderer.invoke("vault:monitor", { on: Boolean(on) }),
     onMonitor: subscribe("vault:monitor"),
-    onLocked: subscribe("vault:locked")
+    onLocked: subscribe("vault:locked"),
+    // The PIN was typed on the iPhone Remote: { device }
+    onRemoteUnlocked: subscribe("vault:remoteUnlocked")
   },
   relaunch: () => ipcRenderer.invoke("app:relaunch"),
   app: {

@@ -73,6 +73,7 @@ function sanitizeVaultSettings(input, base) {
   next.vaultLockOnScreenLock = typeof input.vaultLockOnScreenLock === "boolean" ? input.vaultLockOnScreenLock : base.vaultLockOnScreenLock;
   next.vaultDeleteOriginal = typeof input.vaultDeleteOriginal === "boolean" ? input.vaultDeleteOriginal : base.vaultDeleteOriginal;
   next.vaultRemote = typeof input.vaultRemote === "boolean" ? input.vaultRemote : base.vaultRemote;
+  next.vaultRemoteUnlock = typeof input.vaultRemoteUnlock === "boolean" ? input.vaultRemoteUnlock : base.vaultRemoteUnlock;
   next.vaultEmbedCover = typeof input.vaultEmbedCover === "boolean" ? input.vaultEmbedCover : base.vaultEmbedCover;
   next.vaultPreview = typeof input.vaultPreview === "boolean" ? input.vaultPreview : base.vaultPreview;
   next.vaultPreviewSec = Number.isFinite(Number(input.vaultPreviewSec)) && Number(input.vaultPreviewSec) >= 5 && Number(input.vaultPreviewSec) <= 60 ? Math.round(Number(input.vaultPreviewSec)) : base.vaultPreviewSec;
@@ -118,6 +119,8 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultLockOnScreenLock: true,
   vaultDeleteOriginal: false,
   vaultRemote: true,
+  // The iPhone Remote may take the PIN (HTTPS only; wrong tries count with the PC's).
+  vaultRemoteUnlock: true,
   // Exported MP4/M4V/MOV files get the item's cover as embedded cover art (Explorer, iPhone, TVs show it).
   vaultEmbedCover: true,
   // Hover preview clip made when a video comes in (seconds: 5-60).
@@ -249,7 +252,16 @@ function setupVault(ctx) {
         await vault.updateMeta(id, patch); // no broadcast: the PC player saves the same way, every few seconds
       },
       canLock: () => Boolean(vault && vault.hasLock && !vault.isLocked),
-      lock: () => doLock("remote")
+      lock: () => doLock("remote"),
+      // PIN typed on the iPhone (1.6.1): only while the vault would show there once open, and the PC allows it.
+      canUnlock: () => Boolean(vault && status === "ready" && vault.hasLock && vault.isLocked && !jobs.hasMove()
+        && settings().vaultRemote !== false && settings().vaultRemoteUnlock !== false),
+      unlock: async (pin, info) => {
+        await unlockWithPin(pin);
+        const name = String((info && info.device) || "iPhone").slice(0, 60);
+        log("info", `vault unlocked from the iPhone Remote (${name})`);
+        send("vault:remoteUnlocked", { device: name });
+      }
     },
     ffmpegPath: ctx.ffmpegPath,
     pickH264: async () => {
@@ -418,7 +430,7 @@ function setupVault(ctx) {
       stats: null,
       free: dir ? await freeFor(dir) : null,
       knownDirs: (s.vaultKnownDirs || []).map((d) => ({ dir: d, exists: store.isVaultFolderSync(d) })),
-      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15 },
+      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15 },
       waitMs: 0,
       autoLock: session.status(),
       jobs: jobs.summary(),
@@ -1343,6 +1355,7 @@ function setupVault(ctx) {
     if (typeof prefs.lockOnScreenLock === "boolean") partial.vaultLockOnScreenLock = prefs.lockOnScreenLock;
     if (typeof prefs.deleteOriginal === "boolean") partial.vaultDeleteOriginal = prefs.deleteOriginal;
     if (typeof prefs.remote === "boolean") partial.vaultRemote = prefs.remote;
+    if (typeof prefs.remoteUnlock === "boolean") partial.vaultRemoteUnlock = prefs.remoteUnlock;
     if (typeof prefs.embedCover === "boolean") partial.vaultEmbedCover = prefs.embedCover;
     if (typeof prefs.preview === "boolean") partial.vaultPreview = prefs.preview;
     if (Number(prefs.previewSec) >= 5 && Number(prefs.previewSec) <= 60) partial.vaultPreviewSec = Math.round(Number(prefs.previewSec));
@@ -1352,12 +1365,16 @@ function setupVault(ctx) {
     await broadcast();
   });
 
-  handle("vault:unlock", async ({ pin }) => {
+  /** PIN from the PC's keypad or the iPhone Remote: one limiter for both (wrong tries count together). */
+  async function unlockWithPin(pin) {
     const v = requireVault();
-    if (!v.hasLock || !v.isLocked) return {};
+    if (!v.hasLock || !v.isLocked) return;
     await withPin(v, () => v.unlockWithPin(pin, device()));
     afterUnlock();
     await broadcast();
+  }
+  handle("vault:unlock", async ({ pin }) => {
+    await unlockWithPin(pin);
   });
   handle("vault:unlockRecovery", async ({ code, newPin }) => {
     const v = requireVault();

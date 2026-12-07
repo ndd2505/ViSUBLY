@@ -255,8 +255,53 @@ async function serverTests() {
   }
 }
 
+// PIN typed on the phone (1.6.1): the provider decides (shared PC limiter); the remote only passes wrong / wait on.
+async function unlockTests() {
+  let locked = true;
+  let allow = true;
+  const calls = [];
+  const wait = Object.assign(new Error("Nhập sai nhiều lần."), { code: "wait", waitMs: 30000 });
+  const remote = new VaultRemote({
+    provider: {
+      available: () => !locked,
+      generation: () => "g",
+      list: async () => [],
+      canUnlock: () => locked && allow,
+      unlock: async (pin, info) => {
+        calls.push([pin, info && info.device]);
+        if (pin === "0000") throw wait;
+        if (pin !== "1234") throw Object.assign(new Error("Sai mã PIN"), { code: "wrong-pin", waitMs: 0, failures: 1 });
+        locked = false;
+      }
+    },
+    tmpRoot: path.join(os.tmpdir(), "visubly-vault-remote-unlock-test")
+  });
+  try {
+    let list = await remote.listForClient();
+    check("locked list says the phone may unlock", list.available === false && list.canUnlock === true);
+    check("bad PIN format never reaches the vault", (await remote.unlock("12a4")).code === "bad-pin" && (await remote.unlock("12345")).code === "bad-pin" && calls.length === 0);
+    const wrong = await remote.unlock("9999", { device: "iPhone 15" });
+    check("wrong PIN → wrong-pin, nothing more", wrong.ok === false && wrong.code === "wrong-pin" && Object.keys(wrong).sort().join(",") === "code,ok,waitMs");
+    const w = await remote.unlock("0000");
+    check("too many tries → wait with the time left", w.code === "wait" && w.waitMs === 30000);
+    const ok = await remote.unlock("1234", { device: "iPhone 15" });
+    check("right PIN opens, device name passed for the PC notice", ok.ok === true && calls[calls.length - 1][1] === "iPhone 15");
+    check("open vault: nothing to unlock", (await remote.unlock("1234")).code === "no-unlock");
+    locked = true;
+    allow = false;
+    list = await remote.listForClient();
+    check("PC setting off: no PIN on the phone", list.canUnlock === false && (await remote.unlock("1234")).code === "no-unlock");
+    const old = new VaultRemote({ provider: { available: () => false, generation: () => "g", list: async () => [] }, tmpRoot: path.join(os.tmpdir(), "visubly-vault-remote-unlock-test2") });
+    check("provider without unlock (older wiring): canUnlock false", (await old.listForClient()).canUnlock === false && (await old.unlock("1234")).code === "no-unlock");
+    old.stop();
+  } finally {
+    remote.stop();
+  }
+}
+
 (async () => {
   pureTests();
+  await unlockTests();
   if (fs.existsSync(ffmpegPath) && fs.existsSync(ffprobePath)) await serverTests();
   else results.push("skip - vendor/ffmpeg missing: run npm run build:vendor for the streaming tests");
   console.log(results.join("\n"));

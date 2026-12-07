@@ -214,14 +214,14 @@ const fakeSafeStorage = (profile = "A") => ({
     assert.strictEqual(stats.accounts.size, 1, "one ACME account per PC, reused");
   });
 
-  await test("Worker not configured yet: unavailable, retried after 6 h, plain http stays", async () => {
+  await test("Worker not configured yet: unavailable, retried after 1 h, plain http stays", async () => {
     const w = world({ workerEnv: {} });
     const { lan } = make(w, path.join(dir, "d.json"));
     const tls = await lan.ensure();
     assert.strictEqual(tls, null);
     assert.strictEqual(lan.status().state, "unavailable");
     assert.strictEqual(lan.status().error, "not-configured");
-    assert.strictEqual(lan.status().retryAt, w.clock.now + 6 * 3600 * 1000);
+    assert.strictEqual(lan.status().retryAt, w.clock.now + 3600 * 1000);
     w.calls.length = 0;
     await lan.ensure();
     assert.deepStrictEqual(w.calls, [], "waits for the retry time");
@@ -230,14 +230,41 @@ const fakeSafeStorage = (profile = "A") => ({
     assert.ok(forced && lan.status().state === "ready", "force (button) tries at once");
   });
 
-  await test("site not updated yet (its 404 page): not configured, retried after 6 h", async () => {
+  await test("an app restart tries again at once after 'server not ready', not after a Let's Encrypt failure", async () => {
+    const w = world();
+    w.oldSite = true;
+    const file = path.join(dir, "restart.json");
+    const first = make(w, file).lan;
+    assert.strictEqual(await first.ensure(), null);
+    assert.strictEqual(first.status().error, "not-configured");
+    w.oldSite = false;
+    w.calls.length = 0;
+    await first.ensure();
+    assert.deepStrictEqual(w.calls, [], "same run: waits for the retry time");
+    const second = make(w, file).lan; // the app started again (website deployed meanwhile)
+    assert.ok(await second.ensure(), "new app run: tries at once and gets the certificate");
+    assert.strictEqual(second.status().state, "ready");
+    // Let's Encrypt failing: that wait holds across restarts (it limits failed attempts per hour).
+    const w2 = world();
+    const file2 = path.join(dir, "restart-acme.json");
+    const failing = make(w2, file2, { acmeOpts: { fail: "boom" } }).lan;
+    assert.strictEqual(await failing.ensure(), null);
+    const code = failing.status().error;
+    assert.ok(code === "acme", "error " + code);
+    w2.calls.length = 0;
+    const again = make(w2, file2).lan;
+    await again.ensure();
+    assert.deepStrictEqual(w2.calls, [], "after an ACME failure the next app run still waits");
+  });
+
+  await test("site not updated yet (its 404 page): not configured, retried after 1 h", async () => {
     const w = world();
     w.oldSite = true;
     const { lan } = make(w, path.join(dir, "d2.json"));
     assert.strictEqual(await lan.ensure(), null);
     assert.strictEqual(lan.status().state, "unavailable");
     assert.strictEqual(lan.status().error, "not-configured");
-    assert.strictEqual(lan.status().retryAt, w.clock.now + 6 * 3600 * 1000);
+    assert.strictEqual(lan.status().retryAt, w.clock.now + 3600 * 1000);
   });
 
   await test("offline: growing retry delay (5 min, 30 min), then works", async () => {

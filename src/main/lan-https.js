@@ -24,7 +24,9 @@ const HOUR = 3600 * 1000;
 const IP_REFRESH_MS = 6 * HOUR; // keeps the record's "seen" date fresh (the Worker drops names unused for 45 days)
 const RENEW_LEFT = 1 / 3; // renew when a third of the certificate's lifetime is left (30 of 90 days)
 const RETRY_MS = [5 * 60 * 1000, 30 * 60 * 1000, 2 * HOUR, 6 * HOUR, 24 * HOUR];
-const NOT_CONFIGURED_RETRY_MS = 6 * HOUR;
+const NOT_CONFIGURED_RETRY_MS = HOUR;
+// After these, the stored wait also holds across app restarts (Let's Encrypt limits failed attempts per hour).
+const WAIT_ACROSS_RESTARTS = new Set(["acme", "rate-limited", "full"]);
 const TXT_WAIT_MS = 90 * 1000;
 const ID_RE = /^[a-z2-7]{10}$/;
 
@@ -157,7 +159,12 @@ class LanHttps extends EventEmitter {
   // ---- steps -----------------------------------------------------------------------------------------------
   async run(force) {
     const s = this.load();
-    if (!force && s.retryAt && s.retryAt > this.now()) {
+    // First run since the app started, no certificate yet: a wait stored by an earlier run (server not ready, offline)
+    // does not hold the iPhone on plain http for hours; one try per app start is cheap.
+    const firstRun = !this.ranOnce;
+    this.ranOnce = true;
+    const fresh = firstRun && !this.cachedTls() && !WAIT_ACROSS_RESTARTS.has(s.lastError);
+    if (!force && !fresh && s.retryAt && s.retryAt > this.now()) {
       if (!this.cachedTls()) this.setStatus({ state: "error", retryAt: s.retryAt });
       return this.cachedTls();
     }
@@ -188,6 +195,7 @@ class LanHttps extends EventEmitter {
       }
       this.state.retryAt = 0;
       this.state.failures = 0;
+      delete this.state.lastError;
       this.save();
       this.setStatus({ state: "ready", host: tls.host, notAfter: tls.notAfter, error: "", retryAt: 0 });
       return tls;
@@ -203,6 +211,7 @@ class LanHttps extends EventEmitter {
       st.failures = (st.failures || 0) + 1;
       const wait = error && error.code === "not-configured" ? NOT_CONFIGURED_RETRY_MS : RETRY_MS[Math.min(RETRY_MS.length - 1, st.failures - 1)];
       st.retryAt = this.now() + wait;
+      st.lastError = (error && error.code) || "failed";
       try { this.save(); } catch {}
       const tls = this.cachedTls();
       this.log("warn", `${(error && error.code) || "error"}: ${(error && error.message) || error} (retry in ${Math.round(wait / 60000)} min)`);

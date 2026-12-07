@@ -66,7 +66,7 @@ body.has-mini .screen { bottom: calc(var(--tabs-h) + 64px); }
 }
 .search input::placeholder { color: var(--muted); }
 
-.hscroll { display: flex; gap: 12px; overflow-x: auto; margin: 0 -18px; padding: 0 18px; scroll-snap-type: x proximity; }
+.hscroll { display: flex; gap: 12px; overflow-x: auto; margin: 0 -18px; padding: 0 18px; scroll-padding: 0 18px; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
 .hscroll > * { scroll-snap-align: start; }
 
 .thumb { position: relative; overflow: hidden; background: var(--raised); border-radius: 10px; }
@@ -131,8 +131,8 @@ body.has-mini .screen { bottom: calc(var(--tabs-h) + 64px); }
 .sw span { width: 26px; height: 26px; border-radius: 50%; background: var(--ink); display: block; }
 
 .back { display: flex; align-items: center; gap: 4px; margin: -6px 0 -4px; }
-.back button { width: 44px; height: 44px; margin-left: -12px; border: 0; background: none; color: var(--ink); display: flex; align-items: center; justify-content: center; cursor: pointer; }
-.crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; }
+.back > button { width: 44px; height: 44px; margin-left: -12px; border: 0; background: none; color: var(--ink); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; font-size: 13px; }
 .crumbs button { border: 0; background: none; color: var(--muted); padding: 6px 0; cursor: pointer; font-size: 13px; white-space: nowrap; flex: 0 0 auto; }
 .crumbs span { flex: 0 0 auto; }
 .crumbs span:last-child { flex: 0 1 auto; min-width: 0; }
@@ -168,16 +168,18 @@ body.has-mini .stage > div { display: none !important; }
 .ptop { position: fixed; left: 0; right: 0; top: 0; height: calc(var(--top) + 60px); padding: calc(var(--top) + 8px) 8px 6px; display: flex; align-items: center; justify-content: space-between; background: var(--bg); z-index: 16; }
 .ptop button { width: 44px; height: 44px; border: 0; background: none; color: var(--ink); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .ptop span { font-size: 13px; color: var(--muted); }
-.seek { display: flex; flex-direction: column; gap: 6px; }
-.seek input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 20px; background: transparent; margin: 0; }
-.seek input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 4px; background: linear-gradient(to right, var(--accent) var(--p, 0%), var(--line) var(--p, 0%)); }
-.seek input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%; background: var(--ink); border: 0; }
+/* The whole bar takes the finger (44px tall, touch anywhere, see remote.js), not only the knob; it never scrolls the page. */
+.seek { display: flex; flex-direction: column; gap: 0; }
+.seek input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 44px; background: transparent; margin: -12px 0 -6px; touch-action: none; cursor: pointer; }
+.seek input[type=range]::-webkit-slider-runnable-track { height: 6px; border-radius: 6px; background: linear-gradient(to right, var(--accent) var(--p, 0%), var(--line) var(--p, 0%)); }
+.seek input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; margin-top: -8px; border-radius: 50%; background: var(--ink); border: 0; box-shadow: 0 1px 4px rgba(0,0,0,.45); transition: transform .12s; }
+.seek input[type=range][data-drag]::-webkit-slider-thumb { transform: scale(1.2); }
 .seek .times { display: flex; justify-content: space-between; font: 500 12px var(--mono); color: var(--muted); }
 .ctls { display: flex; align-items: center; justify-content: center; gap: 28px; }
 .ctl { width: 52px; height: 52px; border-radius: 50%; border: 0; background: transparent; color: var(--ink); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .big { width: 68px; height: 68px; border-radius: 50%; border: 0; background: var(--accent); color: var(--on-accent); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .pills { display: flex; gap: 8px; flex-wrap: wrap; }
-.pill-btn { height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
+.pill-btn { height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
 .pill-btn.on { border-color: #3d4a1f; color: var(--accent); }
 .next { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); color: var(--ink); text-align: left; cursor: pointer; width: 100%; }
 .next .thumb { flex: 0 0 96px; height: 54px; border-radius: 8px; }
@@ -212,6 +214,51 @@ body.has-mini .stage > div { display: none !important; }
 .sink { animation: sink .35s ease both; }
 .pcbtn { width: 44px; height: 44px; flex: 0 0 auto; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .lockbtn { height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14px; cursor: pointer; }
+
+/* ---- phone layout guards (1.6.1) ---------------------------------------------------------------------
+   Long names (hashes, file names without spaces) must never make a screen wider than the phone: it would pan
+   sideways under the finger and the seek bar would drag the page instead of the video. */
+html, body { overflow-x: hidden; }
+.screen { overflow-x: hidden; }
+.wrap { width: 100%; min-width: 0; }               /* a nested .wrap (#body) must not size itself to its longest name */
+.h1, .h2, .h3, p { overflow-wrap: anywhere; }
+.card > * { width: 100%; min-width: 0; }           /* a button's children do not shrink with it on their own */
+.card strong, .card .meta { display: block; max-width: 100%; }
+.card .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .two { overflow-wrap: anywhere; }
+.lrow, .next, .mini, .countdown, .back, .head > div { min-width: 0; }
+.countdown span { min-width: 0; overflow-wrap: anywhere; }
+.btn { flex: 0 0 auto; white-space: nowrap; }
+.btn.primary { flex: 1 1 0; min-width: 0; }
+.btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button > svg, .pill-btn svg, .lrow svg { flex: 0 0 auto; }   /* icons keep their size next to a long name */
+button, [role=switch] { touch-action: manipulation; }
+/* The player shows the browser's own controls on the picture (play, seek, PiP, AirPlay, full screen, subtitles). */
+body.is-player .stage-tap { display: none; }
+
+/* ---- PIN on the phone (1.6.1) --------------------------------------------------------------------------- */
+.lockpanel.pin { gap: 16px; }
+.lockpanel.pin .lockwrap { width: 64px; height: 64px; border-radius: 20px; }
+.lockpanel.pin .lockwrap svg { width: 34px; height: 34px; }
+.pinmsg { min-height: 20px; }
+.pinmsg.err { color: var(--danger); }
+.pindots { display: flex; gap: 16px; justify-content: center; }
+.pindots span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--ink-2); transition: background .12s, border-color .12s; }
+.pindots span.on { background: var(--accent); border-color: var(--accent); }
+.pindots.shake { animation: pinShake .42s ease; }
+.pinpad { display: grid; grid-template-columns: repeat(3, 72px); gap: 12px 24px; justify-content: center; }
+.pinpad button { width: 72px; height: 72px; border-radius: 50%; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: inherit; font-size: 28px; font-weight: 500; display: flex; align-items: center; justify-content: center; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.pinpad button:active { background: var(--raised); transform: scale(.96); }
+.pinpad button:disabled { opacity: .4; }
+body.has-mini .lockpanel { min-height: calc(100vh - var(--tabs-h) - var(--top) - 124px); }
+/* Short screens (iPhone SE / mini with Safari's bars): the whole keypad stays in view, mini-player included. */
+@media (max-height: 720px) {
+  .lockpanel.pin { gap: 12px; }
+  .lockpanel.pin .lockwrap { display: none; }
+  .pinpad { grid-template-columns: repeat(3, 60px); gap: 10px 22px; }
+  .pinpad button { width: 60px; height: 60px; font-size: 24px; }
+}
+@keyframes pinShake { 0%, 100% { transform: none; } 20% { transform: translateX(-9px); } 40% { transform: translateX(9px); } 60% { transform: translateX(-6px); } 80% { transform: translateX(6px); } }
 
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
 @keyframes sink { to { opacity: 0; transform: translateY(12px) scale(.98); } }

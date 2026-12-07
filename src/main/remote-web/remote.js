@@ -6,7 +6,19 @@
   var PC = String(BOOT.pc || 'máy tính');
   // PC setting "Lưu vị trí xem tiếp" (ordinary videos only; Kho riêng always keeps its position on the PC).
   var SAVE_RESUME = BOOT.saveResume !== false;
-  try { localStorage.setItem('visubly_device_token', TOKEN); } catch (e) {}
+  // Site mode (1.6.1): visubly.duytheegg.xyz/remote runs this page itself, in a sandboxed frame of its own (Safari on
+  // iOS 27 will not frame the PC's address). Every PC address is then absolute (BASE = https://<id>.lan.visubly.
+  // duytheegg.xyz:<port>). The sandbox has no storage: the website hands this PC's saved settings in
+  // (__VISUBLY_STORE__) and keeps every change this page reports.
+  var BASE = String(BOOT.base || '').replace(/\/+$/, '');
+  var MEM = null;
+  if (BASE) {
+    var given = window.__VISUBLY_STORE__;
+    MEM = {};
+    if (given && typeof given === 'object') Object.keys(given).forEach(function (k) { if (typeof given[k] === 'string') MEM[k] = given[k]; });
+  }
+  function U(p) { return BASE && typeof p === 'string' && p.charAt(0) === '/' && p.charAt(1) !== '/' ? BASE + p : p; }
+  if (!BASE) { try { localStorage.setItem('visubly_device_token', TOKEN); } catch (e) {} }
   // Shown inside visubly.duytheegg.xyz/remote (https, a frame): that page keeps the token and handles "scan again".
   var SITE = 'https://visubly.duytheegg.xyz';
   var EMBED = (function () { try { return window.parent !== window; } catch (e) { return true; } })();
@@ -34,6 +46,12 @@
   var stageSeek = $('#stage-seek');
 
   function ls(key, value) {
+    if (MEM) {
+      if (value === undefined) return Object.prototype.hasOwnProperty.call(MEM, key) ? MEM[key] : null;
+      if (value === null) delete MEM[key]; else MEM[key] = String(value);
+      toSite('store', MEM);
+      return null;
+    }
     try {
       if (value === undefined) return localStorage.getItem(key);
       if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, String(value));
@@ -43,7 +61,8 @@
 
   var S = {
     videos: [], videosLoaded: false, videosError: false,
-    vault: { available: false, items: [], folders: {}, canLock: false }, vaultLoaded: false,
+    vault: { available: false, items: [], folders: {}, canLock: false, canUnlock: false }, vaultLoaded: false,
+    pin: '', pinErr: '', pinWait: 0, pinBusy: false,   // PIN typed here to open Kho riêng (1.6.1, HTTPS only)
     online: false,
     view: ls('vs_view') === 'grid' ? 'grid' : 'list',
     query: '',
@@ -187,7 +206,7 @@
   }
 
   // ---- markup pieces ------------------------------------------------------------------------------------
-  function img(src) { return src ? '<img src="' + esc(src) + '" alt="" loading="lazy" onerror="this.remove()">' : ''; }
+  function img(src) { return src ? '<img src="' + esc(U(src)) + '" alt="" loading="lazy" onerror="this.remove()">' : ''; }
   function mosaic(kind, g, cls) {
     var info = folderInfo(kind, g.key);
     if (info.coverUrl) return '<span class="mosaic one ' + (cls || '') + '"><span>' + img(info.coverUrl) + '</span></span>';
@@ -343,14 +362,93 @@
       + '<div class="list" style="gap:4px">' + g.items.map(function (e) { return videoRow(e, isNow(e)); }).join('') + '</div></div>';
   }
 
+  // ---- PIN on the phone (1.6.1): only over HTTPS (site mode or the PC's https name), when the PC allows it ----------
+  var SECURE = Boolean(BASE) || location.protocol === 'https:';
+  var PIN_DEL = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5H9l-6 7 6 7h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/><path d="M17 9.5l-5 5M12 9.5l5 5"/></svg>';
+  function pinWaitLeft() { return S.pinWait > Date.now() ? Math.ceil((S.pinWait - Date.now()) / 1000) : 0; }
+  function pinMessage() {
+    var w = pinWaitLeft();
+    if (w) return { text: 'Nhập sai nhiều lần. Thử lại sau ' + w + ' giây.', err: true };
+    if (S.pinBusy) return { text: 'Đang mở khoá…', err: false };
+    if (S.pinErr) return { text: S.pinErr, err: true };
+    return { text: 'Nhập mã PIN 4 số của Kho riêng', err: false };
+  }
+  function pinPad() {
+    var m = pinMessage();
+    var off = S.pinBusy || pinWaitLeft() ? ' disabled' : '';
+    var dots = '';
+    for (var i = 0; i < 4; i++) dots += '<span' + (i < S.pin.length ? ' class="on"' : '') + '></span>';
+    return '<p class="pinmsg' + (m.err ? ' err' : '') + '" data-pinmsg role="status">' + esc(m.text) + '</p>'
+      + '<div class="pindots" data-pindots aria-hidden="true">' + dots + '</div>'
+      + '<div class="pinpad" role="group" aria-label="Bàn phím số">' + ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'del'].map(function (k) {
+        if (!k) return '<span></span>';
+        if (k === 'del') return '<button type="button" data-pin="del" aria-label="Xoá một số"' + off + '>' + PIN_DEL + '</button>';
+        return '<button type="button" data-pin="' + k + '"' + off + '>' + k + '</button>';
+      }).join('') + '</div>';
+  }
+  function patchPin() {
+    var dots = $('[data-pindots]');
+    if (!dots) return;
+    for (var i = 0; i < dots.children.length; i++) dots.children[i].classList.toggle('on', i < S.pin.length);
+    var m = pinMessage();
+    var msg = $('[data-pinmsg]');
+    if (msg) { msg.textContent = m.text; msg.classList.toggle('err', m.err); }
+    var off = Boolean(S.pinBusy || pinWaitLeft());
+    var keys = document.querySelectorAll('[data-pin]');
+    for (var j = 0; j < keys.length; j++) keys[j].disabled = off;
+  }
+  function pinShake() {
+    var d = $('[data-pindots]');
+    if (!d) return;
+    d.classList.remove('shake');
+    void d.offsetWidth;
+    d.classList.add('shake');
+  }
+  var pinTimer = null;
+  function pinWaitTick() {
+    clearInterval(pinTimer);
+    pinTimer = setInterval(function () {
+      if (!pinWaitLeft()) { clearInterval(pinTimer); pinTimer = null; S.pinErr = ''; }
+      patchPin();
+    }, 1000);
+  }
+  function pinKey(k) {
+    if (S.pinBusy || pinWaitLeft()) return;
+    if (k === 'del') S.pin = S.pin.slice(0, -1);
+    else if (S.pin.length < 4) S.pin += k;
+    S.pinErr = '';
+    patchPin();
+    if (S.pin.length === 4) submitPin();
+  }
+  function submitPin() {
+    S.pinBusy = true;
+    patchPin();
+    postJson('/api/vault/unlock', { pin: S.pin }).then(function (r) {
+      S.pinBusy = false;
+      if (r && r.ok) { fetchVault(); return; } // the unlock motion follows the new state (also pushed by the PC)
+      S.pin = '';
+      if (r && r.waitMs) { S.pinWait = Date.now() + r.waitMs; pinWaitTick(); }
+      if (r && r.code === 'wrong-pin') { S.pinErr = 'Sai mã PIN.'; pinShake(); }
+      else if (r && r.code === 'https-only') S.pinErr = 'Cần kết nối an toàn (HTTPS) để nhập mã.';
+      else if (r && r.code === 'no-unlock') { S.pinErr = 'Máy tính không cho mở khoá từ iPhone.'; fetchVault(); }
+      else if (!(r && r.code)) S.pinErr = 'Không gửi được mã tới máy tính.';
+      patchPin();
+    });
+  }
+
   function lockPanel() {
     var a = S.vaultAnim;
-    return '<div class="lockpanel ' + (a === 'unlocking' ? 'out' : a === 'closed' ? 'in' : '') + '" data-lockpanel>'
+    var canPin = S.vault.canUnlock && a !== 'unlocking';
+    var pad = canPin && SECURE;
+    var hint = canPin
+      ? 'Muốn nhập mã PIN ngay trên điện thoại: mở Remote từ visubly.duytheegg.xyz/remote (kết nối an toàn). Hoặc mở khoá trên máy tính.'
+      : 'Mở khoá Kho riêng trên máy tính, video sẽ hiện ở đây ngay. Khoá trên máy tính thì ở đây cũng khoá theo.';
+    return '<div class="lockpanel' + (pad ? ' pin' : '') + ' ' + (a === 'unlocking' ? 'out' : a === 'closed' ? 'in' : '') + '" data-lockpanel>'
       + '<div class="lockwrap ' + (a === 'closed' ? 'drop' : '') + '"><span class="ring ' + (a === 'unlocking' ? 'go' : '') + '"></span>'
       + '<svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
       + '<path class="shackle ' + (a === 'unlocking' ? 'open' : a === 'closed' ? 'close' : '') + '" d="M8 11V7.5a4 4 0 0 1 8 0V11"/><rect x="5" y="11" width="14" height="10" rx="2"/><circle cx="12" cy="16" r="1.2" fill="currentColor"/></svg></div>'
       + '<div style="display:flex;flex-direction:column;gap:6px"><h1 class="h1" style="font-size:24px">' + (a === 'unlocking' ? 'Đã mở khoá' : 'Kho riêng đang khoá') + '</h1>'
-      + '<p>Mở khoá Kho riêng trên máy tính, video sẽ hiện ở đây ngay. Khoá trên máy tính thì ở đây cũng khoá theo.</p></div></div>';
+      + (pad ? '' : '<p>' + hint + '</p>') + '</div>' + (pad ? pinPad() : '') + '</div>';
   }
   function renderVault() {
     if (!S.vaultLoaded) return '<div class="wrap"><div class="empty">Đang kiểm tra Kho riêng…</div></div>';
@@ -418,7 +516,7 @@
       + (tracks.length ? '<div style="display:flex;flex-direction:column;gap:8px"><span id="subSizeLabel" style="font-size:13px;font-weight:600">Cỡ chữ phụ đề</span><div class="seg wide" role="group" aria-labelledby="subSizeLabel">'
         + [['s', 'Nhỏ'], ['m', 'Vừa'], ['l', 'Lớn']].map(function (p) { return '<button type="button" class="' + (S.subSize === p[0] ? 'on' : '') + '" aria-pressed="' + (S.subSize === p[0]) + '" data-act="subsize" data-v="' + p[0] + '">' + p[1] + '</button>'; }).join('') + '</div></div>' : '')
       + '<div data-nextbox>' + nextBox(next) + '</div>'
-      + '<p style="margin:0;font-size:12px;color:var(--muted);text-align:center">Chạm 2 lần bên trái / phải khung hình để tua 10 giây. '
+      + '<p style="margin:0;font-size:12px;color:var(--muted);text-align:center">Chạm vào khung hình để hiện nút phát, tua, PiP, AirPlay và toàn màn hình. '
       + (e.kind === 'vault' ? 'Vị trí đang xem tự lưu về máy tính.' : 'Vị trí đang xem được nhớ trên điện thoại này.') + '</p></div>';
     return html;
   }
@@ -454,7 +552,7 @@
     document.body.classList.toggle('has-mini', show);
     miniEl.hidden = !show;
     if (!show) return;
-    var where = S.countdown ? 'Video sau sau ' + S.countdown.left + ' giây' : S.onTv ? 'Đang phát trên TV' : video.paused ? 'Tạm dừng' : 'Đang phát trên iPhone';
+    var where = S.countdown ? 'Sang video sau trong ' + S.countdown.left + ' giây' : S.onTv ? 'Đang phát trên TV' : video.paused ? 'Tạm dừng' : 'Đang phát trên iPhone';
     miniEl.innerHTML = '<span class="ph"></span><span class="txt"><span>' + (S.onTv ? ICON.tv(12) : '') + esc(where) + '</span><strong>' + esc(e.title) + '</strong></span>'
       + '<button type="button" data-act="toggle" aria-label="' + (video.paused ? 'Phát' : 'Tạm dừng') + '">' + (video.paused ? ICON.play(16) : ICON.pause(16)) + '</button>'
       + '<button type="button" data-act="stop" aria-label="Đóng trình phát" style="background:transparent;color:var(--muted)">' + ICON.close + '</button>';
@@ -499,6 +597,8 @@
     if (r.name !== 'play') S.lastTab = r.tab;
     S.routeKey = key;
     document.body.classList.toggle('is-player', r.name === 'play');
+    // The browser's own controls on the picture while the player is open (not on the small mini-player picture).
+    video.controls = r.name === 'play';
     var html;
     if (r.name === 'play') {
       if (!S.now || S.now.kind !== r.kind || S.now.id !== r.id) {
@@ -525,7 +625,8 @@
 
   // ---- playback ----------------------------------------------------------------------------------------------
   function clearTracks() { Array.prototype.slice.call(video.querySelectorAll('track')).forEach(function (t) { t.remove(); }); }
-  function sourceFor(e) {
+  function sourceFor(e) { return U(sourceOf(e)); }
+  function sourceOf(e) {
     if (e.kind === 'lib') {
       var ext = String(e.raw.name || '').split('.').pop().toLowerCase();
       return ['mp4', 'mov', 'm4v'].indexOf(ext) >= 0
@@ -556,7 +657,7 @@
         t.kind = 'subtitles';
         t.label = sub.name || ('Phụ đề ' + (i + 1));
         t.srclang = 'vi';
-        t.src = sub.url;
+        t.src = U(sub.url);
         if (i === 0) t.default = true;
         video.appendChild(t);
       });
@@ -630,7 +731,7 @@
     }
   }
   function postJson(url, body) {
-    return fetch(url + '?token=' + enc(TOKEN), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), keepalive: true })
+    return fetch(U(url) + '?token=' + enc(TOKEN), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), keepalive: true })
       .then(function (r) { return r.json().catch(function () { return {}; }); }).catch(function () { return {}; });
   }
 
@@ -731,6 +832,8 @@
 
   // ---- events ------------------------------------------------------------------------------------------------------
   function onClick(ev) {
+    var pk = ev.target.closest('[data-pin]');
+    if (pk) { if (!pk.disabled) pinKey(pk.getAttribute('data-pin')); return; }
     var t = ev.target.closest('[data-go],[data-play],[data-act]');
     if (!t) return;
     if (t.hasAttribute('data-go')) { go(t.getAttribute('data-go')); return; }
@@ -799,15 +902,54 @@
   });
   screenEl.addEventListener('change', function (ev) {
     if (ev.target.id !== 'seek') return;
-    var dur = isFinite(video.duration) ? video.duration : 0;
-    if (dur) video.currentTime = ev.target.value / 1000 * dur;
-    delete ev.target.dataset.drag;
+    seekCommit(ev.target);
   });
+  // Seek bar by touch: put the finger anywhere on the bar (not only on the knob) and slide; the video jumps there on
+  // release. touch-action: none (remote.css) keeps the page from scrolling under the finger.
+  function seekValueAt(el, x) {
+    var r = el.getBoundingClientRect();
+    return r.width ? Math.round(Math.max(0, Math.min(1, (x - r.left) / r.width)) * 1000) : Number(el.value) || 0;
+  }
+  function seekPreview(el, value) {
+    el.dataset.drag = '1';
+    el.value = value;
+    el.style.setProperty('--p', value / 10 + '%');
+    var dur = isFinite(video.duration) ? video.duration : 0;
+    var c = $('[data-cur]'); if (c && dur) c.textContent = clock(value / 1000 * dur);
+  }
+  function seekCommit(el) {
+    if (!el.dataset.drag) return;
+    var dur = isFinite(video.duration) ? video.duration : 0;
+    if (dur) video.currentTime = Number(el.value) / 1000 * dur;
+    delete el.dataset.drag;
+    updatePlayerUi();
+  }
+  screenEl.addEventListener('pointerdown', function (ev) {
+    var el = ev.target;
+    if (!el || el.id !== 'seek' || (ev.pointerType === 'mouse' && ev.button !== 0)) return;
+    ev.preventDefault();
+    try { el.setPointerCapture(ev.pointerId); } catch (e) {}
+    el.dataset.pointer = String(ev.pointerId);
+    seekPreview(el, seekValueAt(el, ev.clientX));
+  });
+  screenEl.addEventListener('pointermove', function (ev) {
+    var el = ev.target;
+    if (!el || el.id !== 'seek' || el.dataset.pointer !== String(ev.pointerId)) return;
+    seekPreview(el, seekValueAt(el, ev.clientX));
+  });
+  function seekRelease(ev) {
+    var el = ev.target;
+    if (!el || el.id !== 'seek' || el.dataset.pointer !== String(ev.pointerId)) return;
+    delete el.dataset.pointer;
+    seekCommit(el);
+  }
+  screenEl.addEventListener('pointerup', seekRelease);
+  screenEl.addEventListener('pointercancel', seekRelease);
   window.addEventListener('hashchange', function () { render(); });
 
   // ---- data loading ------------------------------------------------------------------------------------------------
   function fetchJson(url) {
-    return fetch(url + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + enc(TOKEN), { cache: 'no-store' }).then(function (r) {
+    return fetch(U(url) + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + enc(TOKEN), { cache: 'no-store' }).then(function (r) {
       if (r.status === 401) { unpaired(); return null; } // this iPhone was removed on the PC (or unused for 3 days)
       return r.ok ? r.json() : null;
     }).catch(function () { return null; });
@@ -826,7 +968,8 @@
   function applyVault(state) {
     var wasOpen = S.vault.available;
     var first = !S.vaultLoaded;
-    S.vault = state && typeof state === 'object' ? { available: Boolean(state.available), items: state.items || [], folders: state.folders || {}, canLock: Boolean(state.canLock) } : { available: false, items: [], folders: {}, canLock: false };
+    S.vault = state && typeof state === 'object' ? { available: Boolean(state.available), items: state.items || [], folders: state.folders || {}, canLock: Boolean(state.canLock), canUnlock: Boolean(state.canUnlock) } : { available: false, items: [], folders: {}, canLock: false, canUnlock: false };
+    if (S.vault.available) { S.pin = ''; S.pinErr = ''; S.pinBusy = false; }
     S.vaultLoaded = true;
     var r = parseRoute();
     if (!first && wasOpen !== S.vault.available && r.name === 'vault') {
@@ -868,10 +1011,14 @@
 
   var ws = null;
   var wsDelay = 1000;
+  var wsOpened = false;
+  var wsFails = 0;
   function connect() {
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    try { ws = new WebSocket(proto + '//' + location.host + '/ws?token=' + enc(TOKEN)); } catch (e) { return retry(); }
+    var wsBase = BASE ? BASE.replace(/^http/, 'ws') : proto + '//' + location.host;
+    try { ws = new WebSocket(wsBase + '/ws?token=' + enc(TOKEN)); } catch (e) { return retry(); }
     ws.onopen = function () {
+      wsOpened = true;
       wsDelay = 1000;
       S.online = true;
       updateStatus();
@@ -889,6 +1036,9 @@
       S.online = false;
       updateStatus();
       if (ev && ev.code === 4401) return unpaired();
+      // Site mode: the page reached the PC (it fetched this page from it) but the browser never lets the WebSocket
+      // through: tell the website, which opens the PC's own HTTPS address instead.
+      if (BASE && !wsOpened && ++wsFails === 2) toSite('trouble', { what: 'ws' });
       retry();
     };
   }

@@ -357,6 +357,7 @@ function render(options = {}) {
   if (state.screen === "settings") highlightSettingsMatches();
   if (scrollSnapshot.length) restoreScrollSnapshot(scrollSnapshot, { immediate: sameScreen });
   restoreFocus(focusSnapshot);
+  if (typeof vaultAfterRender === "function") vaultAfterRender();
 }
 
 // Full re-renders replace every node, so remember which control had focus (and the caret).

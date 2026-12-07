@@ -233,6 +233,55 @@ const wsOpen = (query, headers = {}) => new Promise((resolve) => {
       setTimeout(() => resolve("timeout"), 1500);
     });
     check("WebSocket works over wss", wss.includes("connected"), wss);
+    // Site mode (1.6.1): the website asks for the Remote page as one document and runs it itself.
+    const sport = Number(process.env.VISUBLY_REMOTE_HTTPS_PORT);
+    const httpsJson = (p, body, hostHeader) => new Promise((resolve) => {
+      const data = JSON.stringify(body);
+      const r = require("https").request({ host: "127.0.0.1", port: sport, path: p, method: "POST", rejectUnauthorized: false, servername: host,
+        headers: { host: hostHeader, "content-type": "application/json", "content-length": Buffer.byteLength(data), origin: "https://visubly.duytheegg.xyz" } }, (rs) => {
+        let b = "";
+        rs.on("data", (d) => (b += d));
+        rs.on("end", () => { let j = null; try { j = JSON.parse(b); } catch {} resolve({ status: rs.statusCode, json: j, headers: rs.headers }); });
+      });
+      r.on("error", (e) => resolve({ status: 0, error: e.message }));
+      r.end(data);
+    });
+    let bundle = await httpsJson("/api/remote-bundle", { token: "c".repeat(64) }, host + ":" + sport);
+    check("remote-bundle: unknown token 401", bundle.status === 401);
+    bundle = await httpsJson("/api/remote-bundle", { token: dev.token }, "127.0.0.1:" + sport);
+    check("remote-bundle: only under the PC's HTTPS name", bundle.status === 400);
+    bundle = await httpsJson("/api/remote-bundle", { token: dev.token }, host + ":" + sport);
+    const bhtml = (bundle.json && bundle.json.html) || "";
+    const bootMatch = bhtml.match(/window\.__VISUBLY__ = (\{.*?\});<\/script>/);
+    const bboot = bootMatch ? JSON.parse(bootMatch[1]) : {};
+    check("remote-bundle: one document, styles and script inlined, CORS open",
+      bundle.status === 200 && bundle.json.v === 1 && bhtml.includes("<style>") && !bhtml.includes('href="/remote.css"') && !bhtml.includes('src="/remote.js"') && bhtml.includes("function sourceFor") && bundle.headers["access-control-allow-origin"] === "*");
+    check("remote-bundle: boot has the token, the PC's https base and id", bboot.token === dev.token && bboot.base === "https://" + host + ":" + sport && bboot.pcId === "abcdefgh23", JSON.stringify({ base: bboot.base, pcId: bboot.pcId }));
+    check("remote-bundle: the inlined script cannot end early", (bhtml.match(/<\/script>/g) || []).length === 2);
+    res = await req("/api/device-check", json({ token: dev.token }));
+    check("device-check tells the site it may run the Remote itself (site: 1)", (await res.json()).site === 1);
+    // PIN for Kho riêng typed on the phone (1.6.1): HTTPS only, paired device only, 10 tries a minute per address.
+    const unlockCalls = [];
+    server.setVaultRemote(Object.assign(new (require("events").EventEmitter)(), {
+      listForClient: async () => ({ available: false, items: [], canUnlock: true }),
+      unlock: async (pin, info) => { unlockCalls.push([pin, info && info.device]); return pin === "1234" ? { ok: true } : { ok: false, code: "wrong-pin", waitMs: 0 }; },
+      lock: () => ({ ok: false, code: "no-lock" }), handle: async (_q, s) => s.status(404).end(), revoke: () => {}, saveResume: async () => ({ ok: true })
+    }));
+    res = await req("/api/vault?token=" + dev.token);
+    check("locked vault list tells the phone it may type the PIN", (await res.json()).canUnlock === true);
+    res = await req("/api/vault/unlock?token=" + dev.token, json({ pin: "1234" }));
+    check("PIN over plain http is refused (https-only), never checked", res.status === 403 && (await res.json()).code === "https-only" && unlockCalls.length === 0);
+    let un = await httpsJson("/api/vault/unlock?token=" + "c".repeat(64), { pin: "1234" }, host + ":" + sport);
+    check("PIN without a paired phone: 401", un.status === 401 && unlockCalls.length === 0);
+    un = await httpsJson("/api/vault/unlock?token=" + dev.token, { pin: "9999" }, host + ":" + sport);
+    check("PIN over HTTPS, wrong → 403 wrong-pin", un.status === 403 && un.json && un.json.code === "wrong-pin");
+    un = await httpsJson("/api/vault/unlock?token=" + dev.token, { pin: "1234" }, host + ":" + sport);
+    check("PIN over HTTPS, right → 200, the phone's name goes to the PC notice", un.status === 200 && un.json.ok === true && unlockCalls[1][1] === "iPhone https", JSON.stringify(unlockCalls));
+    for (let i = 0; i < 8; i++) await httpsJson("/api/vault/unlock?token=" + dev.token, { pin: "9999" }, host + ":" + sport);
+    un = await httpsJson("/api/vault/unlock?token=" + dev.token, { pin: "1234" }, host + ":" + sport);
+    check("more than 10 tries a minute from one address → 429 wait", un.status === 429 && un.json.code === "wait" && unlockCalls.length === 10, String(unlockCalls.length));
+    server.unlockTries = new Map();
+    server.setVaultRemote(null);
     info = await server.getServerInfo();
     const u = new URL(info.pairingUrl);
     const h = new URLSearchParams(u.hash.slice(1));

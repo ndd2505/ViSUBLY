@@ -426,6 +426,262 @@ async function main() {
       if (failed) throw failed.error;
     }) === "multi-drive");
 
+    // ---- moving videos between drives (GĐ4, bảng O): copy -> read back -> delete the old copy ---------------------
+    {
+      const eId = set.primary.id;
+      const fId = added.id;
+      const moveSrc = path.join(root, "src-move");
+      fs.mkdirSync(moveSrc, { recursive: true });
+      const doneCalls = [];
+      const mjobs = makeJobs(() => set, { retireEveryMs: 80, onMoveDriveDone: (job) => doneCalls.push(job.id) });
+      // b is on F (moved by hand above): to E through the job
+      const bBytes = await readAll((await set.openVideo(bItem.id)).reader);
+      set.readers.clear();
+      mjobs.enqueueMoveDrive({ ids: [bItem.id], to: eId, titles: { [bItem.id]: "b" } });
+      await idle(mjobs);
+      let mj = mjobs.list()[0];
+      check("move: the job ends done", mj.status === "done" && mj.result.moved === 1 && mj.items[0].st === "done", JSON.stringify(mj.error || mj.items));
+      check("move: the item is on E, gone from F", fs.existsSync(path.join(E, "items", bItem.id, "meta.vsm")) && !fs.existsSync(path.join(F, "items", bItem.id)));
+      check("move: listed once, on E", (await set.listItems()).filter((i) => i.id === bItem.id).map((i) => i.memberId).join() === eId);
+      check("move: plays back the same bytes", (await readAll((await set.openVideo(bItem.id)).reader)).equals(bBytes));
+      check("move: no staging left on E", !fs.existsSync(path.join(E, ".tmp", `${bItem.id}.mv`)));
+      check("move: onMoveDriveDone heard", doneCalls.length === 1);
+      check("move: nothing to do when already there", await errorCode(async () => mjobs.enqueueMoveDrive({ ids: [bItem.id], to: eId })) === "nothing-to-move");
+
+      // two videos E -> F: the job holds the copy lane of both drives
+      for (const n of ["m1", "m2"]) fs.writeFileSync(path.join(moveSrc, `${n}.mp4`), crypto.randomBytes(3 * 1024 * 1024));
+      mjobs.enqueueImport([{ path: path.join(moveSrc, "m1.mp4"), group: "Chuyển ổ" }, { path: path.join(moveSrc, "m2.mp4"), group: "Chuyển ổ" }], { format: "keep" });
+      await idle(mjobs);
+      const pair = (await set.listItems()).filter((i) => i.group === "Chuyển ổ");
+      check("move: two test videos on E", pair.length === 2 && pair.every((i) => i.memberId === eId));
+      set.readers.clear();
+      let seenLanes = null;
+      const seeLanes = () => { const r = mjobs.list().find((j) => j.type === "move-drive" && j.status === "running"); if (r && !seenLanes) seenLanes = r.lanes; };
+      mjobs.on("update", seeLanes);
+      mjobs.enqueueMoveDrive({ ids: pair.map((i) => i.id), to: fId, name: "Chuyển ổ" });
+      await idle(mjobs);
+      mjobs.off("update", seeLanes);
+      mj = mjobs.list().find((j) => j.type === "move-drive" && j.name === "Chuyển ổ");
+      check("move: holds the copy lanes of both drives", Array.isArray(seenLanes) && seenLanes.includes(`copy:${eId}`) && seenLanes.includes(`copy:${fId}`), JSON.stringify(seenLanes));
+      check("move: both videos on F", mj.status === "done" && pair.every((i) => fs.existsSync(path.join(F, "items", i.id)) && !fs.existsSync(path.join(E, "items", i.id))));
+      check("move: folder and title kept", (await set.listItems()).filter((i) => i.group === "Chuyển ổ" && i.memberId === fId).length === 2);
+
+      // a video being played: the new copy is used at once, the old one goes when the player lets go
+      const [p1, p2] = pair;
+      set.o.inUseMs = 60;
+      const playing = await set.openVideo(p1.id);
+      mjobs.enqueueMoveDrive({ ids: [p1.id], to: eId });
+      await idle(mjobs);
+      check("move while playing: new copy on E in place", fs.existsSync(path.join(E, "items", p1.id, "meta.vsm")));
+      check("move while playing: old copy kept (marked) while it plays", fs.existsSync(path.join(F, "items", p1.id, ".moved-to")));
+      check("move while playing: listed once, on E", (await set.listItems()).filter((i) => i.id === p1.id).map((i) => i.memberId).join() === eId);
+      await readAll(playing.reader); // closes it
+      const gone = await waitFor(() => !fs.existsSync(path.join(F, "items", p1.id)), 3000);
+      check("move while playing: old copy deleted after the player let go", gone);
+
+      // a read error on the old drive: that video stays there, the next one still moves
+      const realCopy = mjobs._copyTreeTracked.bind(mjobs);
+      fs.writeFileSync(path.join(moveSrc, "m3.mp4"), crypto.randomBytes(256 * 1024));
+      mjobs.enqueueImport([{ path: path.join(moveSrc, "m3.mp4"), group: "Chuyển ổ", memberId: fId }], { format: "keep" });
+      await idle(mjobs);
+      const p3 = (await set.listItems()).find((i) => i.title === "m3");
+      mjobs._copyTreeTracked = async (job, from, to, spaceDir, it) => {
+        if (it.id === p2.id) { const e = new Error("i/o error"); e.code = "EIO"; throw e; }
+        return realCopy(job, from, to, spaceDir, it);
+      };
+      mjobs.enqueueMoveDrive({ ids: [p2.id, p3.id], to: eId, name: "Lỗi đọc" });
+      await idle(mjobs);
+      mjobs._copyTreeTracked = realCopy;
+      mj = mjobs.list().find((j) => j.name === "Lỗi đọc");
+      check("move with a read error: job done with a warning", mj.status === "done" && mj.failedCount === 1 && mj.warning && /đọc lỗi/.test(mj.warning.message), JSON.stringify([mj.status, mj.warning, mj.error]));
+      check("move with a read error: that video stays on F, readable", fs.existsSync(path.join(F, "items", p2.id, "meta.vsm")) && !fs.existsSync(path.join(F, "items", p2.id, ".moved-to")) && mj.items.find((it) => it.id === p2.id).st === "error");
+      check("move with a read error: the other video moved", fs.existsSync(path.join(E, "items", p3.id)) && !fs.existsSync(path.join(F, "items", p3.id)));
+      check("move with a read error: no staging left", !fs.existsSync(path.join(E, ".tmp", `${p2.id}.mv`)));
+
+      // stopped half-way: the copy being made goes, the original stays
+      fs.writeFileSync(path.join(moveSrc, "m4.mp4"), crypto.randomBytes(24 * 1024 * 1024));
+      mjobs.enqueueImport([{ path: path.join(moveSrc, "m4.mp4"), group: "Chuyển ổ", memberId: eId }], { format: "keep" });
+      await idle(mjobs);
+      const p4 = (await set.listItems()).find((i) => i.title === "m4");
+      const [stopId] = mjobs.enqueueMoveDrive({ ids: [p4.id], to: fId, name: "Dừng" });
+      await waitFor(() => { const j = mjobs.list().find((x) => x.id === stopId); return j && j.items[0].st === "copy" && j.bytesDone > 0; }, 5000);
+      mjobs.cancel(stopId);
+      await idle(mjobs);
+      mj = mjobs.list().find((j) => j.id === stopId);
+      check("stopped move: job cancelled, video waiting again", mj.status === "cancelled" && mj.items[0].st === "wait", JSON.stringify([mj.status, mj.items]));
+      check("stopped move: original untouched on E, staging gone on F", fs.existsSync(path.join(E, "items", p4.id, "meta.vsm")) && !fs.existsSync(path.join(E, "items", p4.id, ".moved-to")) && !fs.existsSync(path.join(F, ".tmp", `${p4.id}.mv`)));
+
+      // the queue remembers a move cut off by the quit (vault-ipc asks before going on)
+      const [snapId] = mjobs.enqueueMoveDrive({ ids: [p4.id], to: fId, name: "Nhớ" });
+      mjobs.pauseAll();
+      const snap = mjobs.snapshot().find((d) => d.type === "move-drive");
+      check("snapshot keeps a move with its videos still to go", snap && snap.items.length === 1 && snap.items[0].id === p4.id && snap.options.to === fId);
+      mjobs.cancel(snapId);
+      mjobs.resumeAll();
+      await idle(mjobs);
+
+      // app closed between the steps: resolveMoves at the next open
+      const fake = (dir, id) => fs.writeFileSync(path.join(dir, "items", id, ".moved-to"), JSON.stringify({ to: fId }));
+      // (a) marked on E and complete on F -> E's copy goes
+      fs.cpSync(path.join(E, "items", p4.id), path.join(F, "items", p4.id), { recursive: true });
+      fake(E, p4.id);
+      // (b) marked on E but never landed on F -> mark removed, copy kept
+      fake(E, p3.id);
+      // (c) a copy staged half-way on F
+      fs.mkdirSync(path.join(F, ".tmp", `${p1.id}.mv`), { recursive: true });
+      fs.writeFileSync(path.join(F, ".tmp", `${p1.id}.mv`, "video.bin"), crypto.randomBytes(4096));
+      await set.cleanupTemp();
+      check("recovery: marked old copy removed when the new drive has it", !fs.existsSync(path.join(E, "items", p4.id)) && fs.existsSync(path.join(F, "items", p4.id, "meta.vsm")));
+      check("recovery: a move that never landed keeps its copy, mark removed", fs.existsSync(path.join(E, "items", p3.id, "meta.vsm")) && !fs.existsSync(path.join(E, "items", p3.id, ".moved-to")));
+      check("recovery: half-copied staging measured and cleaned", set.lastCleanup.movedBytes >= 4096 && !fs.existsSync(path.join(F, ".tmp", `${p1.id}.mv`)));
+      check("recovery: every test video listed once", (await set.listItems()).filter((i) => i.group === "Chuyển ổ").length === 4);
+      for (const i of (await set.listItems()).filter((x) => x.group === "Chuyển ổ")) await set.deleteItem(i.id);
+      set.o.inUseMs = undefined;
+    }
+
+    // ---- a drive unplugged / plugged back while the app runs (GĐ4, bảng M) ---------------------------------------
+    {
+      const fId = added.id;
+      const absentSrc = path.join(root, "src-absent");
+      fs.mkdirSync(absentSrc, { recursive: true });
+      fs.writeFileSync(path.join(absentSrc, "vắng.mp4"), crypto.randomBytes(96 * 1024));
+      const aj = makeJobs(() => set);
+      aj.enqueueImport([{ path: path.join(absentSrc, "vắng.mp4"), group: "Vắng", memberId: fId }], { format: "keep" });
+      await idle(aj);
+      const onF = (await set.listItems()).filter((i) => i.memberId === fId);
+      check("absent: test video on F", onF.some((i) => i.title === "vắng"));
+      check("absent: F's list remembered", set.known.get(fId) && set.known.get(fId).count === onF.length && set.knownDirty);
+      const lists = set.knownLists();
+      check("absent: kept lists hold titles and folders, no picture data", lists.find((k) => k.id === fId).items.some((i) => i.title === "vắng" && i.group === "Vắng") && lists.every((k) => k.items.every((i) => !("hasThumb" in i) && !("previewSec" in i))));
+      const unplugged = `${F}-unplugged`;
+      fs.renameSync(F, unplugged);
+      let r = await set.refreshPresence();
+      check("unplugged: noticed without a restart", r.gone.join() === fId && !r.back.length && !set.members.find((m) => m.id === fId).present, JSON.stringify(r));
+      let listed = await set.listItems();
+      check("unplugged: its videos not in the readable list", listed.every((i) => i.memberId !== fId));
+      const ab = set.absentItems(listed);
+      check("unplugged: its videos listed faded from the kept list", ab.length === onF.length && ab.every((i) => i.absent && i.memberId === fId && !i.hasThumb && !i.previewSec) && ab.some((i) => i.title === "vắng"));
+      check("unplugged: listing again keeps the old list", set.known.get(fId).count === onF.length);
+      check("unplugged: drive count from the kept list", (await set.stats()).members.find((m) => m.id === fId).count === onF.length);
+      // a restart with the drive still away: the saved lists (as vault-ipc keeps them) are read back
+      set.lock();
+      await set.release();
+      set = await open({ members: [{ id: fId, dir: F }] });
+      await set.acquire();
+      await set.prepare();
+      set.loadKnown(lists.map((k) => ({ ...k, items: null })));
+      check("restart while locked: counts known, no titles", (await set.stats()).members.find((m) => m.id === fId).count === onF.length && set.absentItems([]).length === 0);
+      await set.unlockWithPin("1357", device);
+      set.loadKnown(JSON.parse(JSON.stringify(lists)));
+      listed = await set.listItems();
+      check("restart: away videos listed from the saved list", set.absentItems(listed).filter((i) => i.memberId === fId).length === onF.length);
+      set.loadKnown(lists.map((k) => ({ ...k, items: null })));
+      check("a read without titles does not wipe a readable list", set.absentItems(listed).length === onF.length);
+      // the PIN changes while it is away, then it is plugged back in
+      await set.changePin("1357", "9753", device);
+      fs.renameSync(unplugged, F);
+      r = await set.refreshPresence();
+      const backE = set.entries.find((e) => e.id === fId);
+      check("plugged back: noticed without a restart", r.back.join() === fId && backE.state === "ready", JSON.stringify(r));
+      check("plugged back: key shared, newest lock copied", Boolean(backE.vault.mk) && backE.vault.mk.equals(set.mk) && store.sameLock(backE.vault.header, set.header));
+      listed = await set.listItems();
+      check("plugged back: its videos readable again, nothing faded", onF.every((i) => listed.some((x) => x.id === i.id && x.memberId === fId)) && set.absentItems(listed).length === 0);
+      const vid = onF.find((i) => i.title === "vắng");
+      check("plugged back: plays", (await readAll((await set.openVideo(vid.id)).reader)).length === 96 * 1024);
+      set.readers.clear();
+      r = await set.refreshPresence();
+      check("nothing changed: nothing reported", !r.back.length && !r.gone.length);
+      for (const i of listed.filter((x) => x.group === "Vắng")) await set.deleteItem(i.id);
+      await set.changePin("9753", "1357", device);
+    }
+
+    // ---- Kiểm tra Kho (GĐ4, bảng N): decrypt again, compare with the sha256 kept at import ----------------------
+    {
+      const eId = set.primary.id;
+      const fId = added.id;
+      const chkSrc = path.join(root, "src-check");
+      fs.mkdirSync(chkSrc, { recursive: true });
+      for (const n of ["c1", "c2", "c3"]) fs.writeFileSync(path.join(chkSrc, `${n}.mp4`), crypto.randomBytes(5 * 1024 * 1024 + 1234));
+      const cj = makeJobs(() => set, { playingPollMs: 30 });
+      cj.enqueueImport([{ path: path.join(chkSrc, "c1.mp4"), group: "Kiểm tra", memberId: eId }, { path: path.join(chkSrc, "c2.mp4"), group: "Kiểm tra", memberId: fId }, { path: path.join(chkSrc, "c3.mp4"), group: "Kiểm tra", memberId: fId }], { format: "keep" });
+      await idle(cj);
+      const mine = (await set.listItems()).filter((i) => i.group === "Kiểm tra");
+      check("check: three test videos (encrypted)", mine.length === 3 && mine.every((i) => i.encrypted));
+      const all = (await set.listItems()).length;
+      const doneJobs = [];
+      cj.o.onCheckDone = (job) => doneJobs.push(job.id);
+      cj.enqueueCheck();
+      check("check: one at a time", await errorCode(async () => cj.enqueueCheck()) === "busy");
+      check("check: background lane", cj.list().find((j) => j.type === "check").lanes.join() === "bg");
+      await idle(cj);
+      let cjob = cj.list().filter((j) => j.type === "check").pop();
+      let res = cjob.result;
+      check("check: every video good", cjob.status === "done" && res && res.good === all && res.problems === 0, JSON.stringify([cjob.status, cjob.error, res && res.good, all, res && res.problems]));
+      check("check: onCheckDone heard", doneJobs.length === 1);
+      const dE = res.drives.find((d) => d.id === eId);
+      const dF = res.drives.find((d) => d.id === fId);
+      check("check: per drive counts", dE && dF && dE.count + dF.count === all && !dE.skipped);
+      check("check: lock part matches the other drive and this PC", dE.lock && dE.lock.sameAs.length === 1 && dE.lock.local === true && dF.lock.local === true, JSON.stringify([dE.lock, dF.lock]));
+
+      // damage: bytes flipped in the middle of c2, c3's video file gone, a leftover folder on F
+      const [c1, c2, c3] = ["c1", "c2", "c3"].map((t) => mine.find((i) => i.title === t));
+      const videoOf = (dir, id) => { const d = path.join(dir, "items", id); return fs.readdirSync(d).map((n) => path.join(d, n)).sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0]; };
+      const c2file = videoOf(F, c2.id);
+      const fd = fs.openSync(c2file, "r+");
+      fs.writeSync(fd, crypto.randomBytes(64), 0, 64, Math.floor(fs.statSync(c2file).size / 2));
+      fs.closeSync(fd);
+      fs.rmSync(videoOf(F, c3.id));
+      const orphan = path.join(F, "items", crypto.randomBytes(16).toString("hex"));
+      fs.mkdirSync(orphan);
+      fs.writeFileSync(path.join(orphan, "video.vsv"), crypto.randomBytes(70000));
+      // a video is being watched: the check waits
+      set.readers.set(c1.id, { open: 1, at: Date.now() });
+      cj.enqueueCheck();
+      const waited = await waitFor(() => { const j = cj.list().filter((x) => x.type === "check").pop(); return j && j.note && /đang xem/.test(j.note); }, 5000);
+      check("check: waits while a video is watched", waited);
+      set.readers.clear();
+      await idle(cj);
+      cjob = cj.list().filter((j) => j.type === "check").pop();
+      res = cjob.result;
+      const rF = res.drives.find((d) => d.id === fId);
+      const bad = rF.partial.find((p) => p.id === c2.id);
+      check("check: damaged video found with its place", bad && !bad.whole && bad.ranges.length === 1 && bad.ranges[0].to >= bad.ranges[0].from && bad.title === "c2", JSON.stringify(rF.partial));
+      check("check: missing video file found", rF.missing.length === 1 && rF.missing[0].id === c3.id && rF.missing[0].title === "c3");
+      check("check: leftover folder found with its size", rF.orphans.count === 1 && rF.orphans.bytes === 70000 && rF.orphans.names[0] === path.basename(orphan));
+      check("check: the rest still good, three problems", res.problems === 3 && res.good === all - 2, JSON.stringify([res.problems, res.good, all]));
+      check("check: nothing was changed", fs.existsSync(c2file) && fs.existsSync(orphan) && fs.existsSync(path.join(F, "items", c3.id)));
+      // a drive away is skipped
+      const fEntry = set.entries.find((e) => e.id === fId);
+      const keep = fEntry.vault;
+      fEntry.vault = null;
+      cj.enqueueCheck();
+      await idle(cj);
+      res = cj.list().filter((j) => j.type === "check").pop().result;
+      fEntry.vault = keep;
+      check("check: a drive that is not here is skipped", res.drives.find((d) => d.id === fId).skipped && res.drives.find((d) => d.id === eId).count > 0);
+      // "Thay bằng bản gốc" / "Tìm file…": the original goes back in place, a wrong file is refused
+      cj.enqueueRepair({ id: c2.id, file: path.join(chkSrc, "c1.mp4"), title: "c2" });
+      await idle(cj);
+      let rj = cj.list().filter((j) => j.type === "repair").pop();
+      check("repair: a file that is not the original is refused", rj.status === "error" && rj.error.code === "not-original", JSON.stringify([rj.status, rj.error]));
+      check("repair: copy lane of the drive holding the video", cj._lanesOf(rj).join() === `copy:${fId}`, JSON.stringify(cj._lanesOf(rj)));
+      cj.enqueueRepair({ id: c2.id, file: path.join(chkSrc, "c2.mp4"), title: "c2" });
+      cj.enqueueRepair({ id: c3.id, file: path.join(chkSrc, "c3.mp4"), title: "c3" });
+      await idle(cj);
+      const reps = cj.list().filter((j) => j.type === "repair").slice(-2);
+      check("repair: damaged and missing videos written again", reps.every((j) => j.status === "done" && j.result && j.result.kept), JSON.stringify(reps.map((j) => [j.status, j.error])));
+      check("repair: no temp file left", !fs.readdirSync(path.join(F, "items", c2.id)).some((n) => n.startsWith(".repair-")));
+      fs.rmSync(orphan, { recursive: true, force: true });
+      cj.enqueueCheck();
+      await idle(cj);
+      res = cj.list().filter((j) => j.type === "check").pop().result;
+      check("repair: the next check finds every video good", res.problems === 0 && res.good === all, JSON.stringify([res.problems, res.good, all]));
+      const back = (await set.listItems()).find((i) => i.id === c2.id);
+      check("repair: title and folder kept", back && back.title === "c2" && back.group === "Kiểm tra");
+      for (const i of (await set.listItems()).filter((x) => x.group === "Kiểm tra")) await set.deleteItem(i.id);
+      check("check: test videos removed", !(await set.listItems()).some((x) => x.group === "Kiểm tra"));
+    }
+
     // ---- any drive can be the primary ---------------------------------------------------------------------------
     set.lock();
     await set.release();

@@ -25,6 +25,14 @@ const preload = fs.readFileSync(path.join(root, "src/main/preload.js"), "utf8");
 const enhanceJs = fs.existsSync(path.join(root, "src/renderer/enhance-live.js")) ? fs.readFileSync(path.join(root, "src/renderer/enhance-live.js"), "utf8") : "";
 const vaultJs = fs.existsSync(path.join(root, "src/renderer/vault.js")) ? fs.readFileSync(path.join(root, "src/renderer/vault.js"), "utf8") : "";
 const vaultIpc = fs.existsSync(path.join(root, "src/main/vault-ipc.js")) ? fs.readFileSync(path.join(root, "src/main/vault-ipc.js"), "utf8") : "";
+// The renderer scripts share one global scope: a top-level function declared twice silently replaces the first.
+const rendererScripts = [...html.matchAll(/<script[^>]+src="([^"]+\.js)"/g)].map((m) => path.join(root, "src/renderer", m[1])).filter((file) => fs.existsSync(file));
+const declared = new Map();
+for (const file of rendererScripts) {
+  for (const m of fs.readFileSync(file, "utf8").matchAll(/^(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/gm)) declared.set(m[1], (declared.get(m[1]) || 0) + 1);
+}
+const twice = [...declared].filter(([, n]) => n > 1).map(([name]) => name);
+if (twice.length) console.error("Declared twice in the renderer: " + twice.join(", "));
 // Every vault hook app.js calls (guarded by typeof) must exist in vault.js.
 const vaultHooks = [...new Set([...js.matchAll(/typeof (vault[A-Za-z]+|renderVault[A-Za-z]*) === "function"/g)].map((m) => m[1]))];
 
@@ -53,6 +61,7 @@ const checks = [
   ["vault folder always hidden", (vaultIpc.includes("hideVaultFolder(opened.dir") || vaultIpc.includes("for (const entry of opened.present()) hideVaultFolder(entry.dir")) && fs.existsSync(path.join(root, "src/main/vault-hide.js"))],
   ["vault hover preview + cover picture", vaultJs.includes("function startVaultPreview(") && vaultJs.includes("function renderVaultCoverDialog(") && preload.includes("vault:setCover") && vaultIpc.includes("corsEnabled: true") && /img-src[^;]*blob:/.test(html)],
   ["vault queue: push to top / run now", preload.includes("vault:prioritizeJob") && vaultIpc.includes("jobs.prioritize(") && vaultJs.includes('data-vault="job-top"') && vaultJs.includes('data-vault="job-now"')],
+  ["renderer functions declared once", rendererScripts.length >= 3 && twice.length === 0],
   ["no demo leftovers", !/flaggedSegments|sampleCurl|renderApprove|startDownloadSimulation|visubly-app-logo-concept/.test(js)]
 ];
 

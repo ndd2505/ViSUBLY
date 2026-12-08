@@ -464,6 +464,27 @@ class EncryptedFileReader {
     }
   }
 
+  /**
+   * Every chunk in order, each read and decrypted on its own: { index, start, length, plain }, plain = null when
+   * it does not decrypt or cannot be read (written wrong, disk error). "Kiểm tra Kho": a bad chunk does not stop it.
+   */
+  async *scan() {
+    for (let i = 0; i < this.chunkCount; i += 1) {
+      const length = i === this.chunkCount - 1 ? this.size - i * this.chunkSize : this.chunkSize;
+      const sealedLength = length + TAG_BYTES;
+      const buffer = Buffer.alloc(sealedLength);
+      let plain = null;
+      try {
+        const { bytesRead } = await this.handle.read(buffer, 0, sealedLength, FILE_HEADER_BYTES + i * (this.chunkSize + TAG_BYTES));
+        if (bytesRead === sealedLength) plain = decryptChunk(this.key, this.fileNonce, this.headerPrefix, i, buffer, i === this.chunkCount - 1);
+      } catch {
+        plain = null;
+      }
+      yield { index: i, start: i * this.chunkSize, length, plain };
+    }
+  }
+
+
   async close() {
     if (this.closed) return;
     this.closed = true;

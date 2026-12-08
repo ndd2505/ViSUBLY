@@ -1,3 +1,27 @@
+## What's new in 1.7.0
+
+- **Kho riêng on several drives.** Add a Kho on another internal drive in **Cài đặt → Kho riêng → Kho trên từng ổ**. In the app it is still one Kho with one PIN.
+  - New videos go to the Kho on the same drive as the file, or always to the main Kho (**Video mới vào Kho ở ổ nào**). The import dialog shows the drive for each folder and warns when a drive is short of space.
+  - Downloads straight into the Kho pick a drive on their own (the drive of the copy being replaced, then the drive that holds the folder, then the main Kho). Use **Đổi ổ** in the download dialog to change it.
+  - **Chuyển sang ổ khác** moves videos, a folder or a whole drive. Each video is copied, checked, then removed from the old drive. **Gộp vào ổ khác rồi gỡ** empties a drive and removes it.
+  - When a drive is unplugged, its videos stay listed, dimmed, and play again as soon as it is back. You can filter by drive or hide them.
+  - **Báo khi ổ sắp hỏng**: the app asks Windows how each drive is doing at start and every 6 hours. A failing drive gets a banner with a one-click move.
+  - A new Kho can't be created on a USB stick, memory card, network drive or FAT32 drive.
+- **Kiểm tra Kho** in **Cài đặt → An toàn dữ liệu** reads every video back and compares it with its checksum. It runs in the background and pauses while you watch.
+  - It finds damaged parts (with their time in the video), missing files and leftover files.
+  - Each problem offers **Thay bằng bản gốc**, **Giữ như hiện tại** or **Xoá khỏi Kho**. **Dọn** removes the leftovers and frees their space, and **Lưu báo cáo** saves a text report.
+- **Downloads pick up where they stopped.** Parallel HLS and MP4 downloads keep the pieces they already have, so quitting the app midway no longer starts the download over.
+  - Downloading into the Kho: if the drive drops under 5 GB free, the download pauses. **Chuyển phần đã tải sang ổ F: rồi tải tiếp** moves what was downloaded and fetches only the rest.
+  - If the drive disappears, the download waits and carries on by itself when the drive is back.
+- **A faster Kho queue.**
+  - Encoding, copying (one lane per drive) and background work run side by side. The next video is analysed while the current one encodes.
+  - The quality search stops as soon as the answer is clear and starts from what this PC has learned.
+  - The queue survives a restart (encrypted when the Kho has a PIN): **Đã nhớ hàng đợi từ lần trước**.
+- **ViSUBLY Grabber 1.3.1**: picks up the qualities of MP4 videos from the page's player, follows redirected links and sets ad streams aside. Reload the extension in `chrome://extensions` after updating.
+- **Fixes**
+  - Cancelling a download now removes its temporary folder.
+  - A quick import into the Kho that was interrupted at the wrong moment could lose the original file. The file now goes back to where it was.
+
 ## What's new in 1.3.0
 
 - **Kho riêng (Vault).** A private folder for videos you want to keep apart.

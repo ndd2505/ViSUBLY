@@ -63,6 +63,7 @@ def curl_parallel(
     *,
     on_progress: Callable[[int, int, float], None] | None = None,
     work_dir: Path,
+    on_ok: Callable[[int], None] | None = None,
 ) -> set[int]:
     """Downloads jobs (url, output path, optional byte range "a-b") with one curl --parallel.
 
@@ -119,6 +120,8 @@ def curl_parallel(
             with lock:
                 if parts[0] == "0":
                     ok.add(index)
+                    if on_ok:
+                        on_ok(index)
                 else:
                     failed.add(index)
                     if parts[1] in THROTTLE_CODES:
@@ -174,34 +177,64 @@ def download_all(
     fetch_one: Callable[[str, str | None], bytes] | None = None,
     on_progress: Callable[[int, int, float], None] | None = None,
     on_retry: Callable[[int, int, int], None] | None = None,
+    ledger: Path | None = None,
 ) -> None:
     """curl_parallel + back-off: retry failures with half the connections, then a single
     connection, then fetch_one (must raise on HTTP errors) one by one.
-    on_retry(failed_count, total, next_connections) is called before each retry pass."""
+    on_retry(failed_count, total, next_connections) is called before each retry pass.
+    ledger (Visubly): a file listing the pieces already complete; a run that was stopped (app closed,
+    drive full, moved to another drive) skips them next time instead of starting over."""
     total = len(jobs)
-    pending = list(range(total))
-    plan = [workers, max(2, workers // 2), 1]
-    for attempt, conns in enumerate(plan):
-        if attempt and on_retry:
-            on_retry(len(pending), total, conns)
-        subset = [jobs[i] for i in pending]
+    key = lambda i: f"{jobs[i][1].name}|{jobs[i][2] or ''}"
+    done_keys: set[str] = set()
+    if ledger is not None:
+        try:
+            done_keys = set(ledger.read_text(encoding="utf-8").split())
+        except OSError:
+            done_keys = set()
+    pending = [i for i in range(total) if not (key(i) in done_keys and jobs[i][1].exists())]
+    if len(pending) < total and on_progress:
+        on_progress(total - len(pending), total, 0.0)
+    if not pending:
+        return
+    book = ledger.open("a", encoding="utf-8") if ledger is not None else None
+    book_lock = threading.Lock()
 
-        def progress(done: int, _total: int, rate: float, base=total - len(pending)) -> None:
-            if on_progress:
-                on_progress(base + done, total, rate)
-
-        failed_local = curl_parallel(subset, header_lines, conns, on_progress=progress, work_dir=work_dir)
-        pending = [pending[i] for i in sorted(failed_local)]
-        if not pending:
+    def record(index: int) -> None:
+        if book is None:
             return
-        time.sleep(1.5 * (attempt + 1))
-    if fetch_one is None:
-        raise RuntimeError(f"{len(pending)} of {total} downloads failed")
-    for count, index in enumerate(pending, start=1):
-        url, out, rng = jobs[index]
-        out.write_bytes(fetch_one(url, rng))
-        if on_progress:
-            on_progress(total - len(pending) + count, total, 0.0)
+        with book_lock:
+            book.write(key(index) + "\n")
+            book.flush()
+
+    try:
+        plan = [workers, max(2, workers // 2), 1]
+        for attempt, conns in enumerate(plan):
+            if attempt and on_retry:
+                on_retry(len(pending), total, conns)
+            subset = [jobs[i] for i in pending]
+
+            def progress(done: int, _total: int, rate: float, base=total - len(pending)) -> None:
+                if on_progress:
+                    on_progress(base + done, total, rate)
+
+            failed_local = curl_parallel(subset, header_lines, conns, on_progress=progress, work_dir=work_dir,
+                                         on_ok=(lambda local, order=list(pending): record(order[local])))
+            pending = [pending[i] for i in sorted(failed_local)]
+            if not pending:
+                return
+            time.sleep(1.5 * (attempt + 1))
+        if fetch_one is None:
+            raise RuntimeError(f"{len(pending)} of {total} downloads failed")
+        for count, index in enumerate(pending, start=1):
+            url, out, rng = jobs[index]
+            out.write_bytes(fetch_one(url, rng))
+            record(index)
+            if on_progress:
+                on_progress(total - len(pending) + count, total, 0.0)
+    finally:
+        if book is not None:
+            book.close()
 
 
 # ---------- HLS: local playlist ----------
@@ -301,6 +334,7 @@ def download_ranges(
     on_progress: Callable[[int, int, float], None] | None = None,
     fetch_one: Callable[[str, str | None], bytes] | None = None,
     on_retry: Callable[[int, int, int], None] | None = None,
+    ledger: Path | None = None,
 ) -> None:
     """Splits [0, size) into `parts` ranges, downloads them in parallel, joins them into output."""
     parts = max(1, min(parts, 16, size // (4 * 1024 * 1024) or 1))
@@ -313,7 +347,7 @@ def download_ranges(
             break
         jobs.append((url, work_dir / f"part{i:02d}.bin", f"{start}-{end}"))
     download_all(jobs, header_lines, parts, work_dir=work_dir, on_progress=on_progress,
-                 fetch_one=fetch_one, on_retry=on_retry)
+                 fetch_one=fetch_one, on_retry=on_retry, ledger=ledger)
     got = sum(path.stat().st_size for _, path, _ in jobs)
     if got != size:
         raise RuntimeError(f"downloaded {got} of {size} bytes")

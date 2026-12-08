@@ -705,10 +705,11 @@ function renderUpscaleModals() {
 function renderUpscaleCloseDialog() {
   const r = up.closeRequest || {};
   const vault = r.kind === "vault";
+  if (vault && r.move) return renderVaultMoveCloseDialog(r.move);
   const eta = r.etaSec ? `, còn khoảng ${upDuration(r.etaSec)}` : "";
   const tag = vault ? `KHO RIÊNG ${r.percent || 0}%` : `ĐANG NÂNG CẤP ${r.percent || 0}%`;
   const text = vault
-    ? `${r.count > 1 ? `${r.count} việc` : "Một việc"} trong Kho riêng đang chạy${eta}. Nếu thoát, việc đang làm dở sẽ bị huỷ (video gốc vẫn còn nguyên) và lần sau phải làm lại.`
+    ? `${r.count > 1 ? `${r.count} việc` : "Một việc"} trong Kho riêng đang chạy${eta}. Nếu thoát, việc đang làm dở dừng lại (video gốc vẫn còn nguyên). Lần mở sau app tự chạy tiếp hàng đợi, video đang làm dở làm lại từ đầu.`
     : `${escapeHtml(r.name || "Video")} đang được nâng cấp${eta}. Nếu thoát, phần đã làm sẽ bị xoá và lần sau phải chạy lại từ đầu.`;
   return `
     <div class="dialog-overlay" role="presentation">
@@ -719,6 +720,32 @@ function renderUpscaleCloseDialog() {
         <div class="up-dialog-actions">
           <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Dừng và thoát</button>
           <button type="button" class="btn primary" data-up="close-stay" autofocus>${vault ? "Tiếp tục" : "Tiếp tục nâng cấp"}</button>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+/** Quitting while videos move between drives (bảng O2): what stays where. */
+function renderVaultMoveCloseDialog(mv) {
+  const to = escapeHtml(mv.to || "mới");
+  const from = escapeHtml(mv.from || "cũ");
+  const left = Math.max(0, (mv.total || 0) - (mv.moved || 0));
+  return `
+    <div class="dialog-overlay" role="presentation">
+      <section class="dialog is-narrow up-close" role="alertdialog" aria-labelledby="upCloseTitle" aria-describedby="upCloseText">
+        <span class="up-tag is-warn">CHUYỂN SANG Ổ KHÁC ${mv.moved || 0}/${mv.total || 0}</span>
+        <h2 class="h2" id="upCloseTitle">Việc chuyển sang ổ ${to} chưa xong</h2>
+        <p class="muted" id="upCloseText">Đã chuyển ${mv.moved || 0}/${mv.total || 0} video. Thoát bây giờ thì việc chuyển dừng lại:</p>
+        <ul class="vault-mv-bullets">
+          <li>${mv.moved || 0} video đã chuyển nằm ở ổ ${to}</li>
+          <li>${left} video chưa chuyển vẫn ở ổ ${from} và xem bình thường</li>
+          <li>Video đang chép dở được dọn ở lần mở sau, rồi app hỏi có chuyển tiếp không</li>
+        </ul>
+        <p class="muted up-small">Tắt máy hay mất điện lúc này cũng giống như thoát: không mất video nào.</p>
+        <div class="up-dialog-actions">
+          <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Thoát và dừng chuyển</button>
+          <button type="button" class="btn primary" data-up="close-stay" autofocus>Tiếp tục chạy</button>
         </div>
       </section>
     </div>

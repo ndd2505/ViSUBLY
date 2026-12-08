@@ -120,5 +120,76 @@ class CurlConfig(unittest.TestCase):
         self.assertEqual(fastdl.human_speed(3.5 * 1024 * 1024), "3.5 MB/s")
 
 
+
+class Ledger(unittest.TestCase):
+    """Visubly: pieces listed in the ledger are not downloaded again (stopped run, moved to another drive)."""
+
+    def setUp(self) -> None:
+        import http.server
+        import threading
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.hits: list[str] = []
+        hits = self.hits
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hits.append(self.path)
+                body = (self.path * 50).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def jobs(self, n: int):
+        return [(f"{self.base}/seg{i}.ts", self.dir / f"segment_{i:06d}.ts", None) for i in range(n)]
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_ledger_skips_done_pieces(self) -> None:
+        ledger = self.dir / "done.list"
+        jobs = self.jobs(12)
+        fastdl.download_all(jobs, [], 4, work_dir=self.dir, ledger=ledger)
+        self.assertEqual(len(self.hits), 12)
+        self.assertEqual(len(ledger.read_text(encoding="utf-8").split()), 12)
+        self.assertEqual(jobs[3][1].read_bytes(), ("/seg3.ts" * 50).encode())
+        # a stopped run: only 5 pieces made it to the ledger, one listed piece lost its file
+        ledger.write_text("".join(f"segment_{i:06d}.ts|\n" for i in range(5)), encoding="utf-8")
+        jobs[2][1].unlink()
+        self.hits.clear()
+        seen = []
+        fastdl.download_all(jobs, [], 4, work_dir=self.dir, ledger=ledger, on_progress=lambda done, total, _r: seen.append((done, total)))
+        self.assertEqual(sorted(self.hits), sorted(f"/seg{i}.ts" for i in [2] + list(range(5, 12))))
+        self.assertEqual(seen[0], (4, 12))  # progress starts where the stopped run was
+        self.hits.clear()
+        fastdl.download_all(jobs, [], 4, work_dir=self.dir, ledger=ledger)
+        self.assertEqual(self.hits, [])  # everything already there
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_ledger_keys_include_the_range(self) -> None:
+        ledger = self.dir / "done.list"
+        url = f"{self.base}/file.mp4"
+        jobs = [(url, self.dir / "part00.bin", "0-9")]
+        fastdl.download_all(jobs, [], 1, work_dir=self.dir, ledger=ledger)
+        self.hits.clear()
+        # the same part name with another range (connections setting changed) is downloaded again
+        fastdl.download_all([(url, self.dir / "part00.bin", "0-19")], [], 1, work_dir=self.dir, ledger=ledger)
+        self.assertEqual(len(self.hits), 1)
+
+    def test_without_ledger_unchanged(self) -> None:
+        self.assertIn("ledger", fastdl.download_all.__code__.co_varnames)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

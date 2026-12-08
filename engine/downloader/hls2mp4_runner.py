@@ -530,7 +530,7 @@ def run_local_segment_fallback_events(
     workers = core.normalize_workers(int(item["workers"]))
     temp_root = output.parent / ".extracting_video_tmp"
     temp_root.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="hls_", dir=str(temp_root)))
+    temp_dir = item_work_dir(temp_root, "hls_", item)
     combined_ts = temp_dir / "combined.ts"
 
     emitter.emit(
@@ -554,6 +554,7 @@ def run_local_segment_fallback_events(
                 fetch_one=strict_fetch(header_lines),
                 on_progress=segment_progress(emitter, item, started),
             on_retry=retry_notice(emitter, item),
+                ledger=temp_dir / LEDGER_NAME,
             )
             for path in segment_paths:
                 data = path.read_bytes()
@@ -631,6 +632,20 @@ def run_local_segment_fallback_events(
             temp_root.rmdir()
 
 
+LEDGER_NAME = "done.list"
+
+
+def item_work_dir(temp_root: Path, prefix: str, item: dict[str, Any]) -> Path:
+    """Visubly: the temp folder of a download is named by its id, so a run that was stopped (app closed,
+    drive full, the folder moved to another drive) finds the pieces it already has (fastdl ledger)."""
+    tag = re.sub(r"[^0-9A-Za-z-]", "", str(item.get("id") or ""))[:64]
+    if not tag:
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(temp_root)))
+    folder = temp_root / f"{prefix}{tag}"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 def strict_fetch(header_lines: list[str]):
     """Last-resort fetch for the parallel paths: urllib raises on HTTP 4xx/5xx (the curl call in
     core.fetch_bytes has no --fail and would save an error page as if it were the segment)."""
@@ -703,7 +718,7 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
     text = core.fetch_text(playlist_url, header_lines)
     temp_root = output.parent / ".extracting_video_tmp"
     temp_root.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="hlsfast_", dir=str(temp_root)))
+    temp_dir = item_work_dir(temp_root, "hlsfast_", item)
     try:
         local, jobs = fastdl.localize_playlist(playlist_url, text, temp_dir)
         workers = core.normalize_workers(int(item["workers"]))
@@ -714,6 +729,7 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
             fetch_one=strict_fetch(header_lines),
             on_progress=segment_progress(emitter, item, started),
             on_retry=retry_notice(emitter, item),
+            ledger=temp_dir / LEDGER_NAME,
         )
         emitter.emit("phase", phase="download_segments", status="completed", item_id=item["id"])
         command = [
@@ -748,7 +764,7 @@ def run_direct_parallel_events(item: dict[str, Any], emitter: EventEmitter) -> i
         raise fastdl.FastPathUnsupported("no range support" if not ranges else "small file")
     temp_root = output.parent / ".extracting_video_tmp"
     temp_root.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="mp4fast_", dir=str(temp_root)))
+    temp_dir = item_work_dir(temp_root, "mp4fast_", item)
     try:
         parts = min(16, max(2, core.normalize_workers(int(item["workers"]))))
         emitter.emit("phase", phase="download_segments", status="started", item_id=item["id"], total_segments=parts, workers=parts)
@@ -764,7 +780,8 @@ def run_direct_parallel_events(item: dict[str, Any], emitter: EventEmitter) -> i
             report(min(got, total_bytes), total_bytes, rate)
 
         fastdl.download_ranges(url, header_lines, size, output, parts, work_dir=temp_dir, on_progress=by_bytes,
-                               fetch_one=strict_fetch(header_lines), on_retry=retry_notice(emitter, item))
+                               fetch_one=strict_fetch(header_lines), on_retry=retry_notice(emitter, item),
+                               ledger=temp_dir / LEDGER_NAME)
         emitter.emit("progress", phase="mux_ts_to_mp4", item_id=item["id"], percent=100.0, elapsed=seconds_or_none(time.time() - started), eta=0.0)
         return 0
     finally:

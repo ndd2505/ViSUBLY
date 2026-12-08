@@ -772,7 +772,7 @@ function renderDownload() {
   const items = filteredDownloadItems();
   const dir = currentDownloadDir();
   const parallel = state.settings?.maxParallelDownloads || d.parallelItems || 2;
-  const idleQueue = counts.queued > 0 && counts.active === 0;
+  const idleQueue = counts.queued - counts.blocked > 0 && counts.active === 0;
   return `
     <section class="screen downloads-screen">
       <header class="page-head is-row">
@@ -826,6 +826,8 @@ function renderDownloadRow(item) {
   const percent = progressPercent(item);
   const failure = isFailed ? describeItemFailure(item) : null;
   const vaultRow = typeof vaultDownloadStatus === "function" ? vaultDownloadStatus(item) : null;
+  // A vault download the app stopped: drive under 5 GB free or gone (vault.js, bảng P).
+  const blockedRow = status === "blocked" && typeof vaultDownloadBlocked === "function" ? vaultDownloadBlocked(item) : null;
   const isRecording = item.kind === "recording";
   let statusText = "";
   let statusClass = "";
@@ -858,6 +860,9 @@ function renderDownloadRow(item) {
     statusClass = "is-danger";
   } else if (isCanceled) {
     statusText = "Đã hủy";
+  } else if (blockedRow) {
+    statusText = blockedRow.status;
+    statusClass = blockedRow.cls;
   }
 
   const metaParts = isRecording && !isDone
@@ -867,14 +872,16 @@ function renderDownloadRow(item) {
     : isDone
       ? [pathBaseName(item.output), qualityText(item), sizeText(item), isRecording && item.recording?.gaps ? `thiếu ${item.recording.gaps} đoạn (xem log)` : ""]
       : [item.host, item.toVault ? "→ Kho riêng" : "", qualityText(item), sizeText(item)];
-  const meta = isFailed && isRecording
+  const meta = blockedRow
+    ? `<span class="row-meta is-warn">${escapeHtml(blockedRow.meta)}</span>`
+    : isFailed && isRecording
     ? `<span class="row-meta is-danger">${escapeHtml(item.error || "Không ghi được video.")}</span>`
     : isFailed
     ? `<span class="row-meta is-danger">${escapeHtml(failure.message)}</span>`
     : vaultRow && vaultRow.error
       ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)} File đã lưu ở thư mục tải.</span>`
     : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>`;
-  const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued ? progressBar(0) : "";
+  const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued ? progressBar(0) : blockedRow ? progressBar(percent, "is-warn") : "";
   const logOpen = state.download.expandedLogId === item.id;
 
   let actions = "";
@@ -884,6 +891,8 @@ function renderDownloadRow(item) {
       <button type="button" class="btn secondary" data-action="stop-recording" data-id="${escapeAttr(item.id)}" ${stopping ? "disabled" : ""}>${stopping ? "Đang dừng…" : "Dừng và lưu"}</button>
       <button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy và bỏ phần đã ghi" title="Hủy và bỏ phần đã ghi">${icon("x", { size: 16 })}</button>
     `;
+  } else if (blockedRow) {
+    actions = `${blockedRow.actions}<button type="button" class="btn ghost" data-action="cancel-download" data-id="${escapeAttr(item.id)}" ${blockedRow.busy ? "disabled" : ""}>Hủy</button>`;
   } else if (isActive || isQueued) {
     actions = `<button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy" title="Hủy">${icon("x", { size: 16 })}</button>`;
   } else if (vaultRow && vaultRow.pending) {
@@ -2592,6 +2601,13 @@ document.addEventListener("click", async (event) => {
     applyDownloadResult(result);
     return render();
   }
+  if (action === "unblock-download") {
+    actionEl.disabled = true;
+    const result = await desktop.download.unblockItem(id, { memberId: actionEl.dataset.member || "", fresh: actionEl.dataset.fresh === "1" });
+    applyDownloadResult(result);
+    if (result && result.ok === false) showToast(result.error || "Không tải tiếp được.");
+    return render();
+  }
   if (action === "remove-download") {
     const result = await desktop.download.removeItem(id);
     applyDownloadResult(result);
@@ -3315,11 +3331,15 @@ function syncDownloadState(snapshot = {}) {
 function downloadCounts() {
   const items = state.download.items;
   const today = new Date().toDateString();
-  const counts = { all: items.length, active: 0, queued: 0, done: 0, failed: 0, doneToday: 0 };
+  const counts = { all: items.length, active: 0, queued: 0, blocked: 0, done: 0, failed: 0, doneToday: 0 };
   for (const item of items) {
     if (activeStatuses.has(item.status)) counts.active += 1;
     else if (item.status === "queued") counts.queued += 1;
-    else if (item.status === "done") {
+    else if (item.status === "blocked") {
+      // stopped for a full / missing Kho drive: waits in Hàng đợi
+      counts.queued += 1;
+      counts.blocked += 1;
+    } else if (item.status === "done") {
       counts.done += 1;
       const finished = new Date(item.finishedAt || item.updatedAt || 0);
       if (finished.toDateString() === today) counts.doneToday += 1;
@@ -3339,7 +3359,7 @@ function filteredDownloadItems() {
   const filter = state.download.filter;
   const matches = (item) => {
     if (filter === "active") return activeStatuses.has(item.status);
-    if (filter === "queued") return item.status === "queued";
+    if (filter === "queued") return item.status === "queued" || item.status === "blocked";
     if (filter === "done") return item.status === "done";
     if (filter === "failed") return item.status === "failed" || item.status === "canceled";
     return true;

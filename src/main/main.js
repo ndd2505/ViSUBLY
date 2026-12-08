@@ -653,6 +653,7 @@ if (gotSingleInstanceLock) {
         .catch((error) => logMain("warn", `Vault start failed: ${error.message}`));
     }
     createWindow();
+    startDownloadDriveWatch();
     detectVideoEnhanceSupport();
     // Plugging in / unplugging switches Chromium's super resolution: keep the player's status live.
     const { powerMonitor } = require("electron");
@@ -1596,6 +1597,9 @@ ipcMain.handle("download:cancel", async (_event, itemId) => {
   if (child) killProcessTree(child);
   downloadQueue.activeIds.delete(item.id);
   downloadQueue.processes.delete(item.id);
+  item.blocked = null;
+  delete item.blockReason;
+  removeDownloadWorkDirs(item);
   persistAndBroadcastDownloadState({ immediate: true });
   pumpDownloadQueue();
   return { ok: true, state: downloadSnapshot() };
@@ -1627,6 +1631,7 @@ ipcMain.handle("download:remove", async (_event, itemId) => {
   downloadQueue.activeIds.delete(item.id);
   downloadQueue.processes.delete(item.id);
   downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== item.id);
+  if (item.status !== "done") removeDownloadWorkDirs(item);
   persistAndBroadcastDownloadState({ immediate: true });
   return { ok: true, state: downloadSnapshot() };
 });
@@ -1837,10 +1842,15 @@ function startDownloadProcess(item) {
       pumpDownloadQueue();
       return;
     }
+    const stoppedFor = item.blockReason || (code !== 0 && !item.cancelRequested ? downloadBlockWhy(item) : "");
     if (item.status === "canceled" || item.cancelRequested) {
       item.status = "canceled";
       item.phase = "canceled";
       appendDownloadLog(item, "Runner stopped after cancel.");
+      removePartialOutput(item);
+      removeDownloadWorkDirs(item);
+    } else if (stoppedFor) {
+      setDownloadBlocked(item, stoppedFor);
       removePartialOutput(item);
     } else if (code === 0 && !spawnError) {
       if (downloadCoverWanted(item)) {
@@ -1871,6 +1881,253 @@ function startDownloadProcess(item) {
   child.on("error", (error) => finish(null, error));
   child.on("close", (code) => finish(code, null));
 }
+
+// ---- Tải vào Kho: ổ sắp đầy / ổ vừa mất (1.7.0, bảng P) -------------------------------------------------------
+// A download into a Kho drive stops when that drive has under 5 GB free or goes away. The pieces already downloaded
+// stay in the engine's work folder (named by the item id, fastdl ledger): "Chuyển phần đã tải sang ổ F: rồi tải
+// tiếp" moves that folder to another drive of the Kho, a drive that comes back downloads again by itself.
+const DL_LOW_SPACE = 5 * 1024 ** 3;
+const DL_WORK_PREFIXES = ["hls_", "hlsfast_", "mp4fast_"];
+let downloadDriveTimer = null;
+let downloadDriveBusy = false;
+// Tests only: a file whose lines "full <folder>" / "gone <folder>" make that folder look full or unplugged.
+const DL_TEST_FLAG = process.env.VISUBLY_TEST_DRIVE_FLAG || "";
+
+function downloadTestState(dir) {
+  if (!DL_TEST_FLAG || !dir) return "";
+  try {
+    const at = path.resolve(dir).toLowerCase();
+    for (const line of fs.readFileSync(DL_TEST_FLAG, "utf8").split(/\r?\n/)) {
+      const [kind, ...rest] = line.trim().split(" ");
+      const p = rest.join(" ");
+      if (p && at.startsWith(path.resolve(p).toLowerCase())) return kind;
+    }
+  } catch {}
+  return "";
+}
+
+function downloadWorkRoot(item) {
+  return item && item.output ? path.join(path.dirname(item.output), ".extracting_video_tmp") : "";
+}
+
+function downloadWorkDirs(item) {
+  const root = downloadWorkRoot(item);
+  const tag = String((item && item.id) || "").replace(/[^0-9A-Za-z-]/g, "").slice(0, 64);
+  return root && tag ? DL_WORK_PREFIXES.map((prefix) => path.join(root, `${prefix}${tag}`)) : [];
+}
+
+function removeDownloadWorkDirs(item) {
+  const dirs = downloadWorkDirs(item);
+  const root = downloadWorkRoot(item);
+  if (!dirs.length) return;
+  // taskkill returns before the engine has let go of its files
+  setTimeout(() => {
+    Promise.all(dirs.map((dir) => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 750 }).catch(() => {})))
+      .then(() => fs.promises.rmdir(root).catch(() => {}));
+  }, 1200);
+}
+
+async function folderBytes(dir) {
+  let total = 0;
+  let list = [];
+  try {
+    list = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of list) {
+    const p = path.join(dir, entry.name);
+    total += entry.isDirectory() ? await folderBytes(p) : await fs.promises.stat(p).then((st) => st.size).catch(() => 0);
+  }
+  return total;
+}
+
+function driveLetterOf(p) {
+  const root = path.parse(path.resolve(String(p || ""))).root;
+  return /^[A-Za-z]:/.test(root) ? root.slice(0, 2).toUpperCase() : root;
+}
+
+function freeBytesSync(dir) {
+  if (downloadTestState(dir) === "full") return 1024 ** 3;
+  try {
+    const st = fs.statfsSync(dir);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch {
+    return null;
+  }
+}
+
+function downloadSizeEstimate(item) {
+  const variant = Array.isArray(item.variants) ? item.variants.find((entry) => entry.url && entry.url === item.selectedUrl) : null;
+  const bandwidth = Number(variant && variant.bandwidth) || 0;
+  const duration = Number(item.estimatedDuration || item.durationSec) || 0;
+  return bandwidth && duration ? Math.round((bandwidth * duration) / 8) : 0;
+}
+
+/** A vault download whose drive is not here (its hidden staging folder is gone with it). */
+function downloadDriveGone(item) {
+  if (!item || !item.toVault || !item.output) return false;
+  const dir = path.dirname(item.output);
+  return downloadTestState(dir) === "gone" || !fs.existsSync(dir);
+}
+
+/** Why a vault download that just failed should wait instead: its drive went away or filled up. */
+function downloadBlockWhy(item) {
+  if (!item || !item.toVault || !item.output) return "";
+  if (downloadDriveGone(item)) return "drive";
+  const free = freeBytesSync(path.dirname(item.output));
+  return free !== null && free < DL_LOW_SPACE ? "space" : "";
+}
+
+function setDownloadBlocked(item, reason) {
+  const dir = item.output ? path.dirname(item.output) : "";
+  item.status = "blocked";
+  item.phase = "blocked";
+  item.speed = "";
+  item.eta = null;
+  item.error = "";
+  delete item.blockReason;
+  item.blocked = {
+    reason,
+    letter: driveLetterOf(item.output),
+    free: reason === "space" ? freeBytesSync(dir) || 0 : 0,
+    at: Date.now(),
+    doneBytes: (item.blocked && item.blocked.doneBytes) || 0,
+    totalBytes: downloadSizeEstimate(item)
+  };
+  appendDownloadLog(item, reason === "space" ? `Stopped: drive ${item.blocked.letter} has under 5 GB free; the pieces downloaded so far are kept.` : `Stopped: drive ${item.blocked.letter} is gone; downloads again when it is back.`);
+  // what is already on the drive (shown as "Đã tải 1,9 / 3,4 GB")
+  if (reason === "space") {
+    Promise.all(downloadWorkDirs(item).map(folderBytes)).then((sizes) => {
+      if (item.blocked) item.blocked.doneBytes = sizes.reduce((a, b) => a + b, 0);
+      persistAndBroadcastDownloadState();
+    });
+  }
+}
+
+function blockDownload(item, reason) {
+  if (item.blockReason || item.cancelRequested) return;
+  item.blockReason = reason;
+  const child = downloadQueue.processes.get(item.id);
+  if (child) killProcessTree(child);
+  else {
+    setDownloadBlocked(item, reason);
+    persistAndBroadcastDownloadState({ immediate: true });
+  }
+}
+
+function requeueBlocked(item, note) {
+  item.status = "queued";
+  item.phase = "queued";
+  item.blocked = null;
+  item.error = "";
+  item.cancelRequested = false;
+  delete item.blockReason;
+  appendDownloadLog(item, note);
+}
+
+/** Every 4 s while a vault download runs or waits: free space and presence of its drive. */
+function downloadDriveTick() {
+  if (downloadDriveBusy) return;
+  let changed = false;
+  for (const item of downloadQueue.items) {
+    if (!item.toVault || !item.output) continue;
+    const dir = path.dirname(item.output);
+    const running = downloadQueue.processes.has(item.id) && !item.blockReason && (item.status === "active" || item.status === "preparing" || (item.status === "muxing" && item.phase !== "cover"));
+    if (running) {
+      if (downloadDriveGone(item)) blockDownload(item, "drive");
+      else {
+        const free = freeBytesSync(dir);
+        if (free !== null && free < DL_LOW_SPACE) blockDownload(item, "space");
+      }
+    } else if (item.status === "queued" && !downloadQueue.processes.has(item.id) && downloadDriveGone(item)) {
+      setDownloadBlocked(item, "drive");
+      changed = true;
+    } else if (item.status === "blocked" && item.blocked && !item.blocked.moving) {
+      if (item.blocked.reason === "drive" && !downloadDriveGone(item)) {
+        requeueBlocked(item, `Drive ${driveLetterOf(item.output)} is back; downloading again.`);
+        changed = true;
+      } else if (item.blocked.reason === "space") {
+        const free = freeBytesSync(dir);
+        if (free !== null && Math.abs(free - (item.blocked.free || 0)) > 256 * 1024 ** 2) {
+          item.blocked.free = free;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) {
+    persistAndBroadcastDownloadState();
+    pumpDownloadQueue();
+  }
+}
+
+function startDownloadDriveWatch() {
+  if (downloadDriveTimer) return;
+  downloadDriveTimer = setInterval(downloadDriveTick, Number(process.env.VISUBLY_TEST_DRIVE_TICK_MS) || 4000);
+  if (downloadDriveTimer.unref) downloadDriveTimer.unref();
+}
+
+/**
+ * "Chuyển phần đã tải sang ổ F: rồi tải tiếp" (move: memberId), "Tải lại từ đầu vào ổ E:" (fresh: memberId) or
+ * "Tải tiếp" on the same drive once there is room again (nothing).
+ */
+async function unblockDownload(item, { memberId = "", fresh = false } = {}) {
+  if (!item || item.status !== "blocked" || !item.blocked) throw new Error("Mục tải này không ở trạng thái chờ.");
+  if (!memberId) {
+    if (downloadBlockWhy(item)) throw new Error(item.blocked.reason === "drive" ? `Vẫn chưa thấy ổ ${item.blocked.letter}.` : `Ổ ${item.blocked.letter} vẫn còn dưới 5 GB trống.`);
+    requeueBlocked(item, "Downloading again on the same drive.");
+    persistAndBroadcastDownloadState({ immediate: true });
+    pumpDownloadQueue();
+    return;
+  }
+  if (!vaultApi) throw new Error("Kho riêng không dùng được trên máy này.");
+  const target = await vaultApi.downloadTarget({ group: (item.toVault && item.toVault.group) || "", need: Math.max(0, (item.blocked.totalBytes || 0) - (fresh ? 0 : item.blocked.doneBytes || 0)), pick: String(memberId) });
+  if (target.memberId && target.memberId !== String(memberId)) throw new Error(`Ổ ${target.letter || ""} không còn đủ chỗ hoặc không dùng được nữa. Chọn ổ khác.`.replace("Ổ  ", "Ổ "));
+  const oldDirs = fresh ? [] : downloadWorkDirs(item).filter((dir) => fs.existsSync(dir));
+  const nextOutput = path.join(target.dir, `${item.id}.mp4`);
+  if (oldDirs.length) {
+    item.blocked.moving = true;
+    item.blocked.to = target.letter;
+    persistAndBroadcastDownloadState({ immediate: true });
+    try {
+      const nextRoot = path.join(target.dir, ".extracting_video_tmp");
+      await fs.promises.mkdir(nextRoot, { recursive: true });
+      for (const dir of oldDirs) {
+        const dest = path.join(nextRoot, path.basename(dir));
+        try {
+          await fs.promises.rename(dir, dest);
+        } catch {
+          // another drive: copy, then delete the old pieces
+          await fs.promises.rm(dest, { recursive: true, force: true });
+          await fs.promises.cp(dir, dest, { recursive: true });
+          await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+        }
+      }
+      await fs.promises.rmdir(downloadWorkRoot(item)).catch(() => {});
+    } catch (error) {
+      item.blocked.moving = false;
+      persistAndBroadcastDownloadState({ immediate: true });
+      throw new Error(`Không chuyển được phần đã tải sang ổ ${target.letter}: ${error.message}`);
+    }
+  }
+  const from = driveLetterOf(item.output);
+  item.output = nextOutput;
+  item.outputClaimed = false;
+  item.toVault.drive = { memberId: target.memberId, letter: target.letter, note: "Bạn chọn" };
+  requeueBlocked(item, fresh ? `Downloading again from the start on drive ${target.letter} (drive ${from} is gone).` : oldDirs.length ? `Moved the downloaded pieces from ${from} to ${target.letter}; downloading the rest.` : `Downloading on drive ${target.letter}.`);
+  persistAndBroadcastDownloadState({ immediate: true });
+  pumpDownloadQueue();
+}
+
+ipcMain.handle("download:unblock", async (_event, itemId, options = {}) => {
+  try {
+    await unblockDownload(getDownloadItem(itemId), options || {});
+    return { ok: true, state: downloadSnapshot() };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
 
 // Deletes an unfinished output file, but only when this app created it (outputClaimed).
 function removePartialOutput(item) {
@@ -2106,7 +2363,7 @@ function notifyDownloadFinished(item, ok) {
 
 function pumpDownloadQueue() {
   while (downloadQueue.activeIds.size < downloadQueue.parallelItems) {
-    const next = downloadQueue.items.find((item) => item.status === "queued");
+    const next = downloadQueue.items.find((item) => item.status === "queued" && !downloadDriveGone(item));
     if (!next) return;
     startDownloadProcess(next);
   }
@@ -2575,7 +2832,9 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     pageUrl: String(raw.pageUrl || overrides.pageUrl || ""),
     pageImage: String(raw.pageImage || overrides.pageImage || "").slice(0, 2048),
     // "Lưu thẳng vào Kho riêng": vault format/quality chosen at confirm time; vault = hand-off state
-    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || ""), cover: Boolean(raw.toVault.cover), group: String(raw.toVault.group || "").slice(0, 200) } : null,
+    toVault: raw.toVault && typeof raw.toVault === "object" ? { format: String(raw.toVault.format || ""), quality: String(raw.toVault.quality || ""), cover: Boolean(raw.toVault.cover), group: String(raw.toVault.group || "").slice(0, 200), ...(raw.toVault.drive && typeof raw.toVault.drive === "object" ? { drive: { memberId: String(raw.toVault.drive.memberId || ""), letter: String(raw.toVault.drive.letter || "").slice(0, 8), note: String(raw.toVault.drive.note || "").slice(0, 120) } } : {}) } : null,
+    // A vault download stopped by the app (bảng P): the drive got under 5 GB free, or it went away.
+    blocked: raw.blocked && typeof raw.blocked === "object" && ["space", "drive"].includes(raw.blocked.reason) ? { reason: String(raw.blocked.reason), letter: String(raw.blocked.letter || "").slice(0, 8), free: Number(raw.blocked.free) || 0, at: Number(raw.blocked.at) || 0, doneBytes: Number(raw.blocked.doneBytes) || 0, totalBytes: Number(raw.blocked.totalBytes) || 0 } : null,
     vault: raw.vault && typeof raw.vault === "object" ? { state: String(raw.vault.state || ""), jobId: String(raw.vault.jobId || ""), error: String(raw.vault.error || "") } : null,
     // Duplicate detection (download-dups.js): hashed page / media keys of the capture; replaces = the older copy this
     // download takes the place of once it is safely stored; replacedBy = this row is being dropped for a better copy.
@@ -2751,6 +3010,10 @@ function loadDownloadQueue() {
             markDownloadDone(normalized);
             for (const ext of [".cover.img", ".cover.jpg", ".cover.part"]) fs.rmSync(`${normalized.output}${ext}`, { force: true });
             appendDownloadLog(normalized, "Recovered: the download was complete (cover art skipped).");
+          }
+          if (normalized.status === "blocked" && !normalized.blocked) {
+            normalized.status = "queued";
+            normalized.phase = "queued";
           }
           if (["active", "preparing", "muxing"].includes(normalized.status)) {
             normalized.status = "queued";

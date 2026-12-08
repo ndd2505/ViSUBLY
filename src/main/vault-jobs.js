@@ -17,6 +17,7 @@ const fsp = fs.promises;
 const path = require("node:path");
 const vc = require("./vault-crypto");
 const store = require("./vault-store");
+const { MOVED_MARK } = require("./vault-set");
 
 const { vaultError } = vc;
 const GiB = 1024 ** 3;
@@ -30,7 +31,7 @@ const MAX_FINISHED = 200;
 const SUBTITLE_EXTS = new Set([".srt", ".vtt"]);
 const ACTIVE = new Set(["queued", "running", "paused", "waiting-unlock"]);
 const FINISHED = new Set(["done", "error", "cancelled"]);
-const KEY_TYPES = new Set(["import", "export", "encrypt-all", "decrypt-all"]);
+const KEY_TYPES = new Set(["import", "export", "encrypt-all", "decrypt-all", "check", "repair"]);
 // "Chạy ngay" may stop these and run them again later: an import commits in one rename at the very end, encrypt /
 // decrypt-all skip items already converted. Exports (partly moved out) and moves are never interrupted.
 const PREEMPTABLE = new Set(["import", "encrypt-all", "decrypt-all", "previews"]);
@@ -43,7 +44,7 @@ const MAX_ENCODES = 2;
 const aheadBusy = (a) => Boolean(a && (a.status === "running" || a.status === "paused"));
 // Kept across a restart ("Đã nhớ hàng đợi"); a move recovers from its own journal instead.
 const RESTORABLE = new Set(["import", "export", "encrypt-all", "decrypt-all", "previews"]);
-const V_JOB_NAMES = { import: "Chuyển vào Kho", export: "Lấy video ra", "encrypt-all": "Mã hoá các video trong Kho", "decrypt-all": "Giải mã các video trong Kho", previews: "Tạo video xem trước" };
+const V_JOB_NAMES = { import: "Chuyển vào Kho", export: "Lấy video ra", "encrypt-all": "Mã hoá các video trong Kho", "decrypt-all": "Giải mã các video trong Kho", previews: "Tạo video xem trước", check: "Kiểm tra Kho", repair: "Thay bằng bản gốc" };
 const FORMATS = new Set(["keep", "av1", "hevc"]);
 const QUALITIES = new Set(["visual", "compact"]);
 // Progress weights of a re-encode: quality analysis, encode (+ encrypt), read-back check.
@@ -69,7 +70,9 @@ const STAGE_LABELS = {
   convert: "Chuyển đổi",
   commit: "Đổi sang thư mục mới",
   cleanup: "Dọn dẹp",
-  preview: "Tạo video xem trước"
+  preview: "Tạo video xem trước",
+  "move-drive": "Chuyển sang ổ khác",
+  check: "Giải mã lại và so mã kiểm tra"
 };
 
 function formatBytes(bytes) {
@@ -118,6 +121,23 @@ async function quickFingerprint(file, size) {
   return hash.digest("hex").slice(0, 32);
 }
 
+/** Bytes under a folder (a leftover item folder, Kiểm tra Kho). */
+async function dirSize(dir) {
+  let total = 0;
+  let list = [];
+  try {
+    list = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of list) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) total += await dirSize(p);
+    else total += await fsp.stat(p).then((st) => st.size).catch(() => 0);
+  }
+  return total;
+}
+
 async function uniqueFilePath(dir, stem, ext) {
   for (let n = 1; n < 1000; n += 1) {
     const candidate = path.join(dir, n === 1 ? `${stem}${ext}` : `${stem} (${n})${ext}`);
@@ -153,6 +173,7 @@ class VaultJobs extends EventEmitter {
       trash: async (file) => fsp.unlink(file),
       freeSpace: store.freeSpace,
       onMoveCommitted: async () => {},
+      onMoveDriveDone: () => {}, // a move between drives ended (removeAfter: drop that drive when it is empty)
       reserveBytes: DEFAULT_RESERVE,
       forceCopy: false,
       hooks: {},
@@ -326,12 +347,13 @@ class VaultJobs extends EventEmitter {
    */
   snapshot() {
     return this.jobs
-      .filter((j) => ACTIVE.has(j.status) && RESTORABLE.has(j.type) && !(j.type === "import" && j.options.discardSource))
+      .filter((j) => ACTIVE.has(j.status) && (RESTORABLE.has(j.type) || j.type === "move-drive") && !(j.type === "import" && j.options.discardSource))
       .sort((a, b) => a.order - b.order)
       .map((j) => ({
         qid: j.id, type: j.type, name: j.name, detail: j.detail || "", size: j.size || 0, duration: j.duration || 0, fps: j.fps || 0, height: j.height || 0,
         options: j.options || {}, source: j.source || null, memberId: j.memberId || "", memberNote: j.memberNote || "", itemId: j.itemId || "",
-        origin: j.origin || "", createdAt: j.createdAt || 0, interrupted: j.status === "running" || j.status === "paused", partPaths: j.partPaths || []
+        origin: j.origin || "", createdAt: j.createdAt || 0, interrupted: j.status === "running" || j.status === "paused", partPaths: j.partPaths || [],
+        ...(j.type === "move-drive" ? { moved: j.doneCount || 0, total: j.count || 0, items: j.items.filter((it) => it.st !== "done").map((it) => ({ id: it.id, title: it.title })) } : {})
       }));
   }
 
@@ -425,6 +447,51 @@ class VaultJobs extends EventEmitter {
       return [waiting.id];
     }
     return this._add([this._newJob("previews", { name: `Tạo video xem trước cho ${list.length} video`, options: { ids: list, sec } })]);
+  }
+
+  /**
+   * Videos to the Kho on another drive (bảng O), one by one: copy -> read back -> then delete on the old drive.
+   * titles: { id: title } for the screens. removeAfter: a drive id dropped from the Kho once it holds no video.
+   */
+  enqueueMoveDrive({ ids, to, name = "", detail = "", titles = {}, removeAfter = "" } = {}) {
+    const vault = this.o.getVault();
+    if (!vault || !vault.isVaultSet || vault.entries.length < 2) throw vaultError("single-drive", "Kho chỉ nằm trên một ổ.");
+    vault.entryOf(to);
+    if (this.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
+    const queued = new Set();
+    for (const j of this.jobs) if (j.type === "move-drive" && ACTIVE.has(j.status)) for (const it of j.items) if (it.st === "wait") queued.add(it.id);
+    const items = [];
+    for (const id of new Set((ids || []).map(String))) {
+      if (!store.ITEM_ID_RE.test(id) || queued.has(id)) continue;
+      const from = vault.memberIdOfItem(id);
+      if (!from || from === to) continue;
+      items.push({ id, title: String((titles && titles[id]) || "Video").slice(0, 300), size: 0, from, fromLetter: vault.letterOf(from) || "", st: "wait", pct: 0, err: "" });
+    }
+    if (!items.length) throw vaultError("nothing-to-move", "Các video này đã ở ổ đó.");
+    const letter = vault.letterOf(to) || "ổ khác";
+    return this._add([this._newJob("move-drive", {
+      name: String(name || (items.length === 1 ? items[0].title : `${items.length} video`)).slice(0, 300),
+      detail: String(detail || ""),
+      items,
+      fromDrives: [...new Set(items.map((it) => it.from))],
+      count: items.length,
+      doneCount: 0,
+      failedCount: 0,
+      options: { to, toLetter: letter, removeAfter: /^[0-9a-f]{32}$/.test(String(removeAfter)) ? removeAfter : "" }
+    })]);
+  }
+
+  /** "Kiểm tra Kho" (bảng N): one at a time, background lane, lowest priority. */
+  enqueueCheck() {
+    if (this.jobs.some((j) => j.type === "check" && ACTIVE.has(j.status))) throw vaultError("busy", "Kho đang được kiểm tra.");
+    return this._add([this._newJob("check", { name: "Kiểm tra Kho", detail: "", options: {} })]);
+  }
+
+  /** "Thay bằng bản gốc" / "Tìm file…" (Kiểm tra Kho): file is written again as the video of item id. */
+  enqueueRepair({ id, file, title = "" }) {
+    if (!store.ITEM_ID_RE.test(String(id || ""))) throw vaultError("bad-item", "Mã video không hợp lệ.");
+    if (this.jobs.some((j) => j.type === "repair" && j.itemId === id && ACTIVE.has(j.status))) throw vaultError("busy", "Video này đang được thay.");
+    return this._add([this._newJob("repair", { name: `Thay bằng bản gốc: ${title || path.basename(String(file))}`, detail: String(file), itemId: id, options: { file: String(file) } })]);
   }
 
   enqueueMove({ targetDir }) {
@@ -638,14 +705,16 @@ class VaultJobs extends EventEmitter {
    * from the drive holding its video.
    */
   _lanesOf(job) {
-    if (job.type === "previews") return ["bg"];
-    if (job.type !== "import" && job.type !== "export") return ["excl"];
+    if (job.type === "previews" || job.type === "check") return ["bg"];
+    // A move between drives reads one drive and writes the other: it holds the copy lane of both (bảng O2).
+    if (job.type === "move-drive") return [...new Set([...(job.fromDrives || []), job.options.to])].map((id) => `copy:${id}`);
+    if (job.type !== "import" && job.type !== "export" && job.type !== "repair") return ["excl"];
     if (this._wantsEncode(job)) return ["enc"];
     const vault = this.o.getVault();
     const multi = Boolean(vault && vault.isVaultSet && vault.entries.length > 1);
     if (!multi) return ["copy:"];
     const primary = vault.primaryEntry ? vault.primaryEntry.id : "";
-    if (job.type === "export") {
+    if (job.type === "export" || job.type === "repair") {
       if (!job.fromDrive) job.fromDrive = vault.memberIdOfItem(job.itemId) || primary;
       return [`copy:${job.fromDrive}`];
     }
@@ -794,6 +863,9 @@ class VaultJobs extends EventEmitter {
       else if (job.type === "decrypt-all") await this._runConvertAll(job, false);
       else if (job.type === "move") await this._runMove(job);
       else if (job.type === "previews") await this._runPreviews(job);
+      else if (job.type === "move-drive") await this._runMoveDrive(job);
+      else if (job.type === "check") await this._runCheck(job);
+      else if (job.type === "repair") await this._runRepair(job);
       else throw vaultError("unknown-job", "Việc không hợp lệ.");
     } catch (rawError) {
       const error = friendlyError(rawError);
@@ -1480,6 +1552,223 @@ class VaultJobs extends EventEmitter {
     if (failed) job.warning = { code: "preview-failed", message: `${failed} video không tạo được video xem trước (file lạ hoặc hỏng); khi rê chuột sẽ phát thẳng video.` };
   }
 
+  // ---- Kiểm tra Kho (bảng N) ----------------------------------------------------------------------------
+  // Decrypts every video again on every drive that is here and compares it with the sha256 kept when it came in.
+  // Reads only: nothing is fixed or deleted here (the results dialog asks). Waits while a video is being watched.
+
+  async _waitWhilePlaying(job) {
+    // Default: the Kho's own readers (the player, the iPhone Remote) say a video is being watched.
+    const playing = () => {
+      if (this.o.isPlaying) return Boolean(this.o.isPlaying());
+      try {
+        const v = this.o.getVault();
+        return Boolean(v && v.playingNow && v.playingNow());
+      } catch {
+        return false;
+      }
+    };
+    if (!playing()) return;
+    job.note = "Tự tạm dừng khi bạn đang xem video";
+    job.speed = 0;
+    this._emit(true);
+    while (playing()) {
+      await this._checkpoint(job);
+      await new Promise((resolve) => setTimeout(resolve, this.o.playingPollMs || 2000));
+    }
+    job.note = "";
+    job.ctl.samples = [];
+    this._emit(true);
+  }
+
+  async _runCheck(job) {
+    const vault = this._vault();
+    vault.requireKey();
+    this._stage(job, "prepare");
+    job.stages = ["prepare", "check", "finalize"];
+    const entries = vault.isVaultSet ? vault.entries : [{ id: vault.id, dir: vault.dir, vault, primary: true }];
+    const letterOf = (e) => (vault.letterOf ? vault.letterOf(e.id) : "") || String(path.parse(path.resolve(e.dir)).root).slice(0, 2).toUpperCase();
+    const locks = vault.lockReport ? await vault.lockReport().catch(() => []) : [];
+    const drives = [];
+    const work = [];
+    for (const e of entries) {
+      const d = { id: e.id, letter: letterOf(e), primary: Boolean(e.primary), count: 0, bytes: 0, ms: 0, good: 0, partial: [], missing: [], orphans: { count: 0, bytes: 0, names: [] }, lock: null, skipped: !e.vault };
+      drives.push(d);
+      if (!e.vault) continue;
+      const lock = locks.find((l) => l.id === e.id);
+      if (lock) d.lock = { sameAsIds: lock.sameAs, sameAs: lock.sameAs.map((id) => letterOf(entries.find((x) => x.id === id) || { id, dir: "" })), local: lock.local };
+      let dirs = [];
+      try {
+        dirs = (await fsp.readdir(e.vault.itemsDir(), { withFileTypes: true })).filter((x) => x.isDirectory() && store.ITEM_ID_RE.test(x.name)).map((x) => x.name);
+      } catch {}
+      for (const id of dirs) {
+        const itemDir = path.join(e.vault.itemsDir(), id);
+        if (fs.existsSync(path.join(itemDir, MOVED_MARK))) continue; // the old copy of a move, going away
+        let meta = null;
+        try {
+          meta = await e.vault.readMeta(id);
+        } catch (error) {
+          if (error.code === "locked") throw error;
+        }
+        if (!meta) {
+          d.orphans.count += 1;
+          d.orphans.bytes += await dirSize(itemDir);
+          d.orphans.names.push(id);
+          continue;
+        }
+        d.count += 1;
+        d.bytes += meta.size || 0;
+        const file = path.join(itemDir, meta.video || "");
+        const info = { id, title: String(meta.title || ""), group: String(meta.group || ""), duration: meta.duration || 0, size: meta.size || 0 };
+        if (!meta.video || !fs.existsSync(file)) {
+          d.missing.push(info);
+          continue;
+        }
+        work.push({ d, e, meta, file, info });
+      }
+    }
+    job.count = work.length;
+    job.doneCount = 0;
+    job.bytesTotal = work.reduce((sum, w) => sum + (w.meta.size || 0), 0);
+    this._stage(job, "check");
+    for (const w of work) {
+      await this._checkpoint(job);
+      await this._waitWhilePlaying(job);
+      job.currentName = w.info.title;
+      const started = Date.now();
+      const r = await this._checkOne(job, w.e.vault, w.meta, w.file);
+      w.d.ms += Date.now() - started;
+      if (r.ok) w.d.good += 1;
+      else w.d.partial.push({ ...w.info, ranges: r.ranges, whole: r.whole, hashOnly: r.hashOnly });
+      job.doneCount += 1;
+    }
+    this._stage(job, "finalize");
+    const problems = drives.reduce((n, d) => n + d.partial.length + d.missing.length + (d.orphans.count ? 1 : 0), 0);
+    job.result = { at: job.startedAt, finishedAt: this.o.now(), drives, total: work.length + drives.reduce((n, d) => n + d.missing.length, 0), good: drives.reduce((n, d) => n + d.good, 0), problems };
+    if (this.o.onCheckDone) await Promise.resolve(this.o.onCheckDone(job)).catch(() => {});
+  }
+
+  /**
+   * The original (checked with the fingerprint kept when it came in) replaces the video of an item whose file is
+   * damaged or gone; title, folder, subtitles, watched and resume stay. A video kept as it was must match its
+   * sha256 again; one that was re-encoded (HEVC / AV1) is kept as the original from now on (Giữ nguyên).
+   */
+  async _runRepair(job) {
+    const vault = this._vault();
+    if (vault.hasLock) vault.requireKey();
+    this._stage(job, "prepare");
+    const meta = await vault.readMeta(job.itemId).catch(() => null);
+    if (!meta) throw vaultError("not-found", "Video này không còn trong Kho.");
+    const file = job.options.file;
+    let st;
+    try {
+      st = await fsp.stat(file);
+    } catch {
+      throw vaultError("source-missing", "Không tìm thấy file đã chọn (đã bị xoá hoặc đổi tên?).");
+    }
+    if (!st.isFile()) throw vaultError("source-missing", "Đây không phải là file video.");
+    if (vault.contains(file)) throw vaultError("inside-vault", "File này nằm trong thư mục Kho.");
+    const same = !(meta.media && meta.media.fragmented) && st.size === meta.size;
+    const notOriginal = () => vaultError("not-original", "File này không phải bản gốc của video (không khớp mã kiểm tra lúc chuyển vào).");
+    if (meta.quick ? (await quickFingerprint(file, st.size)) !== meta.quick : !same) throw notOriginal();
+    const dir = vault.itemDir(meta.id);
+    const ext = (path.extname(file) || ".mp4").toLowerCase();
+    const finalName = meta.encrypted ? meta.video || "video.vsv" : same ? meta.video : `${store.safeFileStem(meta.title)}${ext}`;
+    job.stages = ["prepare", meta.encrypted ? "encrypt" : "copy", "verify", "finalize"];
+    job.size = st.size;
+    job.bytesTotal = st.size * 2;
+    job.bytesDone = 0;
+    await this._checkSpace(dir, this.o.reserveBytes + st.size);
+    const tmp = path.join(dir, `.repair-${vc.randomId().slice(0, 8)}`);
+    try {
+      this._stage(job, meta.encrypted ? "encrypt" : "copy");
+      const writer = meta.encrypted ? await vc.EncryptedFileWriter.create(tmp, vault.fileKeyOf(meta)) : await vc.PlainFileWriter.create(tmp);
+      const done = await this._pipe(job, fs.createReadStream(file, { highWaterMark: MiB }), writer, dir);
+      if (done.plainSize !== st.size) throw vaultError("source-changed", SOURCE_CHANGED);
+      if (same && meta.sha256 && done.sha256 !== meta.sha256) throw notOriginal();
+      this._stage(job, "verify");
+      const reader = meta.encrypted ? await vc.EncryptedFileReader.open(tmp, vault.fileKeyOf(meta)) : await vc.PlainFileReader.open(tmp);
+      if ((await this._hashReader(job, reader, done.plainSize)) !== done.sha256) throw vaultError("verify-failed", "Bản mới trong Kho không đọc lại được đúng nên đã bị huỷ. Video cũ vẫn như trước.");
+      this._stage(job, "finalize");
+      // the player lets the old file go first
+      while (vault.inUse && vault.inUse(meta.id)) {
+        job.note = "Chờ bạn tắt video này";
+        this._emit(false);
+        await this._checkpoint(job);
+        await new Promise((resolve) => setTimeout(resolve, this.o.playingPollMs || 1000));
+      }
+      job.note = "";
+      await store.renameRetry(tmp, path.join(dir, finalName));
+      if (!same) {
+        const probe = await Promise.resolve(this.o.probe(path.join(dir, finalName))).catch(() => null);
+        const audio = probe && Array.isArray(probe.audio) ? probe.audio : [];
+        const next = {
+          ...meta,
+          size: done.plainSize,
+          sha256: done.sha256,
+          ext,
+          video: finalName,
+          duration: (probe && probe.duration) || meta.duration || 0,
+          width: (probe && probe.width) || meta.width || 0,
+          height: (probe && probe.height) || meta.height || 0,
+          videoCodec: (probe && probe.videoCodec) || "",
+          tenBit: /10|12/.test(String((probe && probe.pixFmt) || "")),
+          media: { container: (probe && probe.container) || "", fragmented: false, videoTag: (probe && probe.videoTag) || "", audio: audio.map((a) => a.codec) }
+        };
+        await vault.writeMeta(next);
+        if (meta.video && meta.video !== finalName) await fsp.rm(path.join(dir, meta.video), { force: true }).catch(() => {});
+      }
+    } finally {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+    }
+    job.result = { id: meta.id, kept: same };
+    if (this.o.onRepairDone) await Promise.resolve(this.o.onRepairDone(job)).catch(() => {});
+  }
+
+  /** One video: { ok } or { ok: false, ranges: [{ from, to }] (seconds), whole, hashOnly }. */
+  async _checkOne(job, vault, meta, file) {
+    const toSec = (bytes) => (meta.size && meta.duration ? (bytes / meta.size) * meta.duration : 0);
+    if (!meta.encrypted) {
+      let hash = null;
+      try {
+        hash = await this._hashReader(job, await vc.PlainFileReader.open(file), meta.size);
+      } catch (error) {
+        if (job.ctl.cancelled || job.ctl.preempted || job.ctl.lockedAbort) throw error;
+        return { ok: false, ranges: [], whole: true, hashOnly: false };
+      }
+      return !meta.sha256 || hash === meta.sha256 ? { ok: true } : { ok: false, ranges: [], whole: false, hashOnly: true };
+    }
+    let reader;
+    try {
+      reader = await vc.EncryptedFileReader.open(file, vault.fileKeyOf(meta));
+    } catch {
+      return { ok: false, ranges: [{ from: 0, to: meta.duration || 0 }], whole: true, hashOnly: false };
+    }
+    const hash = crypto.createHash("sha256");
+    const bad = [];
+    try {
+      let n = 0;
+      for await (const c of reader.scan()) {
+        if ((n += 1) % 16 === 0) {
+          await this._checkpoint(job);
+          await this._waitWhilePlaying(job);
+        }
+        if (c.plain) hash.update(c.plain);
+        else bad.push(c);
+        this._advance(job, c.length);
+      }
+    } finally {
+      await reader.close();
+    }
+    if (!bad.length) return !meta.sha256 || hash.digest("hex") === meta.sha256 ? { ok: true } : { ok: false, ranges: [], whole: false, hashOnly: true };
+    const ranges = [];
+    for (const c of bad) {
+      const last = ranges[ranges.length - 1];
+      if (last && last.endByte === c.start) last.endByte = c.start + c.length;
+      else ranges.push({ startByte: c.start, endByte: c.start + c.length });
+    }
+    return { ok: false, ranges: ranges.map((r) => ({ from: Math.floor(toSec(r.startByte)), to: Math.ceil(toSec(r.endByte)), chunks: Math.round((r.endByte - r.startByte) / Math.max(1, reader.chunkSize)) })), whole: false, hashOnly: false };
+  }
+
   // ---- encrypt / decrypt everything -------------------------------------------------------------------
 
   async _runConvertAll(job, toEncrypted) {
@@ -1592,6 +1881,170 @@ class VaultJobs extends EventEmitter {
       if (entry.isDirectory()) await this._copyDirVerified(job, from, to, spaceDir);
       else if (entry.isFile()) await this._copyFileVerified(job, from, to, spaceDir);
     }
+  }
+
+  // ---- videos to another drive of the Kho (bảng O) -----------------------------------------------------------
+
+  async _runMoveDrive(job) {
+    const vault = this._vault();
+    const to = job.options.to;
+    job.stages = ["prepare", "move-drive"];
+    this._stage(job, "prepare");
+    const target = vault.entryOf(to);
+    for (const it of job.items) {
+      if (it.st === "done") continue;
+      it.st = "wait";
+      it.pct = 0;
+      it.err = "";
+      const from = vault._find(it.id);
+      if (!from) {
+        it.st = "error";
+        it.err = "Không thấy video trong Kho.";
+        continue;
+      }
+      it.from = from.id;
+      if (from === target) {
+        it.st = "done";
+        it.skipped = true;
+        continue;
+      }
+      it.size = (await store.dirStats(from.vault.itemDir(it.id))).bytes;
+    }
+    const pending = job.items.filter((it) => it.st === "wait");
+    job.size = pending.reduce((a, it) => a + it.size, 0);
+    job.bytesTotal = Math.max(1, job.size * 2); // copy + read back
+    job.doneCount = job.items.filter((it) => it.st === "done").length;
+    job.failedCount = job.items.filter((it) => it.st === "error").length;
+    job.movedBytes = job.movedBytes || 0;
+    this._stage(job, "move-drive");
+    for (const it of pending) {
+      await this._checkpoint(job);
+      // Not enough room left on the new drive: stop here (moved videos stay moved, the rest stay where they are).
+      await this._checkSpace(target.dir, this.o.reserveBytes + it.size);
+      const from = vault._find(it.id);
+      if (!from || from === target) {
+        it.st = from ? "done" : "error";
+        it.err = from ? "" : "Không thấy video trong Kho.";
+        continue;
+      }
+      job.current = it.id;
+      it.startBytes = job.bytesDone; // the screens: copy % = (bytesDone - startBytes) / size
+      const stage = await vault.moveStage(it.id, to);
+      let committed = false;
+      try {
+        const startedAt = Date.now();
+        it.st = "copy";
+        this._emit(true);
+        const files = await this._copyTreeTracked(job, from.vault.itemDir(it.id), stage, target.dir, it);
+        it.st = "verify";
+        this._emit(true);
+        for (const f of files) {
+          if ((await this._hashReader(job, await vc.PlainFileReader.open(f.to), f.size)) !== f.sha256) throw vaultError("verify-failed", "Bản chép sang ổ mới không khớp.");
+        }
+        // Changed while it was copied (where the video was stopped, a new cover): those small files once more.
+        await this._syncSmallChanges(from.vault.itemDir(it.id), stage, startedAt);
+        it.st = "delete";
+        this._emit(true);
+        const old = await vault.commitMove(it.id, stage, to);
+        committed = true;
+        if (!(await vault.retireMoved(it.id, old.id))) this._retireLater(it.id, old.id);
+        it.st = "done";
+        it.pct = 100;
+        job.doneCount += 1;
+        job.movedBytes += it.size;
+      } catch (rawError) {
+        if (!committed) await store.rmRetry(stage).catch(() => {});
+        const error = friendlyError(rawError);
+        if (["cancelled", "locked", "disk-full"].includes(error.code) || job.ctl.cancelled) {
+          it.st = "wait";
+          it.pct = 0;
+          throw error;
+        }
+        // A read error on the old drive: this video stays there, the others go on (bảng M, O2).
+        it.st = "error";
+        it.err = error.code === "verify-failed" ? error.message : `Đọc lỗi: ${error.message}`;
+        job.failedCount += 1;
+        this._log("warn", `move to another drive failed for ${it.id}: ${error.message}`);
+      } finally {
+        job.current = "";
+        this._emit(true);
+      }
+    }
+    if (job.failedCount) job.warning = { code: "some-failed", message: `${job.failedCount} video đọc lỗi nên vẫn ở ổ cũ.` };
+    job.result = { moved: job.doneCount, failed: job.failedCount, freedBytes: job.movedBytes, to, toLetter: job.options.toLetter };
+    try {
+      this.o.onMoveDriveDone(job);
+    } catch {}
+  }
+
+  /** Copies a folder with progress (job and it.pct); returns [{ to, size, sha256 }] to read back. */
+  async _copyTreeTracked(job, fromDir, toDir, spaceDir, it, out = []) {
+    await fsp.mkdir(toDir, { recursive: true });
+    for (const entry of await fsp.readdir(fromDir, { withFileTypes: true })) {
+      if (entry.name === MOVED_MARK) continue;
+      const from = path.join(fromDir, entry.name);
+      const to = path.join(toDir, entry.name);
+      if (entry.isDirectory()) {
+        await this._copyTreeTracked(job, from, to, spaceDir, it, out);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const reader = await vc.PlainFileReader.open(from);
+      let done;
+      const before = job.bytesDone;
+      try {
+        const total = Math.max(1, it.size);
+        const base = it.copied || 0;
+        done = await this._pipe(job, reader.chunks(0, reader.size - 1), await vc.PlainFileWriter.create(to), spaceDir);
+        it.copied = base + done.plainSize;
+        it.pct = Math.min(100, Math.round((it.copied / total) * 100));
+      } finally {
+        await reader.close();
+      }
+      if (job.bytesDone === before) this._advance(job, 0);
+      out.push({ to, size: done.plainSize, sha256: done.sha256 });
+    }
+    return out;
+  }
+
+  /** Small files of fromDir changed (or added) since startedAt: copied over again (meta, cover, subtitles). */
+  async _syncSmallChanges(fromDir, toDir, startedAt) {
+    for (const entry of await fsp.readdir(fromDir, { withFileTypes: true })) {
+      if (entry.name === MOVED_MARK) continue;
+      const from = path.join(fromDir, entry.name);
+      const to = path.join(toDir, entry.name);
+      if (entry.isDirectory()) {
+        await fsp.mkdir(to, { recursive: true });
+        await this._syncSmallChanges(from, to, startedAt);
+        continue;
+      }
+      const st = await fsp.stat(from);
+      if (st.size > 64 * 1024 * 1024) continue;
+      if (st.mtimeMs >= startedAt - 2000 || !(await store.exists(to))) await fsp.copyFile(from, to);
+    }
+  }
+
+  /** Old copies still being played: deleted once nothing reads them (and at the next open otherwise). */
+  _retireLater(id, fromId) {
+    this.retired = (this.retired || []).filter((r) => r.id !== id);
+    this.retired.push({ id, fromId });
+    if (this.retireTimer) return;
+    this.retireTimer = setInterval(async () => {
+      const vault = this.o.getVault();
+      if (!vault || !vault.retireMoved) return;
+      const left = [];
+      for (const r of this.retired) if (!(await vault.retireMoved(r.id, r.fromId).catch(() => false))) left.push(r);
+      this.retired = left;
+      if (!left.length) {
+        clearInterval(this.retireTimer);
+        this.retireTimer = null;
+      }
+    }, this.o.retireEveryMs || 5000);
+    if (this.retireTimer.unref) this.retireTimer.unref();
+  }
+
+  _log(level, message) {
+    if (this.o.log) this.o.log(level, message);
   }
 
   async _runMove(job) {

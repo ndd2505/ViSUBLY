@@ -23,6 +23,7 @@ const { VaultRemote, parseRange } = require("./vault-remote");
 const { hideVaultFolder } = require("./vault-hide");
 const dups = require("./download-dups");
 const { lowerPriority } = require("./proc-priority");
+const diskHealth = require("./disk-health");
 
 const { vaultError } = vc;
 const SCHEME = "visubly-vault";
@@ -64,6 +65,30 @@ const MAX_MEMBERS = 7; // drives besides the primary (vault-set.js MAX_MEMBERS =
 const FAT32_MAX = 4 * 1024 ** 3 - 1;
 const STATS_TTL_MS = 5000;
 
+async function dirBytes(dir) {
+  let total = 0;
+  let list = [];
+  try {
+    list = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of list) {
+    const p = path.join(dir, e.name);
+    total += e.isDirectory() ? await dirBytes(p) : await fs.promises.stat(p).then((st) => st.size).catch(() => 0);
+  }
+  return total;
+}
+
+function sanitizeSnooze(input, base) {
+  const src = input && typeof input === "object" && !Array.isArray(input) ? input : base && typeof base === "object" ? base : {};
+  const out = {};
+  for (const [id, until] of Object.entries(src).slice(0, MAX_MEMBERS * 2)) {
+    if (/^[0-9a-f]{32}$/.test(id) && Number(until) > Date.now()) out[id] = Math.round(Number(until));
+  }
+  return out;
+}
+
 function sanitizeVaultSettings(input, base) {
   const next = {};
   next.vaultDir = typeof input.vaultDir === "string" && path.isAbsolute(input.vaultDir.trim()) ? path.normalize(input.vaultDir.trim()) : base.vaultDir;
@@ -95,6 +120,9 @@ function sanitizeVaultSettings(input, base) {
   next.vaultParallel = input.vaultParallel === 1 || input.vaultParallel === 2 || input.vaultParallel === null
     ? input.vaultParallel
     : base.vaultParallel === 1 || base.vaultParallel === 2 ? base.vaultParallel : null;
+  // "Báo khi ổ sắp hỏng" (bảng J): ask Windows at start and every 6 h; snoozed banners per drive (until, ms).
+  next.vaultDiskHealth = typeof input.vaultDiskHealth === "boolean" ? input.vaultDiskHealth : base.vaultDiskHealth !== false;
+  next.vaultHealthSnooze = sanitizeSnooze(input.vaultHealthSnooze, base.vaultHealthSnooze);
   // Staging copies (.incoming) still to delete once nothing plays them (sweepStagingLeftovers).
   next.vaultStagingLeftovers = Array.isArray(input.vaultStagingLeftovers)
     ? [...new Set(input.vaultStagingLeftovers.filter((p) => typeof p === "string" && path.isAbsolute(p) && /[\\/]\.incoming[\\/][^\\/]+$/i.test(p)).map((p) => path.normalize(p)))].slice(0, 200)
@@ -184,6 +212,8 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   // Measured encode speed per encoder / profile / height (sanitizeEncodeStats): calibrates the queue's estimate.
   vaultEncodeStats: {},
   vaultParallel: null,
+  vaultDiskHealth: true,
+  vaultHealthSnooze: {},
   vaultStagingLeftovers: []
 });
 
@@ -269,6 +299,11 @@ function setupVault(ctx) {
 
   const jobs = new VaultJobs({
     getVault: () => (status === "ready" ? vault : null),
+    onMoveDriveDone: (job) => afterMoveDrive(job),
+    onCheckDone: (job) => saveCheckResult(carryKept(job.result)),
+    onRepairDone: (job) => markCheck((r) => {
+      for (const d of r.drives || []) for (const p of [...(d.partial || []), ...(d.missing || [])]) if (p.id === job.itemId) p.done = "repaired";
+    }),
     targetRule: () => settings().vaultTargetRule || "same",
     probe: (file) => probeMedia(file),
     makeThumb: (file, info) => makeThumbnail(file, info),
@@ -493,7 +528,8 @@ function setupVault(ctx) {
     const out = [];
     for (const m of vault.members) {
       const st = per.get(m.id) || {};
-      out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: m.present ? await freeFor(m.dir) : null });
+      const h = m.present ? healthOf(m.dir) : null;
+      out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: m.present ? await freeFor(m.dir) : null, health: h, failing: Boolean(h && diskHealth.isFailingStatus(h.status)) });
     }
     return out;
   }
@@ -518,7 +554,10 @@ function setupVault(ctx) {
       stats: null,
       free: dir ? await freeFor(dir) : null,
       knownDirs: (s.vaultKnownDirs || []).map((d) => ({ dir: d, exists: store.isVaultFolderSync(d) })),
-      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same" },
+      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same", diskHealth: s.vaultDiskHealth !== false },
+      healthSnooze: sanitizeSnooze(s.vaultHealthSnooze, {}),
+      lastCheck: readCheckSummary(),
+      healthNextAt: healthNextAt || 0,
       waitMs: 0,
       autoLock: session.status(),
       members: [],
@@ -546,6 +585,7 @@ function setupVault(ctx) {
       // Own PC only (scripts/vault-admin.js install-pub): the "Chìa quản trị" line in Cài đặt.
       adminKey: Boolean(adminPublicKey()),
       restoredQueue: vault.isLocked ? null : restoredInfo,
+      haltedMoves: vault.isLocked ? null : haltedMoves,
       mediaKey: vault.isLocked ? null : mediaKey,
       waitMs: vault.hasLock ? limiter.check(vault.id).waitMs : 0
     };
@@ -576,7 +616,7 @@ function setupVault(ctx) {
     }
     let opened;
     try {
-      opened = await VaultSet.open(dir, { members: settings().vaultMembers || [], copiesDir: headerCopiesDir, adminKey: adminPublicKey, log });
+      opened = await VaultSet.open(dir, { members: settings().vaultMembers || [], copiesDir: headerCopiesDir, adminKey: adminPublicKey, log, isFailing: failingDir });
     } catch (error) {
       // Folder gone (drive unplugged, renamed) or no header any more -> "missing"; unreadable header -> "broken".
       vault = null;
@@ -620,6 +660,9 @@ function setupVault(ctx) {
     else session.locked();
     sweepStagingLeftovers().catch(() => {});
     waitedForPin = Boolean(vault.hasLock && !vault.hasKey);
+    loadKnownLists();
+    watchDrives();
+    scheduleHealth(3000);
     maybeRestoreQueue().catch((error) => log("warn", `vault queue restore failed: ${error.message}`));
   }
 
@@ -857,6 +900,7 @@ function setupVault(ctx) {
     session.unlocked();
     jobs.onUnlocked();
     statsCache = null;
+    loadKnownLists();
     maybeRestoreQueue().catch((error) => log("warn", `vault queue restore failed: ${error.message}`));
   }
 
@@ -1309,6 +1353,233 @@ function setupVault(ctx) {
     } catch {}
   }
 
+  // ---- Kiểm tra Kho (bảng N): the last result, kept until the next check -------------------------------------
+  // <userData>/vault-check.json: { v, keyId, summary (counts and drive letters only), sealed | result }. The result
+  // has video titles: sealed with the meta key when the Kho has a PIN, like the queue.
+  const checkFile = path.join(ctx.userDataDir || ".", "vault-check.json");
+  const aadCheck = (keyId) => `visubly-vault:${keyId}:check`;
+
+  function checkSummary(result) {
+    return {
+      at: result.at || 0,
+      finishedAt: result.finishedAt || 0,
+      total: result.total || 0,
+      good: result.good || 0,
+      problems: result.problems || 0,
+      found: (result.drives || []).reduce((n, d) => n + (d.partial || []).length + (d.missing || []).length + ((d.orphans && (d.orphans.count || d.orphans.cleaned)) ? 1 : 0), 0),
+      drives: (result.drives || []).map((d) => ({ id: d.id, letter: d.letter, count: d.count, good: d.good, bytes: d.bytes || 0, ms: d.ms || 0, skipped: Boolean(d.skipped), problems: (d.partial || []).filter((p) => !p.kept && !p.done).length + (d.missing || []).filter((p) => !p.done).length + (d.orphans && d.orphans.count ? 1 : 0) }))
+    };
+  }
+
+  function readCheckFile() {
+    try {
+      const data = JSON.parse(fs.readFileSync(checkFile, "utf8"));
+      return vault && data && data.keyId === vault.keyId ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function readCheckSummary() {
+    const data = readCheckFile();
+    return data && data.summary ? data.summary : null;
+  }
+
+  function readCheckResult() {
+    const data = readCheckFile();
+    if (!data) return null;
+    if (data.result) return data.result;
+    if (!data.sealed || !vault.metaKey) return null;
+    try {
+      return JSON.parse(vc.unseal(vault.metaKey, data.sealed, aadCheck(vault.keyId)).toString("utf8"));
+    } catch (error) {
+      log("warn", `kept check result unreadable: ${error.message}`);
+      return null;
+    }
+  }
+
+  function saveCheckResult(result) {
+    if (!vault || !result) return;
+    const key = vault.metaKey;
+    if (!key && vault.hasLock) return;
+    result.problems = checkSummary(result).drives.reduce((n, d) => n + d.problems, 0);
+    const data = { v: 1, keyId: vault.keyId, savedAt: Date.now(), summary: checkSummary(result), ...(key ? { sealed: vc.seal(key, Buffer.from(JSON.stringify(result), "utf8"), aadCheck(vault.keyId)) } : { result }) };
+    try {
+      const tmp = `${checkFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data));
+      fs.renameSync(tmp, checkFile);
+    } catch (error) {
+      log("warn", `could not keep the check result: ${error.message}`);
+    }
+    broadcast().catch(() => {});
+  }
+
+  /** "Giữ như hiện tại" from the last result: those videos are not reported again. */
+  function carryKept(result) {
+    const prev = readCheckResult();
+    const kept = new Set((prev && prev.keptIds) || []);
+    if (!result || !kept.size) return result;
+    result.keptIds = [...kept];
+    for (const d of result.drives || []) for (const p of d.partial || []) if (kept.has(p.id)) p.kept = true;
+    return result;
+  }
+
+  /** A problem of the last result handled from the dialog (kept as it is, deleted, cleaned). */
+  function markCheck(fn) {
+    const result = readCheckResult();
+    if (!result) return null;
+    fn(result);
+    saveCheckResult(result);
+    return result;
+  }
+
+  // ---- Ổ sắp hỏng (bảng J / M): Windows disk health at start and every 6 h --------------------------------
+  const health = new Map(); // "E:" -> { status, raw, model, size, at }
+  let healthTimer = null;
+  let healthNextAt = 0;
+  let healthBusy = false;
+  const letterOfDir = (dir) => String(path.parse(path.resolve(String(dir || ""))).root || "").slice(0, 2).toUpperCase();
+
+  function healthOf(dir) {
+    if (settings().vaultDiskHealth === false) return null;
+    const h = health.get(letterOfDir(dir));
+    return h ? { ...h, next: healthNextAt || 0 } : null;
+  }
+
+  /** vault-set's isFailing hook: such a drive takes no new videos. */
+  function failingDir(dir) {
+    const h = healthOf(dir);
+    return Boolean(h && diskHealth.isFailingStatus(h.status));
+  }
+
+  function scheduleHealth(delayMs) {
+    clearTimeout(healthTimer);
+    healthTimer = setTimeout(checkHealthNow, Math.max(0, delayMs));
+    if (healthTimer.unref) healthTimer.unref();
+  }
+
+  async function checkHealthNow() {
+    clearTimeout(healthTimer);
+    healthTimer = null;
+    if (quitting) return;
+    if (settings().vaultDiskHealth === false || !vault || status !== "ready") {
+      const had = health.size > 0;
+      health.clear();
+      healthNextAt = 0;
+      if (had) await broadcast().catch(() => {});
+      return;
+    }
+    if (healthBusy) return;
+    healthBusy = true;
+    try {
+      const letters = vault.present().map((e) => letterOfDir(e.dir));
+      const answer = await diskHealth.queryHealth(letters);
+      for (const l of letters) {
+        if (answer.has(l)) health.set(l, answer.get(l));
+      }
+      healthNextAt = Date.now() + diskHealth.HEALTH_EVERY_MS;
+      for (const [l, h] of health) if (diskHealth.isFailingStatus(h.status)) log("warn", `Windows says disk ${l} is ${h.raw}`);
+      statsCache = null;
+      await broadcast();
+    } catch (error) {
+      log("warn", `disk health check failed: ${error.message}`);
+    } finally {
+      healthBusy = false;
+      scheduleHealth(diskHealth.HEALTH_EVERY_MS);
+    }
+  }
+
+
+  // ---- Ổ không thấy (bảng M): each drive's list as last seen, and drives that come and go ------------------
+  // <userData>/vault-lists.json: { v, keyId, members: [{ id, at, count, bytes, sealed }] }. The list of one
+  // drive is sealed with the Kho's meta key (AAD per drive): titles and folders stay unreadable without it. A
+  // Kho without a PIN has no meta key (its titles sit readable on the drives too): its lists are kept as they are.
+  const listsFile = path.join(ctx.userDataDir || ".", "vault-lists.json");
+  const aadList = (keyId, memberId) => `visubly-vault:${keyId}:list:${memberId}`;
+  let listsTimer = null;
+  let drivesTimer = null;
+  let drivesBusy = false;
+  const DRIVES_EVERY_MS = Number(ctx.drivesEveryMs) || 4000;
+
+  function loadKnownLists() {
+    if (!vault || !vault.isVaultSet || vault.entries.length < 2) return;
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(listsFile, "utf8"));
+    } catch {}
+    if (!data || data.keyId !== vault.keyId || !Array.isArray(data.members)) return;
+    const list = data.members.map((m) => {
+      let items = null;
+      if (m && Array.isArray(m.items) && !vault.hasLock) items = m.items;
+      else if (vault.metaKey && m && m.sealed) {
+        try {
+          items = JSON.parse(vc.unseal(vault.metaKey, m.sealed, aadList(vault.keyId, m.id)).toString("utf8"));
+        } catch (error) {
+          log("warn", `kept list of a drive unreadable: ${error.message}`);
+        }
+      }
+      return { ...m, items };
+    });
+    vault.loadKnown(list);
+    statsCache = null;
+  }
+
+  function saveKnownListsSoon() {
+    if (listsTimer || !vault || !vault.isVaultSet || !vault.knownDirty) return;
+    listsTimer = setTimeout(saveKnownLists, 1500);
+    if (listsTimer.unref) listsTimer.unref();
+  }
+
+  function saveKnownLists() {
+    clearTimeout(listsTimer);
+    listsTimer = null;
+    if (!vault || !vault.isVaultSet) return;
+    const key = vault.metaKey;
+    if (!key && vault.hasLock) return; // locked: written again after the unlock
+    try {
+      const members = vault.knownLists().map((k) => ({
+        id: k.id, at: k.at, count: k.count, bytes: k.bytes,
+        ...(key ? { sealed: vc.seal(key, Buffer.from(JSON.stringify(k.items), "utf8"), aadList(vault.keyId, k.id)) } : { items: k.items })
+      }));
+      const tmp = `${listsFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, keyId: vault.keyId, savedAt: Date.now(), members }));
+      fs.renameSync(tmp, listsFile);
+      vault.knownDirty = false;
+    } catch (error) {
+      log("warn", `could not keep the drive lists: ${error.message}`);
+    }
+  }
+
+  /** A drive unplugged or plugged back while the app runs: its videos fade or come back, no restart. */
+  function watchDrives() {
+    clearInterval(drivesTimer);
+    drivesTimer = null;
+    if (!vault || !vault.isVaultSet || vault.entries.length < 2) return;
+    drivesTimer = setInterval(checkDrives, DRIVES_EVERY_MS);
+    if (drivesTimer.unref) drivesTimer.unref();
+  }
+
+  async function checkDrives() {
+    if (drivesBusy || quitting || !vault || status !== "ready" || !vault.refreshPresence) return;
+    drivesBusy = true;
+    try {
+      const { back, gone } = await vault.refreshPresence();
+      if (!back.length && !gone.length) return;
+      for (const id of back) {
+        const e = vault.entries.find((x) => x.id === id);
+        if (e) hideVaultFolder(e.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+      }
+      log("info", `vault drives: ${back.length} back, ${gone.length} away`);
+      if (back.length) scheduleHealth(1000);
+      statsCache = null;
+      await broadcast();
+    } catch (error) {
+      log("warn", `drive check failed: ${error.message}`);
+    } finally {
+      drivesBusy = false;
+    }
+  }
+
   // ---- "Đã nhớ hàng đợi" (bảng L): the queue across a restart ---------------------------------------------
   // <userData>/vault-queue.json: { v, keyId, savedAt, jobs } or, for a Kho with a lock, { v, keyId, savedAt, sealed }
   // (titles, folder names and paths stay unreadable without the PIN; the queue then waits for the unlock).
@@ -1318,6 +1589,31 @@ function setupVault(ctx) {
   let restoredFor = ""; // keyId whose kept queue was looked at
   let restoredInfo = null; // the banner: { at, count, restarted: [names], waited }
   let waitedForPin = false; // the Kho opened locked: the kept queue waited for the PIN
+  let haltedMoves = null; // [{ name, to, toLetter, moved, total, items: [{ id, title }], cleanedBytes }] (bảng O "Mở lại app")
+
+  /** A move between drives ended: "…rồi gỡ" drops the old drive from the Kho once it holds no video. */
+  function afterMoveDrive(job) {
+    statsCache = null;
+    const drop = job.options && job.options.removeAfter;
+    if (!drop || job.failedCount) return;
+    setTimeout(async () => {
+      try {
+        if (!vault || status !== "ready" || !vault.hasMember(drop)) return;
+        const st = await vault.stats();
+        const m = st.members.find((x) => x.id === drop);
+        if (!m || m.count > 0) return;
+        await vault.removeMember(drop, { forget: false });
+        await rememberMembers(vault);
+        vault.knownDirty = true;
+        saveKnownListsSoon();
+        watchDrives();
+        log("info", `drive removed from the vault after its videos moved: ${drop}`);
+      } catch (error) {
+        log("warn", `could not remove the drive after the move: ${error.message}`);
+      }
+      await broadcast().catch(() => {});
+    }, 800);
+  }
   const aadQueue = (keyId) => `visubly-vault:${keyId}:queue`;
 
   // live: the job ids (random, nothing readable) still to do. With the keys gone (Kho locked) the sealed list
@@ -1398,11 +1694,28 @@ function setupVault(ctx) {
     // Half-written exports of a job that was running: decrypted bytes, deleted before it starts again.
     for (const d of list) if (d && d.interrupted && Array.isArray(d.partPaths)) for (const p of d.partPaths) if (typeof p === "string" && /\.part$/.test(p)) fs.rmSync(p, { force: true });
     const ids = jobs.restore(list);
-    if (!ids.length) return;
+    // A move between drives cut off by the quit: asked again ("Chuyển tiếp"), never resumed on its own (bảng O).
+    const moves = list
+      .filter((d) => d && d.type === "move-drive" && Array.isArray(d.items) && d.items.length && d.options && vault.hasMember(d.options.to))
+      .map((d) => ({
+        name: String(d.name || ""),
+        to: d.options.to,
+        toLetter: vault.letterOf(d.options.to) || d.options.toLetter || "",
+        moved: Number(d.moved) || 0,
+        total: Number(d.total) || d.items.length,
+        items: d.items.filter((it) => it && store.ITEM_ID_RE.test(String(it.id)) && vault.memberIdOfItem(it.id) && vault.memberIdOfItem(it.id) !== d.options.to).map((it) => ({ id: it.id, title: String(it.title || "") })),
+        cleanedBytes: (vault.lastCleanup && vault.lastCleanup.movedBytes) || 0
+      }))
+      .filter((m) => m.items.length);
+    if (moves.length) haltedMoves = moves;
+    if (!ids.length) {
+      if (moves.length) broadcast().catch(() => {});
+      return;
+    }
     restoredInfo = {
       at: Number(data.savedAt) || 0,
       count: ids.length,
-      restarted: list.filter((d) => d && d.interrupted).map((d) => String(d.name || "")).filter(Boolean).slice(0, 5),
+      restarted: list.filter((d) => d && d.interrupted && d.type !== "move-drive").map((d) => String(d.name || "")).filter(Boolean).slice(0, 5),
       waited: Boolean(data.sealed && waitedForPin)
     };
     log("info", `vault queue restored: ${ids.length} job(s)`);
@@ -1681,6 +1994,8 @@ function setupVault(ctx) {
     await rememberMembers(v);
     statsCache = null;
     log("info", `vault drive ${member.created ? "added" : "attached again"}: ${path.parse(member.dir).root}`);
+    watchDrives();
+    scheduleHealth(500);
     await broadcast();
     return { member };
   });
@@ -1690,6 +2005,9 @@ function setupVault(ctx) {
     const removed = await v.removeMember(String(id || ""), { forget: Boolean(forget) });
     await rememberMembers(v);
     statsCache = null;
+    v.knownDirty = true;
+    saveKnownListsSoon();
+    watchDrives();
     await broadcast();
     return { removed };
   });
@@ -1732,8 +2050,90 @@ function setupVault(ctx) {
     if (typeof prefs.preview === "boolean") partial.vaultPreview = prefs.preview;
     if (Number(prefs.previewSec) >= 5 && Number(prefs.previewSec) <= 60) partial.vaultPreviewSec = Math.round(Number(prefs.previewSec));
     if (prefs.parallel === 1 || prefs.parallel === 2 || prefs.parallel === null) partial.vaultParallel = prefs.parallel;
+    if (typeof prefs.diskHealth === "boolean") partial.vaultDiskHealth = prefs.diskHealth;
     await ctx.saveSettings(partial);
+    if ("vaultDiskHealth" in partial) scheduleHealth(0);
     if ("vaultParallel" in partial) jobs._pump(); // a second slot may start a waiting import right away
+    await broadcast();
+  });
+
+  // "Kiểm tra Kho" (bảng N): start it, read the last result, act on a problem.
+  handle("vault:checkStart", async () => {
+    requireOpen();
+    const jobIds = jobs.enqueueCheck();
+    return { jobIds };
+  });
+  handle("vault:checkResult", async () => {
+    requireOpen();
+    return { result: readCheckResult() };
+  });
+  handle("vault:checkMark", async ({ id = "", how = "" } = {}) => {
+    requireOpen();
+    const itemId = String(id || "");
+    if (!store.ITEM_ID_RE.test(itemId) || !["kept", "deleted", "removed"].includes(how)) return { result: null };
+    const result = markCheck((r) => {
+      for (const d of r.drives || []) {
+        for (const p of [...(d.partial || []), ...(d.missing || [])]) {
+          if (p.id !== itemId) continue;
+          if (how === "kept") p.kept = true;
+          else p.done = how;
+        }
+      }
+      // "Giữ như hiện tại": not reported again by the next check
+      if (how === "kept") r.keptIds = [...new Set([...(r.keptIds || []), itemId])];
+    });
+    return { result };
+  });
+  // "Thay bằng bản gốc" / "Tìm file…": the person points at the original; the job checks it is the one.
+  handle("vault:checkRepair", async ({ id = "" } = {}) => {
+    const v = requireOpen();
+    const itemId = String(id || "");
+    const meta = await v.readMeta(itemId).catch(() => null);
+    if (!meta) return { jobIds: [] };
+    const w = ctx.getMainWindow();
+    const r = await dialog.showOpenDialog(w, { title: "Chọn bản gốc của video", properties: ["openFile"], filters: [{ name: "Video", extensions: ["mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "flv", "wmv"] }, { name: "Mọi file", extensions: ["*"] }] });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { jobIds: [] };
+    const jobIds = jobs.enqueueRepair({ id: itemId, file: r.filePaths[0], title: meta.title });
+    return { jobIds, file: r.filePaths[0] };
+  });
+  handle("vault:checkClean", async ({ memberId = "" } = {}) => {
+    const v = requireOpen();
+    let freed = 0;
+    const result = readCheckResult();
+    const d = result && (result.drives || []).find((x) => x.id === String(memberId || ""));
+    const e = d && v.entries ? v.entries.find((x) => x.id === d.id && x.vault) : null;
+    if (!d || !e || !d.orphans || !d.orphans.count) return { freed: 0, result };
+    for (const name of d.orphans.names || []) {
+      if (!store.ITEM_ID_RE.test(name)) continue;
+      const dir = path.join(e.vault.itemsDir(), name);
+      // still without its meta file (never a video that came back meanwhile)
+      if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, "meta.vsm")) || fs.existsSync(path.join(dir, "meta.json"))) continue;
+      freed += await dirBytes(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    d.orphans = { count: 0, bytes: 0, names: [], cleaned: freed };
+    saveCheckResult(result);
+    statsCache = null;
+    log("info", `check: cleaned ${freed} bytes of leftovers`);
+    return { freed, result };
+  });
+  handle("vault:checkSaveReport", async ({ text = "" } = {}) => {
+    requireOpen();
+    const w = ctx.getMainWindow();
+    const day = new Date().toISOString().slice(0, 10);
+    const r = await dialog.showSaveDialog(w, { title: "Lưu báo cáo Kiểm tra Kho", defaultPath: `Kiem-tra-Kho-${day}.txt`, filters: [{ name: "Văn bản", extensions: ["txt"] }] });
+    if (r.canceled || !r.filePath) return { saved: false };
+    fs.writeFileSync(r.filePath, `\ufeff${String(text).slice(0, 2 * 1024 * 1024)}`, "utf8");
+    return { saved: true };
+  });
+
+  // "Nhắc lại sau 1 ngày / 1 giờ" on the failing-drive banner (bảng M).
+  handle("vault:snoozeHealth", async ({ id = "", hours = 24 } = {}) => {
+    const memberId = String(id || "");
+    if (!/^[0-9a-f]{32}$/.test(memberId)) return;
+    const h = Math.min(24 * 7, Math.max(1, Number(hours) || 24));
+    const snooze = { ...sanitizeSnooze(settings().vaultHealthSnooze, {}), [memberId]: Date.now() + h * 3600 * 1000 };
+    await ctx.saveSettings({ vaultHealthSnooze: snooze });
     await broadcast();
   });
 
@@ -1818,18 +2218,41 @@ function setupVault(ctx) {
     const v = requireOpen();
     session.touch();
     const k = encodeURIComponent(mediaKey);
-    const items = (await v.listItems()).map((item) => ({
+    const listed = await v.listItems();
+    const items = listed.map((item) => ({
       ...item,
       mediaUrl: `${SCHEME}://media/${item.id}?k=${k}`,
       thumbUrl: item.hasThumb ? `${SCHEME}://thumb/${item.id}?k=${k}${item.thumbAt ? `&v=${item.thumbAt}` : ""}` : null,
       previewUrl: item.previewSec ? `${SCHEME}://preview/${item.id}?k=${k}&v=${item.previewAt || 0}` : null
     }));
+    // Videos of a drive that is not here: listed faded (bảng M), nothing to play.
+    if (v.absentItems) for (const item of v.absentItems(listed)) items.push({ ...item, mediaUrl: null, thumbUrl: null, previewUrl: null });
+    if (v.knownDirty) saveKnownListsSoon();
     return { items, mediaKey, folders: publicFolders(await v.readFolders(), items) };
   });
   handle("vault:downloadDrive", async ({ replace = null, group = "", need = 0, pick = "" } = {}) => {
     if (!vault || status !== "ready" || !vault.isVaultSet || vault.entries.length < 2) return { several: false };
     const safeReplace = replace && typeof replace === "object" && ["vault", "download"].includes(replace.kind) ? { kind: replace.kind, id: String(replace.id || "") } : null;
     return planDownloadDrive({ replace: safeReplace, group: String(group || "").slice(0, 200), need: Number(need) || 0, pick: String(pick || "") });
+  });
+  // "Chuyển sang ổ khác" (bảng O): ids to the Kho on drive to, one by one (copy, read back, then delete the old copy).
+  handle("vault:moveToDrive", async ({ ids = [], to = "", name = "", detail = "", removeAfter = "" } = {}) => {
+    const v = requireOpen();
+    let list = (Array.isArray(ids) ? ids : []).map(String);
+    // "Chuyển hết sang ổ khác rồi gỡ": every video of drive removeAfter.
+    if (!list.length && removeAfter) list = (await v.listItems()).filter((it) => it.memberId === String(removeAfter)).map((it) => it.id);
+    const titles = {};
+    try {
+      for (const it of await v.listItems()) if (list.includes(it.id)) titles[it.id] = it.title;
+    } catch {}
+    const jobIds = jobs.enqueueMoveDrive({ ids: list, to: String(to), name, detail, titles, removeAfter: String(removeAfter || "") });
+    haltedMoves = null;
+    return { jobIds };
+  });
+  handle("vault:dismissHaltedMoves", async () => {
+    haltedMoves = null;
+    await broadcast();
+    return {};
   });
   handle("vault:dismissRestored", async () => {
     restoredInfo = null;
@@ -1913,6 +2336,8 @@ function setupVault(ctx) {
   handle("vault:deleteItems", async ({ ids = [] }) => {
     const v = requireOpen();
     const busy = new Set(jobs.list().filter((j) => j.type === "export" && ["queued", "running", "paused", "waiting-unlock"].includes(j.status)).map((j) => j.itemId));
+    // A video being copied to another drive is deleted after its move (or once the move is stopped).
+    for (const j of jobs.list()) if (j.type === "move-drive" && j.status === "running") for (const it of j.items) if (["copy", "verify", "delete"].includes(it.st)) busy.add(it.id);
     let deleted = 0;
     for (const id of ids) {
       if (busy.has(id)) continue;
@@ -2104,7 +2529,16 @@ function setupVault(ctx) {
     closeInfo() {
       if (!jobs.isActive()) return null;
       const summary = jobs.summary();
-      return { kind: "vault", name: "Chuyển video vào Kho riêng", count: summary.active, percent: Math.floor(summary.percent || 0), etaSec: summary.etaSec };
+      // A move between drives running: the dialog says what is where if the app quits now (bảng O2).
+      const mv = jobs.jobs.find((j) => j.type === "move-drive" && ["running", "queued", "paused"].includes(j.status));
+      const letter = (id) => (vault && vault.letterOf ? vault.letterOf(id) : "") || "";
+      const move = mv ? {
+        to: letter(mv.options.to) || mv.options.toLetter || "",
+        from: [...new Set((mv.items || []).filter((it) => it.st !== "done").map((it) => letter(it.from)).filter(Boolean))].join(", "),
+        moved: mv.doneCount || 0,
+        total: mv.count || 0
+      } : null;
+      return { kind: "vault", name: "Chuyển video vào Kho riêng", count: summary.active, percent: Math.floor(summary.percent || 0), etaSec: summary.etaSec, move };
     },
     stopForQuit: () => {
       saveQueueNow();
@@ -2123,6 +2557,9 @@ function setupVault(ctx) {
     isBusy: () => jobs.isActive(),
     shutdown() {
       if (!quitting) saveQueueNow();
+      clearInterval(drivesTimer);
+      clearTimeout(healthTimer);
+      if (listsTimer) saveKnownLists();
       quitting = true;
       monitor.stop();
       jobs.stopAll(0).catch(() => {});

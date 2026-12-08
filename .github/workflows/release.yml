@@ -51,6 +51,7 @@ jobs:
           node scripts/test-seek-preview.js
           node scripts/test-extension-streams.mjs
           node scripts/test-extension-page-image.mjs
+          node scripts/test-extension-page-qualities.mjs
           node scripts/test-lan-address.js
           node scripts/test-remote-pairing.js
           node scripts/test-lan-https.js

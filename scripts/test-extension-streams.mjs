@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   upsertStream, buildGroups, isShortGroup, isRenditionChild, pickBestGroup, describeGroups,
   markPlaybackStart, formatDuration, formatApproxSize, streamKey, SHORT_MP4_BYTES,
-  noteSegment, findPlayingGroup, isSegmentLike,
+  noteSegment, findPlayingGroup, isSegmentLike, classifyUrl, splitGroups, mainVideoFrame, isSideGroup,
   looksEncryptedText, isImageDisguisedMedia, canRecordHost, ENCRYPTED_TEXT_RE,
 } from '../browser-extension/chrome/lib/streams.js';
 
@@ -240,6 +240,133 @@ const masterProbe = (base, durationSec = 2472, extra = {}) => ({
   assert.equal(describeGroups(buildGroups(list), { navId: 2 }).previous.length, 0);
   assert.equal(describeGroups(groups).previous.length, 0, 'no navId: everything is current (old callers)');
   ok('page sessions split current and previous videos');
+}
+
+// 11. file links ending with a slash (KVS: /get_file/…/123_720p.mp4/) are files, not fMP4 segments
+{
+  const u = 'https://tube.example/get_file/47/0123456789abcdef0123456789abcdef/629000/629477/629477_720p.mp4/?v-acctoken=x';
+  assert.equal(classifyUrl(u), 'mp4');
+  assert.equal(isSegmentLike(new URL(u).pathname, 'video/mp4'), false, 'a .mp4/ file answered directly');
+  assert.equal(isSegmentLike('/v/a/part/', 'video/mp4'), true, 'extension-less fragment with a slash is still one');
+  assert.equal(isSegmentLike('/v/a/seg_001.ts/'), true);
+  assert.equal(classifyUrl('https://x.example/a/index.m3u8/'), 'hls');
+  ok('file links ending with a slash');
+}
+
+// KVS-like page: one file video in 5 qualities (only the played ones are on the network), live cam ads in iframes.
+const KVS = 'https://tube.example/get_file/47';
+const kvsUrl = (hash, file) => `${KVS}/${hash}/629000/629477/${file}/?v-acctoken=t${hash.slice(0, 3)}`;
+const kvsSet = {
+  variants: [
+    { url: kvsUrl('a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', '629477_360p.mp4'), height: 360, label: '360p' },
+    { url: kvsUrl('b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2', '629477.mp4'), height: 480, label: '480p' },
+    { url: kvsUrl('c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3', '629477_720p.mp4'), height: 720, label: '720p' },
+    { url: kvsUrl('d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4', '629477_1080p.mp4'), height: 1080, label: '1080p' },
+    { url: kvsUrl('e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5', '629477_1440p.mp4'), height: 1440, label: '1440p' },
+  ],
+};
+const CAM_A = 'https://edge-hls.camcdn.example/hls/256309875/256309875_480p.m3u8';
+const CAM_A_MIRROR = 'https://media-hls.camcdn.example/hls/256309875/256309875_480p.m3u8';
+const CAM_B = 'https://edge-hls.camcdn.example/hls/216734063/216734063_480p.m3u8';
+const liveProbe = { ok: true, kind: 'master', durationSec: 0, isLive: true, isShort: false, renditions: [], variants: [{ url: CAM_B.replace('_480p', '_240p'), height: 240 }] };
+const frameVideos = { 0: { area: 1060 * 596, playing: true }, 7: { area: 300 * 250, playing: true }, 9: { area: 300 * 250, playing: true } };
+
+// 12. the qualities the page's player offers turn the file video into one card with quality buttons
+{
+  const list = [];
+  add(list, kvsSet.variants[2].url, 'mp4', { sizeHint: 60e6, frameId: 0 }); // 720p loaded by default
+  add(list, kvsSet.variants[3].url, 'mp4', { sizeHint: 118e6, frameId: 0 }); // the user switched to 1080p
+  assert.equal(buildGroups(list).length, 2, 'without the page settings: two unrelated files');
+  const groups = buildGroups(list, {}, { qualitySets: [kvsSet] });
+  assert.equal(groups.length, 1, 'qualities of one video merge');
+  assert.equal(groups[0].members.length, 2);
+  assert.equal(groups[0].qualities.length, 5);
+  assert.equal(isShortGroup(buildGroups([list[0]].map((s) => ({ ...s, sizeHint: 3e6 })), {}, { qualitySets: [kvsSet] })[0]), false, 'a small file the player offers in several qualities is no preview');
+  const playback = { playing: true, duration: 264, src: `${kvsSet.variants[3].url}&rnd=1796709756` };
+  const playing = findPlayingGroup(groups, playback);
+  assert.equal(playing && playing.id, groups[0].id, 'the <video> src (any quality, any query) finds the card');
+  const view = describeGroups(groups, { pageTitle: 'Clip', playingId: playing.id, playingDuration: 264 });
+  assert.equal(view.groups.length, 1);
+  assert.equal(view.groups[0].title, 'Clip');
+  assert.deepEqual(view.groups[0].variants.map((v) => v.label), ['1440p', '1080p', '720p', '480p', '360p']);
+  assert.deepEqual(view.groups[0].variants.map((v) => v.size), ['', '~113 MB', '~57 MB', '', ''], 'sizes of the qualities already loaded');
+  assert.equal(view.groups[0].duration, '4:24', "the page video's duration");
+  assert.equal(view.groups[0].size, '', 'no single size for a card with qualities');
+  // A set that names none of the files seen changes nothing; HLS is never matched.
+  const other = { variants: [{ url: 'https://tube.example/get_file/1/x/1/1/1_720p.mp4/', height: 720 }, { url: 'https://tube.example/get_file/1/y/1/1/1_1080p.mp4/', height: 1080 }] };
+  assert.equal(buildGroups(list, {}, { qualitySets: [other] }).length, 2);
+  assert.equal(buildGroups(list, {}, { qualitySets: [{ variants: [kvsSet.variants[2]] }] }).length, 2, 'a one-quality set is ignored');
+  ok('file video: the page player qualities make one card');
+}
+
+// 13. live cam ads in small iframes go to "Luồng phụ"; mirrors of one stream are one; the badge counts the video
+{
+  const list = [];
+  add(list, CAM_A, 'hls', { frameId: 7 });
+  add(list, CAM_A_MIRROR, 'hls', { frameId: 7 });
+  add(list, CAM_B, 'hls', { frameId: 9 });
+  add(list, kvsSet.variants[2].url, 'mp4', { sizeHint: 60e6, frameId: 0 });
+  const probes = { [streamKey(CAM_B)]: liveProbe };
+  const groups = buildGroups(list, probes, { qualitySets: [kvsSet] });
+  assert.equal(groups.length, 3, 'the cam stream on two hosts is one group');
+  assert.equal(mainVideoFrame(frameVideos).id, 0);
+  const playback = { playing: true, duration: 264, src: kvsSet.variants[2].url };
+  const playing = findPlayingGroup(groups, playback, Date.now(), frameVideos);
+  assert.equal(playing.type, 'mp4');
+  const parts = splitGroups(groups, { playingId: playing.id, frameVideos });
+  assert.equal(parts.normal.length, 1, 'the badge counts one video');
+  assert.equal(parts.normal[0].id, playing.id);
+  assert.equal(parts.side.length, 2, 'unprobed cam in a small frame and the probed live one');
+  const view = describeGroups(groups, { playingId: playing.id, frameVideos });
+  assert.deepEqual(view.side.map((g) => g.title), ['Luồng phụ 1', 'Luồng phụ 2']);
+  assert.equal(view.groups[0].variants.length, 5);
+  // Without frame sizes (older content script): nothing is moved aside.
+  assert.equal(splitGroups(groups, { playingId: playing.id }).side.length, 0);
+  // A live stream of the main video's frame is the page's own: never aside.
+  assert.equal(isSideGroup({ id: 'x', frames: [0], probe: liveProbe }, { frameVideos }), false);
+  // A live stream from a frame without a video report is aside only once the app says it is live.
+  assert.equal(isSideGroup({ id: 'x', frames: [12] }, { frameVideos }), false);
+  assert.equal(isSideGroup({ id: 'x', frames: [12], probe: liveProbe }, { frameVideos }), true);
+  assert.equal(isSideGroup({ id: 'x', frames: [-1], probe: liveProbe }, { frameVideos }), false, 'unknown frame (service worker)');
+  // A big embedded player in an iframe is the main video, the page frame's banner is the side one.
+  const embed = { 0: { area: 300 * 250 }, 4: { area: 1280 * 720 } };
+  assert.equal(mainVideoFrame(embed).id, 4);
+  assert.equal(isSideGroup({ id: 'x', frames: [4] }, { frameVideos: embed }), false);
+  assert.equal(isSideGroup({ id: 'x', frames: [0] }, { frameVideos: embed }), true);
+  // Only banner-sized videos reported (the real player is in a frame the content script cannot see): judge nothing.
+  const banners = { 7: { area: 300 * 250, playing: true }, 9: { area: 300 * 250 } };
+  assert.equal(mainVideoFrame(banners), null);
+  assert.equal(isSideGroup({ id: 'x', frames: [12], probe: liveProbe }, { frameVideos: banners }), false);
+  ok('cam ads in iframes go aside, mirrors merge, the video stays');
+}
+
+// 14. only ad-like streams on the page: they stay listed; the playing one is never aside
+{
+  const list = [];
+  add(list, CAM_A, 'hls', { frameId: 7 });
+  add(list, CAM_B, 'hls', { frameId: 9 });
+  const groups = buildGroups(list, { [streamKey(CAM_B)]: liveProbe });
+  const parts = splitGroups(groups, { frameVideos });
+  assert.equal(parts.normal.length, 2, 'never hide the only videos there are');
+  assert.equal(parts.side.length, 0);
+  const g = groups.find((x) => x.root.url === CAM_B);
+  assert.equal(isSideGroup(g, { playingId: g.id, frameVideos }), false);
+  ok('only side streams: still listed');
+}
+
+// 15. "Đang phát": live segments of an ad iframe do not beat the main video's frame
+{
+  const list = [];
+  add(list, 'https://cdn.example.com/v/main/index.m3u8', 'hls', { frameId: 0 });
+  add(list, CAM_B, 'hls', { frameId: 9 });
+  const now = clock + 5000;
+  noteSegment(list, 'https://cdn.example.com/v/main/seg_1.ts', now - 8000);
+  noteSegment(list, CAM_B.replace('216734063_480p.m3u8', 'seg_99.ts'), now - 500);
+  const groups = buildGroups(list);
+  assert.equal(findPlayingGroup(groups, { playing: true, at: now }, now).root.url, CAM_B, 'old behaviour without frame info');
+  assert.equal(findPlayingGroup(groups, { playing: true, at: now }, now, frameVideos).root.url, 'https://cdn.example.com/v/main/index.m3u8');
+  assert.equal(pickBestGroup(groups, {}, now + 60000, frameVideos).root.url, 'https://cdn.example.com/v/main/index.m3u8', 'pill never picks the ad stream');
+  ok('playing video comes from the main video frame');
 }
 
 // 7. formatting

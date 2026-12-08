@@ -1,10 +1,11 @@
 import { probe, pair, sendCapture, setToken, probeStream, recordPage } from './app-client.js';
 import {
   MIN_MP4_BYTES, NOISE_EXT, classifyUrl, classifyContentType, upsertStream, markPlaybackStart,
-  buildGroups, isShortGroup, needsProbe, rankGroups, pickBestGroup, describeGroups,
+  buildGroups, needsProbe, pickBestGroup, describeGroups, splitGroups, mainVideoFrame, streamKey,
   isSegmentLike, noteSegment, findPlayingGroup, isImageDisguisedMedia, canRecordHost,
 } from './lib/streams.js';
 import { readPageImage, pickPageImage } from './lib/page-image.js';
+import { readPageQualities, collectQualitySets } from './lib/page-qualities.js';
 
 const OWN_PORTS = new Set(['47653', '47654', '47655', '47656']);
 const BADGE_COLOR = '#FF8B6E';
@@ -41,7 +42,8 @@ function readTab(tabs, tabId) {
   return {
     streams: Array.isArray(t.streams) ? t.streams : [],
     probes: t.probes && typeof t.probes === 'object' ? t.probes : {},
-    playback: t.playback || { playing: false },
+    playback: t.playback || { playing: false }, // the main video's state (biggest video of all frames)
+    frames: t.frames && typeof t.frames === 'object' ? t.frames : {}, // frameId -> that frame's biggest video
     navId: Number(t.navId) || 1, // page session: bumped when the site changes URL without reloading
   };
 }
@@ -50,9 +52,17 @@ function tabState(tabs, tabId) {
   tabs[tabId] = t;
   return t;
 }
-// Groups of the current page session (older ones only show under "Đã thấy trước đó").
-const currentGroups = (groups, t) => { const c = groups.filter((g) => (g.navId || 1) >= t.navId); return c.length ? c : groups; };
-const normalCount = (t) => buildGroups(t.streams, t.probes).filter((g) => !isShortGroup(g) && (g.navId || 1) >= t.navId).length;
+// Everything the popup, the badge and the pill derive from a tab: groups (merged with the qualities the page's
+// player offers, when read), those of the current page session, the playing one and the popup's sections.
+function tabView(t, tabId) {
+  const groups = buildGroups(t.streams, t.probes, { qualitySets: cachedQualitySets(tabId) });
+  const current = groups.filter((g) => (g.navId || 1) >= t.navId);
+  const playing = findPlayingGroup(current, t.playback, Date.now(), t.frames);
+  const parts = splitGroups(groups, { navId: t.navId, playingId: playing ? playing.id : '', frameVideos: t.frames });
+  return { groups, current, playing, parts };
+}
+// The badge counts the videos of the current page, not previews nor ad streams.
+const normalCount = (t, tabId) => tabView(t, tabId).parts.normal.length;
 
 // ---------- detection ----------
 function isOwn(d) {
@@ -112,7 +122,7 @@ async function maybeOfferRecord(tabId) {
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch { return; }
   if (!canRecordHost(originOf(tab.url || '').replace(/^https?:\/\//, ''))) return;
-  if (normalCount(readTab(await load(), tabId))) return;
+  if (normalCount(readTab(await load(), tabId), tabId)) return;
   g.offered = true;
   chrome.tabs.sendMessage(tabId, { type: 'recordOffer', on: true }).catch(() => {});
 }
@@ -136,17 +146,79 @@ function notifyPopup(tabId) {
 async function addStream(tabId, entry) {
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch { return; }
+  let isNew = false;
   const count = await withState((tabs) => {
     const t = tabState(tabs, tabId);
+    const before = t.streams.length;
     upsertStream(t.streams, entry, {
       pageUrl: (tab && (tab.url || tab.pendingUrl)) || '', pageTitle: (tab && tab.title) || '',
       playing: !!t.playback.playing, navId: t.navId,
     });
-    return normalCount(t);
+    isNew = t.streams.length > before;
+    return normalCount(t, tabId);
   });
   updateBadge(tabId, count);
   notifyPopup(tabId);
+  // A new file video: read which qualities the page's player offers (merges the qualities it already loaded).
+  if (isNew && entry.type === 'mp4') scheduleQualityRead(tabId);
 }
+
+// ---------- qualities the page's player offers for a file video (lib/page-qualities.js) ----------
+// Read on demand (popup, pill, a new file video) and kept briefly in memory per tab.
+const QUALITY_CACHE_MS = 10000;
+const QUALITY_READ_TIMEOUT_MS = 1200;
+const qualityCache = new Map(); // tabId -> { at, sets }
+const qualityReads = new Map(); // tabId -> Promise<sets | null>
+const cachedQualitySets = (tabId) => (qualityCache.get(tabId) || {}).sets || [];
+
+async function readQualitySets(tabId, maxAgeMs = QUALITY_CACHE_MS) {
+  const cached = qualityCache.get(tabId);
+  if (cached && Date.now() - cached.at < maxAgeMs) return cached.sets;
+  if (!qualityReads.has(tabId)) {
+    const read = chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: readPageQualities })
+      .then((results) => collectQualitySets(results.map((r) => r && r.result)))
+      .catch(() => null);
+    qualityReads.set(tabId, read);
+    read.then((sets) => {
+      qualityReads.delete(tabId);
+      if (sets) qualityCache.set(tabId, { at: Date.now(), sets });
+    });
+  }
+  // Never hold the popup or a download up: a slow or frozen frame means the last answer (or none).
+  const sets = await Promise.race([qualityReads.get(tabId), new Promise((resolve) => setTimeout(() => resolve(null), QUALITY_READ_TIMEOUT_MS))]);
+  return sets || cachedQualitySets(tabId);
+}
+
+const qualityTimers = new Map();
+function scheduleQualityRead(tabId) {
+  if (qualityTimers.has(tabId)) return;
+  qualityTimers.set(tabId, setTimeout(async () => {
+    qualityTimers.delete(tabId);
+    await readQualitySets(tabId, 0);
+    const t = readTab(await load(), tabId);
+    if (!t.streams.length) return;
+    updateBadge(tabId, normalCount(t, tabId));
+    notifyPopup(tabId);
+  }, 1000));
+}
+function forgetQualities(tabId) {
+  qualityCache.delete(tabId);
+  clearTimeout(qualityTimers.get(tabId));
+  qualityTimers.delete(tabId);
+}
+
+// A file link that redirects (site.com/get_file/…/123_720p.mp4/ → cdn/remote_control.php?…) is listed under its first
+// address: the one the page's <video> and player settings use, that names the file, and that hands out a fresh
+// signed address each time. requestId -> { url, headers } of the first request of the chain.
+const redirects = new Map();
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+function pruneRedirects() {
+  if (redirects.size < 200) return;
+  const cut = Date.now() - 60000;
+  for (const [k, v] of redirects) if (v.t < cut) redirects.delete(k);
+}
+// The frame that made a request (0 = the page, -1 = unknown: a service worker's request).
+const frameOf = (raw) => (raw.tabId >= 0 && Number.isInteger(raw.frameId) ? raw.frameId : -1);
 
 chrome.webRequest.onBeforeSendHeaders.addListener((raw) => {
   if (isOwn(raw)) return;
@@ -163,7 +235,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener((raw) => {
   for (const k of Object.keys(h)) if (!h[k]) delete h[k];
   const type = classifyUrl(d.url);
   // Playlists are added immediately; everything else (incl. mp4, needing size) waits for response headers.
-  if (type === 'hls' || type === 'dash') { addStream(d.tabId, { url: d.url, type, headers: h }); return; }
+  if (type === 'hls' || type === 'dash') { addStream(d.tabId, { url: d.url, type, headers: h, frameId: frameOf(raw) }); return; }
   pruneReqHeaders();
   reqHeaders.set(d.requestId, { headers: h, t: Date.now() });
 }, { urls: ['<all_urls>'], types: REQ_TYPES }, ['requestHeaders', 'extraHeaders']);
@@ -174,6 +246,7 @@ chrome.webRequest.onBeforeRequest.addListener((d) => {
   if (d.tabId < 0 || d.frameId !== 0) return;
   pendingSegments.delete(d.tabId);
   diag.delete(d.tabId);
+  forgetQualities(d.tabId);
   withState((tabs) => { delete tabs[d.tabId]; }).then(() => { updateBadge(d.tabId, 0); notifyPopup(d.tabId); });
 }, { urls: ['<all_urls>'], types: ['main_frame'] });
 
@@ -209,18 +282,29 @@ chrome.webRequest.onHeadersReceived.addListener((raw) => {
   const tabId = tabFor(raw);
   if (tabId < 0) return;
   const d = { ...raw, tabId };
-  if (d.statusCode && d.statusCode >= 400) return;
+  if (d.statusCode && d.statusCode >= 400) { redirects.delete(raw.requestId); return; }
+  if (REDIRECT_CODES.has(d.statusCode)) {
+    // Remember where the chain started (with the headers sent there); the final answer decides what it is.
+    if (!redirects.has(raw.requestId)) { pruneRedirects(); redirects.set(raw.requestId, { url: d.url, headers: saved ? saved.headers : {}, t: Date.now() }); }
+    return;
+  }
+  const via = redirects.get(raw.requestId);
+  redirects.delete(raw.requestId);
+  // The chain started at a file link (…/123_720p.mp4/): the answer is that file, whatever its own address looks like.
+  const viaFile = via && classifyUrl(via.url) === 'mp4' ? via : null;
   let pathname = '';
   try { pathname = new URL(d.url).pathname; } catch { return; }
   const contentType = getHeader(d.responseHeaders, 'content-type');
-  if (isSegmentLike(pathname, contentType)) { noteDiag(tabId, (g) => { g.segments += 1; }); queueSegment(d.tabId, d.url); return; }
+  if (!viaFile && isSegmentLike(pathname, contentType)) { noteDiag(tabId, (g) => { g.segments += 1; }); queueSegment(d.tabId, d.url); return; }
   // Add-on signal for the diagnosis only (video pieces served as big images by script requests); never listed.
   if (isImageDisguisedMedia({ requestType: d.type, contentType, size: parseInt(getHeader(d.responseHeaders, 'content-length') || '0', 10) || 0 })) {
     noteDiag(tabId, (g) => { g.imageMedia += 1; const h = originOf(d.url).replace(/^https?:\/\//, ''); if (h && !g.imageHosts.includes(h)) g.imageHosts = [...g.imageHosts, h].slice(-4); });
     maybeOfferRecord(tabId);
   }
-  if (NOISE_EXT.test(pathname)) return;
-  const type = classifyContentType(contentType) || classifyUrl(d.url);
+  if (NOISE_EXT.test(pathname) && !viaFile) return;
+  const ct0 = String(contentType || '').toLowerCase().split(';')[0].trim();
+  let type = classifyContentType(contentType) || classifyUrl(d.url);
+  if (!type && viaFile && (d.type === 'media' || /^(video\/|application\/octet-stream|binary\/)/.test(ct0))) type = 'mp4';
   if (!type) {
     // Media-looking responses we could not classify: listed (host + type only) in the diagnostics.
     const ct = String(contentType || '').toLowerCase().split(';')[0];
@@ -237,7 +321,11 @@ chrome.webRequest.onHeadersReceived.addListener((raw) => {
   const cr = getHeader(d.responseHeaders, 'content-range');
   if (cr) { const m = /\/(\d+)$/.exec(cr); size = m ? parseInt(m[1], 10) : 0; }
   if (type === 'mp4' && size && size < MIN_MP4_BYTES) return;
-  addStream(d.tabId, { url: d.url, type, headers: saved ? saved.headers : {}, sizeHint: type === 'mp4' ? size : 0 });
+  const first = type === 'mp4' && viaFile;
+  addStream(d.tabId, {
+    url: first ? viaFile.url : d.url, type, headers: first ? viaFile.headers : (saved ? saved.headers : {}),
+    sizeHint: type === 'mp4' ? size : 0, frameId: frameOf(raw),
+  });
 }, { urls: ['<all_urls>'], types: REQ_TYPES }, ['responseHeaders']);
 
 // ---------- tab lifecycle ----------
@@ -248,6 +336,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   const u = stripHash(info.url);
   const before = lastUrl.get(tabId);
   lastUrl.set(tabId, u);
+  if (u !== before) forgetQualities(tabId);
   if (info.status === 'loading' && u !== before) {
     withState((tabs) => { delete tabs[tabId]; }).then(() => updateBadge(tabId, 0));
   } else if (before && u !== before) {
@@ -263,6 +352,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   frameDocs.delete(tabId);
+  forgetQualities(tabId);
   lastUrl.delete(tabId);
   diag.delete(tabId);
   withState((tabs) => { delete tabs[tabId]; });
@@ -336,7 +426,7 @@ async function runProbeJob({ tabId, stream, resolve }) {
       const t = tabState(tabs, tabId);
       if (!t.streams.some((s) => s.key === stream.key)) return null;
       t.probes[stream.key] = stored;
-      return normalCount(t);
+      return normalCount(t, tabId);
     });
     if (count !== null) updateBadge(tabId, count);
   }
@@ -349,9 +439,10 @@ function probingKeys(tabId) {
   return new Set([...probing.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)));
 }
 
+// `groups` in the order to read them (the popup's videos first, ad streams last).
 function ensureProbes(tabId, t, groups, limit) {
   let n = 0;
-  for (const g of rankGroups(groups)) {
+  for (const g of groups) {
     if (n >= limit) break;
     if (!needsProbe(g)) continue;
     const prev = t.probes[g.key];
@@ -429,17 +520,24 @@ async function diagnose(tabId) {
 // ---------- messaging ----------
 async function getState(tabId) {
   const tabs = await load();
-  const t = readTab(tabs, tabId);
+  let t = readTab(tabs, tabId);
   const st = await probe();
-  const groups = buildGroups(t.streams, t.probes);
-  if (st.running && st.paired) ensureProbes(tabId, t, groups, POPUP_PROBE_LIMIT);
+  // A file video on the page: read the qualities its player offers (cached for a few seconds).
+  if (tabView(t, tabId).current.some((g) => g.type === 'mp4')) {
+    await readQualitySets(tabId);
+    t = readTab(await load(), tabId);
+  }
+  const { groups, playing, parts } = tabView(t, tabId);
+  if (st.running && st.paired) ensureProbes(tabId, t, [...parts.normal, ...parts.short, ...parts.side, ...parts.previous], POPUP_PROBE_LIMIT);
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch { /* ignore */ }
   const pageTitle = (tab && tab.title) || (t.streams[0] && t.streams[0].pageTitle) || '';
-  const current = groups.filter((g) => (g.navId || 1) >= t.navId);
-  const playing = findPlayingGroup(current, t.playback);
   const playState = t.playback.playing ? 'playing' : 'paused';
-  const view = describeGroups(groups, { pageTitle, probing: probingKeys(tabId), playingId: playing ? playing.id : '', playState, navId: t.navId });
+  const view = describeGroups(groups, {
+    pageTitle, probing: probingKeys(tabId), playingId: playing ? playing.id : '', playState, navId: t.navId,
+    frameVideos: t.frames, playingDuration: t.playback.duration,
+  });
+  updateBadge(tabId, parts.normal.length);
   let note = '';
   if (view.groups.length + view.short.length) {
     if (!st.running || !st.paired) note = 'Mở và ghép nối ViSUBLY để xem chất lượng và dung lượng.';
@@ -486,25 +584,29 @@ async function sendGroup(tabId, opts = {}) {
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch { /* ignore */ }
   let t = readTab(await load(), tabId);
-  let groups = buildGroups(t.streams, t.probes);
-  if (!groups.length) return { ok: false, error: 'Chưa thấy video nào trên trang này' };
+  // Fresh quality links of a file video (the page may have re-signed them since the popup read them).
+  if (t.streams.some((s) => s.type === 'mp4')) { await readQualitySets(tabId, 0); t = readTab(await load(), tabId); }
+  let view = tabView(t, tabId);
+  if (!view.groups.length) return { ok: false, error: 'Chưa thấy video nào trên trang này' };
+  // The pill's choice: the current page's videos (ads only when nothing else is there).
+  const pillPool = (v) => (v.parts.normal.length ? v.current.filter((g) => !v.parts.side.includes(g)) : v.current.length ? v.current : v.groups);
   let g = null;
   if (opts.groupId) {
-    g = groups.find((x) => x.id === opts.groupId) || groups.find((x) => x.members.some((m) => m.id === opts.groupId));
+    g = view.groups.find((x) => x.id === opts.groupId) || view.groups.find((x) => x.members.some((m) => m.id === opts.groupId));
     if (!g) return { ok: false, error: 'Video này không còn trên trang, hãy mở lại popup' };
   } else {
     // Floating pill: read the front-runner first so a preview or a rendition is not sent by mistake.
     for (let i = 0; i < PILL_PROBE_ROUNDS; i++) {
-      g = pickBestGroup(currentGroups(groups, t), t.playback);
+      g = pickBestGroup(pillPool(view), t.playback, Date.now(), t.frames);
       const prev = g && t.probes[g.key];
       if (!g || !needsProbe(g) || (prev && !prev.ok && Date.now() - prev.at < PROBE_RETRY_MS)) break;
       const r = await queueProbe(tabId, g.root);
       if (!r || (!r.ok && r.code !== 'failed')) break; // app unreachable: send what we have
       t = readTab(await load(), tabId);
-      groups = buildGroups(t.streams, t.probes);
-      if (!groups.length) return { ok: false, error: 'Chưa thấy video nào trên trang này' };
+      view = tabView(t, tabId);
+      if (!view.groups.length) return { ok: false, error: 'Chưa thấy video nào trên trang này' };
     }
-    g = pickBestGroup(currentGroups(groups, t), t.playback);
+    g = pickBestGroup(pillPool(view), t.playback, Date.now(), t.frames);
   }
   const s = g.root;
   const pageUrl = (tab && tab.url) || s.pageUrl;
@@ -514,6 +616,21 @@ async function sendGroup(tabId, opts = {}) {
   };
   const image = await pageImage(tabId);
   if (image) payload.pageImage = image;
+  const fileQualities = g.type === 'mp4' && g.qualities && g.qualities.length > 1
+    ? g.qualities.slice().sort((a, b) => (b.height || 0) - (a.height || 0)) : null;
+  if (fileQualities) {
+    // A file video in several qualities: the file of the quality clicked in the popup (matched by address, then by
+    // height, as the page may have re-signed the links), or the best one for the pill.
+    const height = Math.round(Number(opts.height)) || 0;
+    const pick = opts.variantUrl
+      ? fileQualities.find((v) => streamKey(v.url) === streamKey(String(opts.variantUrl))) || (height ? fileQualities.find((v) => v.height === height) : null)
+      : fileQualities[0];
+    if (pick) {
+      payload.url = pick.url;
+      if (pick.height) payload.preferredHeight = pick.height;
+    }
+    return sendCapture(payload);
+  }
   if (opts.variantUrl) payload.preferredVariantUrl = String(opts.variantUrl);
   if (opts.height) payload.preferredHeight = Math.round(Number(opts.height)) || 0;
   return sendCapture(payload);
@@ -525,7 +642,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     switch (msg && msg.type) {
       case 'getState': return getState(msg.tabId);
       case 'count': {
-        const count = normalCount(readTab(await load(), senderTab));
+        const count = normalCount(readTab(await load(), senderTab), senderTab);
         const g = diag.get(senderTab);
         return { count, record: Boolean(!count && g && g.offered) };
       }
@@ -536,13 +653,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await withState((tabs) => {
           const t = tabState(tabs, senderTab);
           const now = Date.now();
-          const playing = !!msg.playing;
-          if (playing && !t.playback.playing) markPlaybackStart(t.streams, now);
-          t.playback = {
-            playing, at: now,
+          // Every frame reports its own biggest video; the page's main video is the biggest of all, so an ad
+          // playing in a small iframe never takes the place of the video being watched.
+          const entry = {
+            playing: !!msg.playing, at: now,
             duration: Number.isFinite(Number(msg.duration)) ? Number(msg.duration) : 0,
             src: typeof msg.src === 'string' ? msg.src.slice(0, 2048) : '',
+            area: Math.max(0, Math.round(Number(msg.area) || 0)),
           };
+          const frames = { ...t.frames, [sender.frameId || 0]: entry };
+          const ids = Object.keys(frames).sort((a, b) => frames[b].at - frames[a].at);
+          for (const id of ids.slice(12)) delete frames[id];
+          t.frames = frames;
+          const main = mainVideoFrame(frames);
+          const m = main ? frames[main.id] : entry; // content scripts without sizes (older): the latest report
+          if (m.playing && !t.playback.playing) markPlaybackStart(t.streams, now);
+          t.playback = { playing: m.playing, at: m.at, duration: m.duration, src: m.src };
         });
         noteDiag(senderTab, (g) => { g.video = { playing: !!msg.playing, srcKind: String(msg.srcKind || ''), inFrame: (sender.frameId || 0) > 0 }; });
         return { ok: true };
@@ -551,7 +677,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'sniffed': {
         if (senderTab == null || !['hls', 'dash'].includes(msg.kind) || !/^https?:/i.test(String(msg.url || ''))) return { ok: false };
         noteDiag(senderTab, (g) => { g.sniffed += 1; });
-        await addStream(senderTab, { url: String(msg.url).slice(0, 4096), type: msg.kind, headers: {} });
+        await addStream(senderTab, { url: String(msg.url).slice(0, 4096), type: msg.kind, headers: {}, frameId: Number.isInteger(sender.frameId) ? sender.frameId : -1 });
         return { ok: true };
       }
       case 'drm':

@@ -145,6 +145,12 @@ function render(state) {
   const sl = $('shortList');
   sl.textContent = '';
   for (const g of short) sl.append(shortRow(g));
+  const side = state.side || [];
+  $('sideBox').hidden = !side.length;
+  $('sideCount').textContent = String(side.length);
+  const sdl = $('sideList');
+  sdl.textContent = '';
+  for (const g of side) sdl.append(shortRow(g));
   const previous = state.previous || [];
   $('prevBox').hidden = !previous.length;
   $('prevCount').textContent = String(previous.length);

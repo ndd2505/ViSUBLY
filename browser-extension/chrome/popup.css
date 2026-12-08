@@ -1,5 +1,7 @@
 :root { --ink: #1A1620; --paper: #FFFDFA; --coral: #FF8B6E; --lime: #D7FF61; --red: #D9483B; --line: rgba(26,22,32,.12); }
 * { box-sizing: border-box; }
+/* Classes below set display (flex, grid); without this they would show elements marked hidden. */
+[hidden] { display: none !important; }
 /* Only <main> scrolls. A scrollable body propagates to the popup window, whose
    classic Windows scrollbar then eats ~15px of the fixed 380px width and clips
    the right edge. Chrome caps popups at 600px tall. */

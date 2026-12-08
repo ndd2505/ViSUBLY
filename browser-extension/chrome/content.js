@@ -117,20 +117,26 @@
   }
   function scheduleUpdate() { if (!rafId) rafId = requestAnimationFrame(update); }
 
-  // Tell the background whether the page's main (largest) video plays, plus its duration and
-  // direct src, so the pill can pick the matching stream instead of a preview. Read-only on the DOM.
+  // Tell the background whether this frame's main (largest) video plays, plus its duration, direct src
+  // and size, so the pill can pick the matching stream instead of a preview, and the background can tell
+  // the page's video from ads in small iframes (every frame reports; the biggest wins). Read-only on the DOM.
   let lastPlayback = '';
+  let lastVideo = null;
   function reportPlayback() {
-    const v = findTarget();
+    let v = findTarget();
+    if (!v && lastVideo && lastVideo.isConnected) v = lastVideo; // scrolled out of view: still this frame's video
+    if (v) lastVideo = v;
     if (!v && !lastPlayback) return; // pages without video stay silent
     const playing = !!(v && !v.paused && !v.ended);
     const duration = v && Number.isFinite(v.duration) ? Math.round(v.duration * 10) / 10 : 0;
     const src = v && /^https?:/i.test(v.currentSrc || '') ? v.currentSrc : '';
     const srcKind = !v ? 'none' : src ? 'http' : /^blob:/i.test(v.currentSrc || '') ? 'blob' : (v.currentSrc ? 'other' : 'none');
-    const sig = `${playing}|${duration}|${src}|${srcKind}`;
+    const rect = v ? v.getBoundingClientRect() : null;
+    const area = rect ? Math.round(rect.width * rect.height) : 0;
+    const sig = `${playing}|${duration}|${src}|${srcKind}|${Math.round(area / 5000)}`;
     if (sig === lastPlayback) return;
     lastPlayback = sig;
-    try { chrome.runtime.sendMessage({ type: 'playback', playing, duration, src, srcKind }).catch(() => {}); } catch { /* extension reloaded */ }
+    try { chrome.runtime.sendMessage({ type: 'playback', playing, duration, src, srcKind, area }).catch(() => {}); } catch { /* extension reloaded */ }
   }
   let playbackTimer = 0;
   function schedulePlayback() {

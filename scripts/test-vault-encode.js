@@ -59,6 +59,113 @@ async function readAll(reader) {
   return Buffer.concat(parts);
 }
 
+/**
+ * 1.7.0 speed-up of the quality analysis: the step grows while results point the same way, the search stops as
+ * soon as keeping the original is certain, and it starts from this PC's learned result. Checked on synthetic
+ * curves (VMAF falls and bitrate halves every 6 q, like CQ encoding): the result must be what the full search finds.
+ */
+async function searchTests(range) {
+  check("same direction twice -> step doubles (capped by the range)",
+    enc.nextQuality(range, [{ q: 25, score: 98, min: 97 }, { q: 29, score: 97, min: 96 }], 95) === 36 &&
+    enc.nextQuality(range, [{ q: 25, score: 90, min: 88 }, { q: 21, score: 93, min: 90 }], 95) === 16);
+
+  const ck = (evals, src) => enc.certainKeep(evals, 95, src);
+  check("certain keep: a failing q already needs >= 90 % of the source bitrate", (ck([{ q: 30, score: 93, min: 90, kbps: 2800 }], 3000) || {}).q === 30);
+  check("not certain: the heavy q passes (a higher q may save enough)", ck([{ q: 30, score: 96, min: 94, kbps: 2800 }], 3000) === null);
+  check("not certain: a passing q is already small enough (noisy point ignored)",
+    ck([{ q: 30, score: 96, min: 94, kbps: 2000 }, { q: 34, score: 93, min: 90, kbps: 2800 }], 3000) === null);
+  check("not certain without the source bitrate", ck([{ q: 30, score: 93, min: 90, kbps: 2800 }], 0) === null);
+
+  const uhqRange = enc.qRange("hevc_nvenc", "uhq");
+  const hinted = enc.hintedRange(uhqRange, { q: 32, step: 1 });
+  check("learned hint: start there with its step", hinted.start === 32 && hinted.step === 1 && hinted.min === uhqRange.min && hinted.max === uhqRange.max);
+  check("hint outside the range / missing -> default range", enc.hintedRange(uhqRange, { q: 60, step: 1 }) === uhqRange && enc.hintedRange(uhqRange, null) === uhqRange);
+  check("hint step never above the default step", enc.hintedRange(uhqRange, { q: 30, step: 9 }).step === uhqRange.step);
+
+  // Synthetic sources: VMAF falls linearly with q, the worst sample sits `gap` below, bitrate halves every 6 q.
+  const curve = ({ base, slope, gap, kbps18 }) => (q) => {
+    const score = Math.min(100, base - slope * (q - 18));
+    return { q, score, min: score - gap, kbps: kbps18 * 2 ** (-(q - 18) / 6) };
+  };
+  const target = 95;
+  const passQ = (f) => {
+    let best = null;
+    for (let q = uhqRange.min; q <= uhqRange.max; q += 1) if (f(q).score >= target && f(q).min >= target - 4) best = q;
+    return best;
+  };
+  const verdictOf = (search, f, srcKbps) => {
+    const v = enc.keepVerdict(search.chosen, target, search.chosen.kbps * 100, srcKbps * 100);
+    return search.keep ? true : v.keepOriginal;
+  };
+  let cases = 0;
+  let sameQ = 0;
+  let fullOk = 0;
+  let sameVerdict = 0;
+  let plainEvals = 0;
+  let hintEvals = 0;
+  let earlyStops = 0;
+  let earlyEvals = 0;
+  let fullEvalsWhenKept = 0;
+  for (const base of [97, 98.5, 100]) {
+    for (const slope of [0.25, 0.4, 0.6, 0.9]) {
+      for (const gap of [0, 2, 3.5]) {
+        for (const ratio of [0.35, 0.6, 0.85, 1.2]) {
+          const f = curve({ base, slope, gap, kbps18: 8000 });
+          const truth = passQ(f);
+          // Source bitrate relative to the bitrate the boundary q needs: < 1/0.9 means re-encoding cannot save 10 %.
+          const srcKbps = truth === null ? f(uhqRange.min).kbps * ratio : f(truth).kbps / ratio;
+          const evaluate = async (q) => f(q);
+          const full = await enc.searchQuality({ range: uhqRange, target, evaluate });
+          const fast = await enc.searchQuality({ range: uhqRange, target, evaluate, sourceKbps: srcKbps });
+          const learned = truth === null ? null : await enc.searchQuality({ range: enc.hintedRange(uhqRange, { q: truth + (cases % 3) - 1, step: 1 }), target, evaluate });
+          cases += 1;
+          if (learned === null || learned.chosen.q === truth) sameQ += 1;
+          if (truth === null || full.chosen.q === truth) fullOk += 1;
+          const fullKeep = verdictOf(full, f, srcKbps);
+          if (fullKeep === verdictOf(fast, f, srcKbps)) sameVerdict += 1;
+          if (fast.keep) {
+            earlyStops += 1;
+            earlyEvals += fast.evaluations.length;
+            fullEvalsWhenKept += full.evaluations.length;
+          }
+          if (learned) {
+            plainEvals += full.evaluations.length;
+            hintEvals += learned.evaluations.length;
+          }
+        }
+      }
+    }
+  }
+  check(`full search finds the highest passing q (${fullOk}/${cases})`, fullOk === cases);
+  check(`learned start finds the same q (${sameQ}/${cases})`, sameQ === cases);
+  check(`early stop never changes the keep / encode verdict (${sameVerdict}/${cases})`, sameVerdict === cases);
+  check(`early stop saves tries (${earlyStops} stops: ${earlyEvals} tries instead of ${fullEvalsWhenKept})`, earlyStops > 0 && earlyEvals < fullEvalsWhenKept);
+  check(`learned start needs fewer tries (${hintEvals} instead of ${plainEvals})`, hintEvals < plainEvals);
+
+  // Learned history (vault-ipc): stored per encoder / profile / height / quality, survives the settings sanitizer.
+  const ipc = require("../src/main/vault-ipc");
+  const stats = ipc.sanitizeEncodeStats({
+    "hevc_nvenc|uhq|1080": { fps: 39.3, analyzeSec: 134, n: 117, qs: { visual: [32, 33, 31, 32, 32, "x", 99], compact: [36] } },
+    "hevc_nvenc|uhq|720": { qs: { visual: [30, 30, 31] } },
+    "hevc_nvenc|uhq|1440": { qs: { visual: Array.from({ length: 40 }, (_, i) => 20 + (i % 5)) } },
+    "bad key": { fps: 10 }
+  }, {});
+  check("stats sanitizer keeps q history, drops bad values, caps the length",
+    JSON.stringify(stats["hevc_nvenc|uhq|1080"].qs) === JSON.stringify({ visual: [32, 33, 31, 32, 32], compact: [36] }) &&
+    stats["hevc_nvenc|uhq|1080"].fps === 39.3 && stats["hevc_nvenc|uhq|1440"].qs.visual.length === 24 && !stats["bad key"]);
+  check("an entry with only q results (analysed, not encoded yet) is kept with fps null",
+    stats["hevc_nvenc|uhq|720"] && stats["hevc_nvenc|uhq|720"].fps === null && stats["hevc_nvenc|uhq|720"].n === 0);
+  const hint = (key) => ipc.qualityHintFrom(stats, key);
+  const h1080 = hint({ encoder: "hevc_nvenc", profile: "uhq", height: 1080, quality: "visual" });
+  check("hint = median of this PC's results, step from their spread", h1080 && h1080.q === 32 && h1080.step === 1);
+  const wide = ipc.qualityHintFrom({ "hevc_nvenc|uhq|1080": { qs: { visual: [28, 32, 36, 30, 34] } } }, { encoder: "hevc_nvenc", profile: "uhq", height: 1080 });
+  check("wide spread -> bigger first step", wide && wide.q === 32 && wide.step === 3);
+  check("no hint with under 3 results, or for another quality / height",
+    hint({ encoder: "hevc_nvenc", profile: "uhq", height: 1080, quality: "compact" }) === null &&
+    hint({ encoder: "hevc_nvenc", profile: "uhq", height: 2160, quality: "visual" }) === null &&
+    hint({ encoder: "hevc_nvenc", profile: "hq", height: 1080, quality: "visual" }) === null);
+}
+
 async function pureTests() {
   // samplePoints
   check("short video -> one sample from the start", JSON.stringify(enc.samplePoints(6)) === "[0]");
@@ -83,6 +190,7 @@ async function pureTests() {
   check("quality out of reach (grain/noise) -> keep original", enc.keepVerdict({ score: 74.5, min: 73.8 }, 95, 20, 100).keepOriginal && /nhiễu/.test(enc.keepVerdict({ score: 74.5, min: 73.8 }, 95, 20, 100).reason));
   check("worst sample far below -> keep original", enc.keepVerdict({ score: 95.5, min: 88 }, 95, 20, 100).keepOriginal);
   check("saves under 10 % -> keep original", enc.keepVerdict({ score: 96, min: 94 }, 95, 95, 100).keepOriginal && /nén tốt/.test(enc.keepVerdict({ score: 96, min: 94 }, 95, 95, 100).reason));
+  await searchTests(range);
   check("VMAF parse", enc.parseVmaf("[Parsed_libvmaf_4 @ 0x] VMAF score: 93.626309\n") === 93.626309 && enc.parseVmaf("nope") === null);
 
   // arguments

@@ -168,6 +168,11 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     selectFolder: () => ipcRenderer.invoke("vault:selectFolder"),
     inspectFolder: (dir) => ipcRenderer.invoke("vault:inspectFolder", { dir }),
     listDrives: () => ipcRenderer.invoke("vault:listDrives"),
+    // Kho trên nhiều ổ (1.7.0)
+    drives: () => ipcRenderer.invoke("vault:drives"),
+    addMember: (dir) => ipcRenderer.invoke("vault:addMember", { dir }),
+    removeMember: (id, forget = false) => ipcRenderer.invoke("vault:removeMember", { id, forget }),
+    setPrimary: (id) => ipcRenderer.invoke("vault:setPrimary", { id }),
     makePreviews: (ids) => ipcRenderer.invoke("vault:makePreviews", { ids: ids || null }),
     setFolder: (dir, mode) => ipcRenderer.invoke("vault:setFolder", { dir, mode }),
     forgetKnown: (dir) => ipcRenderer.invoke("vault:forgetKnown", { dir }),

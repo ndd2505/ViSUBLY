@@ -495,6 +495,7 @@ function vaultEnter() {
 }
 
 function vaultLeave() {
+  vs.stripDrives = false;
   vs.selected = [];
   stopVaultPreview();
 }
@@ -1577,6 +1578,19 @@ async function handleVaultAction(action, el) {
   const id = el.dataset.id || "";
   const m = vs.modal;
   if (vs.menu && action !== "menu") vs.menu = null;
+  if (action.startsWith("member-")) return vaultMemberAction(action, value);
+  if (action.startsWith("setup-")) return vaultSetupAction(action, value);
+  if (action === "strip-drives") {
+    vs.stripDrives = !vs.stripDrives;
+    return render();
+  }
+  if (action === "strip-drives-manage") {
+    vs.stripDrives = false;
+    if (typeof saveSettingsOpen === "function" && typeof settingsOpenState === "function") saveSettingsOpen({ ...settingsOpenState(), vault: true });
+    setScreen("settings");
+    setTimeout(() => { const el = document.querySelector(".vault-members"); if (el) el.scrollIntoView({ block: "start" }); }, 60);
+    return undefined;
+  }
   switch (action) {
     case "tab":
       return setScreen(value === "jobs" ? "vault-jobs" : "vault");
@@ -2089,7 +2103,8 @@ const V_DRAG_TYPE = "application/x-visubly-vault-items";
 // Buttons whose action starts work or waits on the main process: disabled while it runs.
 const V_ONE_SHOT = new Set([
   "encrypt-existing", "make-previews", "job-cancel", "job-pause", "job-resume", "job-retry", "job-top", "job-now", "job-remove", "jobs-clear",
-  "jobs-pause", "jobs-resume", "lock-now", "drive-move", "folder-remove", "add", "add-folder", "folder-import", "reload", "cover-now"
+  "jobs-pause", "jobs-resume", "lock-now", "drive-move", "folder-remove", "add", "add-folder", "folder-import", "reload", "cover-now",
+  "member-add", "member-remove-yes", "member-forget-yes", "member-primary", "setup-open", "setup-create"
 ]);
 let vaultDragIds = null;
 let vaultDropTimer = null;
@@ -2502,7 +2517,78 @@ function renderVaultKnownList(compact = false) {
   `;
 }
 
+// ---- first run: pick a drive (1.7.0, bảng Q) ------------------------------------------------------------------
+// The app looks for "ViSUBLY Vault" at the root of every internal drive (vault:listDrives): a Kho found there (new
+// Windows, app reinstalled) is offered first; otherwise the Kho is created on the picked drive.
+
+async function loadVaultSetupDrives(force = false) {
+  if (vs.setupDrives && (vs.setupDrives.loading || (!force && vs.setupDrives.drives))) return undefined;
+  vs.setupDrives = { loading: true, drives: (vs.setupDrives && vs.setupDrives.drives) || null, pick: (vs.setupDrives && vs.setupDrives.pick) || "", busy: false, error: "" };
+  const r = await vaultApi.listDrives().catch((error) => ({ ok: false, error: { message: error.message } }));
+  const d = vs.setupDrives;
+  d.loading = false;
+  if (!r.ok) {
+    d.drives = d.drives || [];
+    d.error = vError(r, "Không đọc được danh sách ổ đĩa.");
+  } else {
+    d.drives = r.drives || [];
+    const usable = d.drives.filter((x) => x.kind === "create" && !x.blocked);
+    if (!usable.some((x) => x.letter === d.pick)) {
+      const best = usable.slice().sort((a, b) => (a.system - b.system) || (b.free - a.free))[0];
+      d.pick = best ? best.letter : "";
+    }
+  }
+  return render();
+}
+
+/** Kho found at drive roots, one entry per Kho (its drives grouped by keyId). */
+function vaultSetupFound(drives) {
+  const byKey = new Map();
+  for (const x of drives) {
+    if (x.kind !== "existing" || !x.existing || x.existing.error) continue;
+    const key = x.existing.keyId || x.existing.id;
+    const entry = byKey.get(key) || { key, drives: [], count: 0, hasLock: false, open: null };
+    entry.drives.push(x);
+    entry.count += x.existing.count || 0;
+    entry.hasLock = entry.hasLock || Boolean(x.existing.hasLock);
+    // Open it at the first drive (setId empty), or at any of its drives.
+    if (!entry.open || !x.existing.setId) entry.open = x;
+    byKey.set(key, entry);
+  }
+  return [...byKey.values()];
+}
+
 function renderVaultSetup() {
+  const d = vs.setupDrives;
+  if (!d && typeof vaultApi.listDrives === "function") setTimeout(() => loadVaultSetupDrives(), 0);
+  const drives = (d && d.drives) || [];
+  const found = vaultSetupFound(drives);
+  const picks = drives.filter((x) => x.kind === "create" || (x.kind !== "existing" && x.blocked));
+  const picked = picks.find((x) => x.letter === (d && d.pick) && x.kind === "create" && !x.blocked);
+  const foundHtml = found.map((k) => {
+    const letters = k.drives.map((x) => x.letter);
+    const where = letters.length > 1 ? `Kho trên ${letters.length} ổ: ${letters.map((l) => (l === k.open.letter ? `${l} (Kho chính)` : l)).join(", ")}` : `Kho trên ổ ${letters[0]}`;
+    return `
+      <div class="vault-found">
+        <div class="setting-text"><span class="setting-label">Tìm thấy Kho có sẵn trên máy này</span><span class="setting-hint">${escapeHtml(`${where} · ${k.count} video.`)}${k.hasLock ? " Mở bằng mã PIN, hoặc mã khôi phục nếu máy vừa cài lại Windows." : ""}</span></div>
+        <button type="button" class="btn primary" data-vault="setup-open" data-value="${escapeAttr(k.open.dir)}" ${d && d.busy ? "disabled" : ""}>Mở Kho này</button>
+      </div>`;
+  }).join("");
+  const cards = picks.map((x) => {
+    const ok = x.kind === "create" && !x.blocked;
+    const on = ok && picked && picked.letter === x.letter;
+    const kind = x.label || (x.system ? "Ổ hệ thống" : x.driveType === "removable" ? "Ổ rời (USB)" : "Ổ đĩa");
+    const best = ok && picks.filter((y) => y.kind === "create" && !y.blocked && !y.system).sort((a, b) => b.free - a.free)[0] === x;
+    const note = !ok ? (x.blocked && x.blocked.message) || "Không dùng được ổ này." : x.system ? "Dùng được nhưng không nên: ổ Windows, cài lại Windows có thể xoá mất Kho." : best ? "Đề xuất: ổ trong máy còn nhiều chỗ nhất." : "Dùng được.";
+    const usedPct = x.total ? Math.min(100, ((x.total - x.free) / x.total) * 100) : 0;
+    return `
+      <button type="button" class="vault-drive ${on ? "is-on" : ""} ${ok ? "" : "is-blocked"}" data-vault="setup-pick" data-value="${escapeAttr(x.letter)}" aria-pressed="${Boolean(on)}" ${ok ? "" : 'aria-disabled="true"'}>
+        <span class="vault-drive-head"><span class="up-radio" aria-hidden="true"></span><strong>${escapeHtml(`${x.letter} · ${kind}`)}</strong><span class="muted up-small vault-drive-free">còn ${vBytes(x.free)}${x.total ? ` / ${vBytes(x.total)}` : ""}</span></span>
+        <span class="vault-disk-bar" aria-hidden="true"><span class="is-used" style="width:${usedPct.toFixed(1)}%"></span></span>
+        <span class="vault-drive-note ${ok ? (x.system ? "is-warn" : "muted") : "is-danger"} up-small">${escapeHtml(note)}</span>
+      </button>`;
+  }).join("");
+  const loading = !d || (d.loading && !d.drives);
   return `
     <section class="card vault-setup">
       <span class="vault-hero-icon">${icon("vault", { size: 34, stroke: 1.8 })}</span>
@@ -2513,13 +2599,50 @@ function renderVaultSetup() {
         <li>Có thể nén lại bằng AV1 hoặc HEVC để tiết kiệm dung lượng mà mắt thường không thấy khác.</li>
         <li>Vẫn xem được trên iPhone qua Remote khi Kho đang mở trên máy tính.</li>
       </ul>
+      ${foundHtml}
+      ${loading
+        ? `<div class="vault-drives is-flat" aria-busy="true"><div class="up-bar is-indeterminate"><span></span></div><span class="muted up-small">Đang tìm các ổ đĩa…</span></div>`
+        : picks.length
+          ? `<div class="vault-drives is-flat" role="group" aria-label="Chọn ổ cho Kho">
+              <div class="setting-label">${found.length ? "Hoặc tạo Kho mới trên một ổ" : "Chọn ổ cho Kho"}</div>
+              ${d.error ? `<div class="inline-error">${escapeHtml(d.error)}</div>` : ""}
+              <div class="vault-drive-list">${cards}</div>
+            </div>`
+          : ""}
       <div class="vault-setup-actions">
-        <button type="button" class="btn primary" data-vault="choose-folder">${icon("folder")}<span>Chọn thư mục cho Kho…</span></button>
+        ${picks.length ? `<button type="button" class="btn ${found.length ? "secondary" : "primary"}" data-vault="setup-create" ${picked && !d.busy ? "" : "disabled"}>${d.busy ? "Đang tạo…" : picked ? `Tạo Kho trên ổ ${escapeHtml(picked.letter)}` : "Chọn ổ"}</button>` : ""}
+        <button type="button" class="btn ${picks.length || found.length ? "ghost" : "primary"}" data-vault="choose-folder">${icon("folder")}<span>Chọn thư mục có sẵn…</span></button>
       </div>
-      <p class="muted up-small">Nên chọn ổ còn nhiều chỗ trống. Có thể đổi thư mục sau trong Cài đặt.</p>
+      <p class="muted up-small">App tạo thư mục ẩn “ViSUBLY Vault” ở gốc ổ đã chọn; ổ này thành Kho chính. Thêm ổ khác lúc nào cũng được trong Cài đặt › Kho trên từng ổ; Kho vẫn là một, một mã PIN.</p>
       ${renderVaultKnownList()}
     </section>
   `;
+}
+
+async function vaultSetupAction(action, value) {
+  const d = vs.setupDrives;
+  if (action === "setup-pick") {
+    const x = d && d.drives.find((y) => y.letter === value && y.kind === "create" && !y.blocked);
+    if (x) {
+      d.pick = value;
+      render();
+    }
+    return undefined;
+  }
+  if (!d || d.busy) return undefined;
+  const target = action === "setup-open" ? value : (d.drives.find((y) => y.letter === d.pick && y.kind === "create" && !y.blocked) || {}).dir;
+  if (!target) return undefined;
+  d.busy = true;
+  render();
+  const r = await vaultApi.setFolder(target, action === "setup-open" ? "open" : "create");
+  d.busy = false;
+  if (!r.ok) {
+    showToast(vError(r, action === "setup-open" ? "Không mở được Kho này." : "Không tạo được Kho trên ổ này."));
+    loadVaultSetupDrives(true);
+    return render();
+  }
+  vs.setupDrives = null;
+  return render();
 }
 
 function renderVaultProblem() {
@@ -2618,9 +2741,53 @@ function patchVaultPinCells(digits) {
   });
 }
 
+/** Kho trên nhiều ổ: "Kho trên 3 ổ" + a popover with each drive (cards never name the drive). */
+function renderVaultStripDrives(members) {
+  const u = vMembersUi();
+  const rows = members.map((m) => {
+    const info = (u.drives || []).find((d) => d.root.toUpperCase() === m.root) || null;
+    const name = `ổ ${vMemberLetter(m)} · ${m.primary ? "Kho chính" : (info && info.label) || "Ổ đĩa"}`;
+    const free = m.free && m.free.total ? m.free : null;
+    const used = free ? Math.min(100, ((free.total - free.free) / free.total) * 100) : 0;
+    const note = !m.present ? (m.state === "missing" ? "Chưa cắm: video trên ổ này tạm ẩn, cắm lại là xem được." : (m.error && m.error.message) || "Không mở được Kho trên ổ này.") : m.primary ? "Video mới vào Kho ở ổ này." : "";
+    return `
+      <div class="vault-sdrv-row ${m.present ? "" : "is-away"}">
+        <strong>${escapeHtml(name)}</strong>
+        <span class="vault-disk-bar is-thin" aria-hidden="true"><span class="is-used" style="width:${used.toFixed(1)}%"></span></span>
+        <span class="vault-sdrv-free">${free ? `còn ${vBytes(free.free)}` : "—"}</span>
+        <span class="muted">${m.count} video · ${vBytes(m.bytes)}</span>
+        ${note ? `<span class="vault-sdrv-note ${m.present ? "muted" : "is-warn"}">${escapeHtml(note)}</span>` : ""}
+      </div>`;
+  }).join("");
+  return `
+    <div class="vault-sdrv-pop" role="dialog" aria-label="Các ổ của Kho">
+      ${rows}
+      <div class="vault-sdrv-foot"><span class="muted up-small">Thẻ video không ghi ổ; xem ở đây hoặc trong Chi tiết của việc.</span><button type="button" class="btn small" data-vault="strip-drives-manage">Quản lý ổ ›</button></div>
+    </div>`;
+}
+
 function renderVaultStrip() {
   const s = vs.st;
   const stats = s.stats || { count: 0, bytes: 0 };
+  const members = s.members || [];
+  if (members.length > 1) {
+    const u = vMembersUi();
+    if (!u.drives && !u.loading) setTimeout(() => loadVaultDriveInfo(), 0);
+    const freeAll = members.reduce((sum, m) => sum + (m.present && m.free ? m.free.free : 0), 0);
+    const primary = members.find((m) => m.primary) || members[0];
+    const primaryLow = primary.free && primary.free.free < (s.reserveBytes || 0) * 1.2;
+    const away = members.filter((m) => !m.present).length;
+    return `
+      <div class="vault-strip">
+        <button type="button" class="vault-strip-drives ${vs.stripDrives ? "is-on" : ""}" data-vault="strip-drives" aria-expanded="${Boolean(vs.stripDrives)}">${icon("drive", { size: 15, stroke: 1.9 })}<span>Kho trên ${members.length} ổ</span>${members.map((m) => `<span class="vault-dchip ${m.present ? "" : "is-away"}" title="${escapeAttr(m.present ? `Ổ ${vMemberLetter(m)}` : `Ổ ${vMemberLetter(m)} chưa cắm`)}">${escapeHtml(vMemberLetter(m))}${m.present ? "" : "<i></i>"}</span>`).join("")}${icon("chevronRight", { size: 12, stroke: 2.4 })}</button>
+        <span>${stats.count} video · ${vBytes(stats.bytes)}${away ? ` · ${away} ổ chưa cắm` : ""}</span>
+        <span class="${primaryLow ? "is-danger" : ""}">${primaryLow ? `Kho chính sắp đầy (còn ${vBytes(primary.free.free)})` : `còn ${vBytes(freeAll)} trống trên ${members.length - away} ổ`}</span>
+        <span class="vault-strip-gap"></span>
+        ${s.hasLock ? `<span class="vault-strip-lock">${icon("unlock", { size: 14 })}Đang mở khoá${s.autoLock && s.autoLock.autoLockMin ? ` · tự khoá sau ${s.autoLock.autoLockMin} phút không dùng` : ""}</span>` : `<span class="muted">Chưa bật khoá</span>`}
+        ${vs.stripDrives ? renderVaultStripDrives(members) : ""}
+      </div>
+    `;
+  }
   const free = s.free ? s.free.free : null;
   const low = free !== null && free < (s.reserveBytes || 0) * 1.2;
   return `
@@ -3604,6 +3771,244 @@ async function startVaultDriveMove() {
   return undefined;
 }
 
+// ---- Cài đặt: Kho trên từng ổ (1.7.0, bảng J) ------------------------------------------------------------------
+// One Kho folder per drive, one Kho in the app. Drive labels and sizes come from vault:drives (PowerShell, slow):
+// read once when the section is shown, again after a change.
+
+function vMembersUi() {
+  if (!vs.membersUi) vs.membersUi = { open: "", adding: false, drives: null, loading: false, error: "", pick: "", busy: "", confirm: "" };
+  return vs.membersUi;
+}
+
+async function loadVaultDriveInfo(force = false) {
+  const u = vMembersUi();
+  if (u.loading || (u.drives && !force)) return undefined;
+  u.loading = true;
+  const r = await vaultApi.drives().catch((error) => ({ ok: false, error: { message: error.message } }));
+  u.loading = false;
+  if (r.ok) {
+    u.drives = r.drives || [];
+    u.error = "";
+    const usable = u.drives.filter((d) => d.add && d.add.allowed);
+    if (!usable.some((d) => d.letter === u.pick)) {
+      // Preselect the internal drive with the most free space, the system drive last.
+      const best = usable.slice().sort((a, b) => (a.system - b.system) || (b.free - a.free))[0];
+      u.pick = best ? best.letter : "";
+    }
+  } else {
+    u.drives = u.drives || [];
+    u.error = vError(r, "Không đọc được danh sách ổ đĩa.");
+  }
+  return render();
+}
+
+function vMemberLetter(m) {
+  return String(m.root || "").slice(0, 2) || "?";
+}
+
+function vMemberStatus(m) {
+  if (m.present) return { label: "Tốt", cls: "is-ok" };
+  if (m.state === "missing") return { label: "Chưa cắm", cls: "is-away" };
+  if (m.state === "in-use") return { label: "Đang mở ở nơi khác", cls: "is-away" };
+  return { label: "Lỗi", cls: "is-danger" };
+}
+
+function renderVaultMembers({ ready, locked, busy }) {
+  const s = vs.st;
+  const u = vMembersUi();
+  const members = (s && s.members) || [];
+  if (!ready || !members.length) return "";
+  if (!u.drives && !u.loading) setTimeout(() => loadVaultDriveInfo(), 0);
+  const several = members.length > 1;
+  const total = members.reduce((sum, m) => ({ count: sum.count + (m.count || 0), bytes: sum.bytes + (m.bytes || 0) }), { count: 0, bytes: 0 });
+  const busyTitle = busy ? 'disabled title="Chờ các việc trong Tiến trình xong"' : "";
+  const cards = members.map((m) => {
+    const info = (u.drives || []).find((d) => d.root.toUpperCase() === m.root) || null;
+    const name = (info && info.label) || (info && info.system ? "Ổ hệ thống" : "Ổ đĩa");
+    const st = vMemberStatus(m);
+    const free = m.free && m.free.total ? m.free : null;
+    const vaultPct = free ? Math.min(100, (m.bytes / free.total) * 100) : 0;
+    const otherPct = free ? Math.max(0, Math.min(100 - vaultPct, ((free.total - free.free - m.bytes) / free.total) * 100)) : 0;
+    const meta = `${m.count} video · ${vBytes(m.bytes)} trong Kho${free ? ` · còn trống ${vBytes(free.free)} / ${vBytes(free.total)}` : m.present ? "" : " · không đọc được dung lượng trống"}`;
+    const open = u.open === m.id;
+    let note = "";
+    let actions = "";
+    if (u.confirm === `remove:${m.id}`) {
+      note = `Xoá thư mục Kho trống trên ${vMemberLetter(m)}? Ổ này không còn video nào trong Kho.`;
+      actions = `<button type="button" class="btn small danger" data-vault="member-remove-yes" data-value="${escapeAttr(m.id)}" ${u.busy ? "disabled" : ""}>${u.busy === m.id ? "Đang gỡ…" : `Gỡ Kho khỏi ${vMemberLetter(m)}`}</button>
+        <button type="button" class="btn small ghost" data-vault="member-confirm-no">Thôi</button>`;
+    } else if (u.confirm === `forget:${m.id}`) {
+      note = `Kho thôi nhớ ổ ${vMemberLetter(m)}. Video trên ổ đó không bị xoá: cắm lại ổ rồi bấm “Thêm Kho trên ổ khác”, chọn ổ đó là thấy lại.`;
+      actions = `<button type="button" class="btn small danger" data-vault="member-forget-yes" data-value="${escapeAttr(m.id)}" ${u.busy ? "disabled" : ""}>${u.busy === m.id ? "Đang quên…" : "Quên ổ này"}</button>
+        <button type="button" class="btn small ghost" data-vault="member-confirm-no">Thôi</button>`;
+    } else if (m.primary) {
+      note = several
+        ? "Kho chính: video mới vào Kho ở ổ này. Không gỡ được khi còn Kho trên ổ khác; muốn đổi thì đặt ổ khác làm Kho chính."
+        : "Kho chính: video mới vào Kho ở ổ này. Thêm ổ khác bên dưới khi ổ này sắp đầy: Kho vẫn là một, một mã PIN.";
+      actions = several ? "" : `
+        ${!locked && m.count > 0 ? `<button type="button" class="btn small" data-vault="drive-open" aria-expanded="${Boolean(vs.drivePanel)}" ${busyTitle}>${vs.drivePanel ? "Đóng" : "Chuyển cả Kho sang ổ khác"}</button>` : ""}`;
+    } else if (m.present) {
+      note = m.count > 0
+        ? `Muốn gỡ Kho khỏi ổ này thì chuyển hết ${m.count} video sang ổ khác trước, rồi mới xoá thư mục Kho trên ${vMemberLetter(m)}.`
+        : `Ổ này chưa có video nào trong Kho: gỡ được ngay.`;
+      actions = `
+        <button type="button" class="btn small" data-vault="member-primary" data-value="${escapeAttr(m.id)}" ${busyTitle || (u.busy ? "disabled" : "")}>${u.busy === `primary:${m.id}` ? "Đang đổi…" : "Đặt làm Kho chính"}</button>
+        ${m.count === 0 ? `<button type="button" class="btn small danger-text" data-vault="member-remove" data-value="${escapeAttr(m.id)}" ${busyTitle}>Gỡ Kho khỏi ổ này</button>` : ""}`;
+    } else {
+      note = m.state === "missing"
+        ? "Không thấy ổ này (rút dây, ổ tắt nguồn, Windows đổi ký tự ổ). Video trên ổ này tạm ẩn, cắm lại là xem được ngay. Windows đổi ký tự ổ thì bấm “Thêm Kho trên ổ khác” và chọn ổ đó."
+        : (m.error && m.error.message) || "Không mở được Kho trên ổ này.";
+      actions = `<button type="button" class="btn small danger-text" data-vault="member-forget" data-value="${escapeAttr(m.id)}" ${busyTitle}>Quên ổ này…</button>`;
+    }
+    return `
+      <div class="vault-member ${m.present ? "" : "is-away"}">
+        <button type="button" class="vault-member-head" data-vault="member-toggle" data-value="${escapeAttr(m.id)}" aria-expanded="${open}">
+          <span class="vault-member-icon">${icon("drive", { size: 18, stroke: 1.9 })}</span>
+          <span class="vault-member-main">
+            <span class="vault-member-title"><strong class="vault-member-letter">${escapeHtml(vMemberLetter(m))}</strong><span class="vault-member-name">${escapeHtml(name)}</span>${m.primary ? `<span class="vault-tag is-accent">Kho chính</span>` : ""}</span>
+            <span class="vault-disk-bar is-thin" aria-hidden="true"><span class="is-used" style="width:${otherPct.toFixed(1)}%"></span><span class="is-need" style="width:${vaultPct.toFixed(1)}%"></span></span>
+            <span class="muted up-small">${escapeHtml(meta)}</span>
+          </span>
+          <span class="vault-member-pill ${st.cls}">${escapeHtml(st.label)}</span>
+          <span class="vault-member-chev" aria-hidden="true">${icon("chevronRight", { size: 16 })}</span>
+        </button>
+        ${open ? `<div class="vault-member-body"><span class="up-small ${m.present || m.state === "missing" ? "muted" : "is-danger"}">${escapeHtml(note)}</span>${actions.trim() ? `<div class="vault-member-actions">${actions}</div>` : ""}</div>` : ""}
+      </div>`;
+  }).join("");
+  return `
+    <div class="vault-members" role="group" aria-labelledby="vaultMembersLabel">
+      <div class="vault-members-head">
+        <span class="setting-label" id="vaultMembersLabel">Kho trên từng ổ</span>
+        <span class="muted up-small">${total.count} video · ${vBytes(total.bytes)}</span>
+      </div>
+      <span class="setting-hint">Mỗi ổ có một thư mục Kho riêng, nhưng trong app vẫn là một Kho: một mã PIN mở tất cả, thư mục và video gộp chung một danh sách.</span>
+      <div class="vault-member-list">${cards}</div>
+      ${renderVaultDrivePanel()}
+      <div class="vault-members-foot">
+        <span class="setting-hint">Ổ không thấy (rút dây, ổ tắt nguồn, Windows đổi ký tự ổ): video trên ổ đó tạm ẩn, ổ có lại là xem được ngay. Ổ rời (USB, thẻ nhớ) không dùng làm Kho.</span>
+        <button type="button" class="btn secondary" data-vault="member-add-open" aria-expanded="${u.adding}" ${busyTitle}>${u.adding ? "Đóng" : "Thêm Kho trên ổ khác"}</button>
+      </div>
+      ${u.adding ? renderVaultMemberAdd(locked) : ""}
+    </div>`;
+}
+
+function renderVaultMemberAdd(locked) {
+  const u = vMembersUi();
+  if (locked) return `<div class="vault-drives"><span class="muted up-small">Mở khoá Kho rồi mới thêm được ổ.</span><button type="button" class="btn small" data-screen="vault">${icon("unlock", { size: 15 })}<span>Mở khoá</span></button></div>`;
+  if (!u.drives) return `<div class="vault-drives" aria-busy="true"><div class="up-bar is-indeterminate"><span></span></div><span class="muted up-small">Đang đọc các ổ đĩa…</span></div>`;
+  const candidates = u.drives.filter((d) => !d.member);
+  const cards = candidates.map((d) => {
+    const ok = Boolean(d.add && d.add.allowed);
+    const on = ok && u.pick === d.letter;
+    const kind = d.label || (d.system ? "Ổ hệ thống" : d.driveType === "removable" ? "Ổ rời (USB)" : "Ổ đĩa");
+    const note = !ok ? (d.add && d.add.reason) || "Không dùng được ổ này." : d.system ? "Ổ hệ thống: cài lại Windows có thể xoá mất Kho. Không đề xuất." : "Ổ gắn trong máy.";
+    const usedPct = d.total ? Math.min(100, ((d.total - d.free) / d.total) * 100) : 0;
+    return `
+      <button type="button" class="vault-drive ${on ? "is-on" : ""} ${ok ? "" : "is-blocked"}" data-vault="member-add-pick" data-value="${escapeAttr(d.letter)}" aria-pressed="${on}" ${ok ? "" : 'aria-disabled="true"'}>
+        <span class="vault-drive-head"><span class="up-radio" aria-hidden="true"></span><strong>${escapeHtml(`${d.letter} · ${kind}`)}</strong>${d.fs ? `<span class="muted up-small">${escapeHtml(d.fs)}</span>` : ""}<span class="muted up-small vault-drive-free">còn ${vBytes(d.free)}${d.total ? ` / ${vBytes(d.total)}` : ""}</span></span>
+        <span class="vault-disk-bar" aria-hidden="true"><span class="is-used" style="width:${usedPct.toFixed(1)}%"></span></span>
+        <span class="vault-drive-note ${ok ? (d.system ? "is-warn" : "muted") : "is-danger"} up-small">${escapeHtml(note)}</span>
+      </button>`;
+  }).join("");
+  const picked = candidates.find((d) => d.letter === u.pick && d.add && d.add.allowed);
+  return `
+    <div class="vault-drives" role="group" aria-label="Tạo Kho trên ổ khác">
+      <div class="setting-label">Tạo Kho trên ổ</div>
+      ${u.error ? `<div class="inline-error">${escapeHtml(u.error)}</div>` : ""}
+      <div class="vault-drive-list">${cards || `<span class="muted">Không thấy ổ đĩa nào khác.</span>`}</div>
+      <span class="setting-hint">Dùng chung mã PIN và mã khôi phục đang có, không phải đặt lại. Thư mục Kho trên ổ mới cũng luôn ẩn trong Explorer.</span>
+      <div class="vault-drive-actions">
+        <button type="button" class="btn primary" data-vault="member-add" ${picked && !u.busy ? "" : "disabled"}>${u.busy === "add" ? "Đang tạo…" : picked ? `Tạo Kho trên ${escapeHtml(picked.letter)}` : "Chọn ổ"}</button>
+      </div>
+    </div>`;
+}
+
+/** "An toàn dữ liệu": where the copies of the lock part are, and the admin key line (own PC only). */
+function renderVaultSafety() {
+  const s = vs.st;
+  const members = (s && s.members) || [];
+  if (!s || s.status !== "ready" || !members.length) return "";
+  const chip = (label, ok) => `<span class="vault-chip ${ok ? "" : "is-off"}">${ok ? icon("check", { size: 12, stroke: 3 }) : icon("x", { size: 12, stroke: 3 })}${escapeHtml(label)}</span>`;
+  return `
+    <div class="setting-stack">
+      <div class="setting-text"><span class="setting-label">Bản sao phần khoá</span><span class="setting-hint">Phần khoá là nơi giữ chìa mở Kho (đã khoá bằng mã PIN, không chứa PIN). ${members.length > 1 ? "Mỗi ổ giữ thêm bản sao phần khoá của các ổ kia, máy này giữ thêm một bản." : "Máy này giữ thêm một bản; thêm ổ khác thì mỗi ổ cũng giữ bản sao của nhau."} Phần khoá trên một ổ bị hỏng thì app tự chép lại, video không mất.</span></div>
+      <div class="vault-chips">${members.map((m) => chip(`Ổ ${vMemberLetter(m)}`, m.present)).join("")}${chip("Máy này", true)}</div>
+    </div>
+    ${s.adminKey ? `
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Chìa quản trị <span class="vault-tag">Chỉ máy này</span></span><span class="setting-hint">Đã gắn. Dùng khi quên cả mã PIN lẫn mã khôi phục, bằng công cụ riêng nằm ngoài app. Dòng này chỉ hiện trên máy có chìa.</span></div>
+    </div>` : ""}`;
+}
+
+async function vaultMemberAction(action, value) {
+  const u = vMembersUi();
+  switch (action) {
+    case "member-toggle":
+      u.open = u.open === value ? "" : value;
+      u.confirm = "";
+      return render();
+    case "member-add-open":
+      u.adding = !u.adding;
+      if (u.adding) loadVaultDriveInfo(true);
+      return render();
+    case "member-add-pick": {
+      const d = (u.drives || []).find((x) => x.letter === value);
+      if (d && d.add && d.add.allowed) {
+        u.pick = value;
+        render();
+      }
+      return undefined;
+    }
+    case "member-add": {
+      const d = (u.drives || []).find((x) => x.letter === u.pick && x.add && x.add.allowed);
+      if (!d || u.busy) return undefined;
+      u.busy = "add";
+      render();
+      const r = await vaultApi.addMember(d.root);
+      u.busy = "";
+      if (!r.ok) {
+        showToast(vError(r, "Không tạo được Kho trên ổ này."));
+        return render();
+      }
+      u.adding = false;
+      showToast(r.member && !r.member.created ? `Đã gắn lại Kho trên ${d.letter}` : `Đã tạo Kho trên ${d.letter}`);
+      return loadVaultDriveInfo(true);
+    }
+    case "member-remove":
+    case "member-forget":
+      u.confirm = `${action === "member-remove" ? "remove" : "forget"}:${value}`;
+      u.open = value;
+      return render();
+    case "member-confirm-no":
+      u.confirm = "";
+      return render();
+    case "member-remove-yes":
+    case "member-forget-yes": {
+      if (u.busy) return undefined;
+      u.busy = value;
+      render();
+      const r = await vaultApi.removeMember(value, action === "member-forget-yes");
+      u.busy = "";
+      u.confirm = "";
+      if (!r.ok) showToast(vError(r, "Không gỡ được ổ này."));
+      else showToast(action === "member-forget-yes" ? "Kho đã thôi nhớ ổ này" : "Đã gỡ Kho khỏi ổ này");
+      return loadVaultDriveInfo(true);
+    }
+    case "member-primary": {
+      if (u.busy) return undefined;
+      u.busy = `primary:${value}`;
+      render();
+      const r = await vaultApi.setPrimary(value);
+      u.busy = "";
+      if (!r.ok) showToast(vError(r, "Không đổi được Kho chính."));
+      else showToast("Đã đổi Kho chính");
+      return render();
+    }
+    default:
+      return undefined;
+  }
+}
+
 /** Rough size of one preview clip (H.264 480p, capped at 1.2 Mbit/s; ~0.05 MB/s in practice). */
 function vaultPreviewMb(sec) {
   return Math.max(0.2, sec * 0.06);
@@ -3677,11 +4082,14 @@ function renderVaultSettingsBody() {
   const locked = ready && s.hasLock && s.locked;
   const busy = vaultActiveJobs().length > 0;
   const stats = s.stats || { count: 0, bytes: 0 };
+  const several = ((s.members || []).length) > 1;
   const folderHint = !s.configured
     ? "Chưa chọn thư mục."
     : !ready
       ? escapeHtml((s.error && s.error.message) || "Chưa mở được Kho.")
-      : `${s.free ? `${vDrive(s.dir)} còn ${vBytes(s.free.free)} trống · ` : ""}${stats.count} video, ${vBytes(stats.bytes)}`;
+      : several
+        ? `Kho trên ${s.members.length} ổ · ${stats.count} video, ${vBytes(stats.bytes)}`
+        : `${s.free ? `${vDrive(s.dir)} còn ${vBytes(s.free.free)} trống · ` : ""}${stats.count} video, ${vBytes(stats.bytes)}`;
   let lockButtons;
   if (!ready) lockButtons = `<span class="muted up-small">Mở được Kho rồi mới đặt khoá.</span>`;
   else if (!s.hasLock) lockButtons = `<button type="button" class="btn secondary" data-vault="lock-enable">${icon("lock", { size: 16 })}<span>Bật khoá…</span></button>`;
@@ -3706,13 +4114,12 @@ function renderVaultSettingsBody() {
       <div class="vault-settings-col">
         <div class="sg-sub">Lưu trữ</div>
         <div class="setting-row">
-          <div class="setting-text"><span class="setting-label">Thư mục Kho</span><span class="setting-mono" title="${escapeAttr(s.dir || "")}">${escapeHtml(s.dir || "Chưa chọn")}</span><span class="setting-hint">${folderHint}</span></div>
+          <div class="setting-text"><span class="setting-label">${several ? "Thư mục Kho chính" : "Thư mục Kho"}</span><span class="setting-mono" title="${escapeAttr(s.dir || "")}">${escapeHtml(s.dir || "Chưa chọn")}</span><span class="setting-hint">${folderHint}</span></div>
           <span class="vault-folder-btns">
-            ${ready && !locked && stats.count > 0 ? `<button type="button" class="btn secondary" data-vault="drive-open" aria-expanded="${Boolean(vs.drivePanel)}" ${busy ? 'disabled title="Chờ các việc trong Tiến trình xong"' : ""}>${vs.drivePanel ? "Đóng" : "Chuyển sang ổ khác"}</button>` : ""}
-            <button type="button" class="btn secondary" data-vault="choose-folder" ${busy ? 'disabled title="Chờ các việc trong Tiến trình xong"' : ""}>${s.configured ? "Đổi…" : "Chọn…"}</button>
+            <button type="button" class="btn secondary" data-vault="choose-folder" title="Mở hoặc tạo một Kho khác" ${busy ? 'disabled title="Chờ các việc trong Tiến trình xong"' : ""}>${s.configured ? "Đổi…" : "Chọn…"}</button>
           </span>
         </div>
-        ${ready && !locked ? renderVaultDrivePanel() : ""}
+        ${ready ? renderVaultMembers({ ready, locked, busy }) : ""}
         <div class="setting-stack">
           <div class="setting-text"><span class="setting-label" id="vaultFormatLabel">Định dạng mặc định khi chuyển vào Kho</span><span class="setting-hint">${escapeHtml((V_FORMATS[prefs.format] || V_FORMATS.keep).desc)}</span></div>
           <div class="segmented is-fit" role="group" aria-labelledby="vaultFormatLabel">
@@ -3755,6 +4162,7 @@ function renderVaultSettingsBody() {
           <div class="setting-text"><span class="setting-label">Khoá khi khoá màn hình Windows</span><span class="setting-hint">Cả khi máy ngủ (Sleep).</span></div>
           ${vSwitch("pref-screenlock", prefs.lockOnScreenLock !== false, "Khoá khi khoá màn hình Windows", !(ready && s.hasLock))}
         </div>
+        ${renderVaultSafety()}
         ${renderVaultKnownList(true)}
       </div>
     </div>

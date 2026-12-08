@@ -132,6 +132,8 @@ class VaultJobs extends EventEmitter {
    * @param {boolean} [o.forceCopy]   tests: behave as if every path were on another drive
    * @param {object} [o.hooks]        tests: afterCopy, beforeMoveCommit
    * @param {object} [o.encoder]      phase 2 adapter: pick(format), fallback(name), analyze(opts), encode(opts), extractSubtitles(opts)
+   * @param {(key: {encoder,profile,height,quality}) => {q:number,step:number}|null} [o.qualityHint]  where to start the q search
+   * @param {(result: object) => void} [o.onAnalyzed]  after each analysis: { encoder, profile, height, quality, q, keptOriginal, reachedTarget }
    */
   constructor(o) {
     super();
@@ -718,7 +720,7 @@ class VaultJobs extends EventEmitter {
       throw vaultError("source-missing", "Không tìm thấy file gốc (đã bị xoá hoặc đổi tên?).");
     }
     if (!stat0.isFile()) throw vaultError("source-missing", "Đây không phải là file video.");
-    if (store.isInside(src.path, vault.dir) && !store.isInside(src.path, path.join(vault.dir, store.INCOMING_DIR))) {
+    if (vault.contains(src.path) && !vault.isIncoming(src.path)) {
       throw vaultError("inside-vault", "File này đã nằm trong thư mục Kho.");
     }
     const probe = await Promise.resolve(this.o.probe(src.path)).catch(() => null);
@@ -961,6 +963,7 @@ class VaultJobs extends EventEmitter {
     const analyzeStart = this.o.now();
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
+        const statKey = { encoder: info.name, profile: info.profile || "", height: Number(probe.height) || 0, quality };
         const analysis = await enc.analyze({
           src: srcPath,
           probe,
@@ -968,6 +971,8 @@ class VaultJobs extends EventEmitter {
           tenBitOk: info.tenBit,
           profile: info.profile || "",
           quality,
+          // Where this PC's last results landed: the search starts there (null until a few encodes are done).
+          hint: this.o.qualityHint ? this.o.qualityHint(statKey) : null,
           signal: job.ctl.abort.signal,
           beforeStep: () => this._checkpoint(job),
           onProgress: ({ step, totalSteps }) => this._setPercent(job, (step / Math.max(1, totalSteps)) * ANALYZE_WEIGHT)
@@ -989,6 +994,11 @@ class VaultJobs extends EventEmitter {
           keptOriginal: analysis.keepOriginal,
           reason: analysis.reason
         });
+        if (this.o.onAnalyzed) {
+          try {
+            this.o.onAnalyzed({ ...statKey, q: analysis.q, keptOriginal: Boolean(analysis.keepOriginal), reachedTarget: Boolean(analysis.reachedTarget) });
+          } catch {}
+        }
         this._setPercent(job, ANALYZE_WEIGHT);
         this._emit(true);
         if (analysis.keepOriginal) return null;
@@ -1089,7 +1099,7 @@ class VaultJobs extends EventEmitter {
       job.bytesTotal = meta.size;
       job.stages = ["prepare", meta.encrypted ? "decrypt" : "export", "finalize", ...(job.options.removeFromVault ? ["cleanup"] : [])];
       await fsp.mkdir(destDir, { recursive: true });
-      if (store.isInside(destDir, vault.dir) || store.samePath(destDir, vault.dir)) throw vaultError("inside-vault", "Hãy chọn một thư mục nằm ngoài Kho.");
+      if (vault.contains(destDir)) throw vaultError("inside-vault", "Hãy chọn một thư mục nằm ngoài Kho.");
       // Cover art: MP4-family files with a cover, when the setting is on. Needs a second copy for a moment.
       const withCover = Boolean(job.options.embedCover && meta.thumb && COVER_EXTS.has(String(meta.ext || "").toLowerCase()) && this.o.encoder && this.o.encoder.embedCover);
       await this._checkSpace(destDir, EXPORT_RESERVE + meta.size * (withCover ? 2 : 1));
@@ -1252,7 +1262,7 @@ class VaultJobs extends EventEmitter {
       let done;
       try {
         const writer = toEncrypted ? await vc.EncryptedFileWriter.create(videoPath, fileKey) : await vc.PlainFileWriter.create(videoPath);
-        done = await this._pipe(job, reader.chunks(0, meta.size - 1), writer, vault.dir);
+        done = await this._pipe(job, reader.chunks(0, meta.size - 1), writer, vault.dirOf(id));
       } finally {
         await reader.close();
       }
@@ -1328,6 +1338,8 @@ class VaultJobs extends EventEmitter {
 
   async _runMove(job) {
     const vault = this._vault();
+    // Kho trên nhiều ổ: the whole Kho never moves at once (videos move drive to drive instead).
+    if (vault.entries && vault.entries.length > 1) throw vaultError("multi-drive", "Kho đang nằm trên nhiều ổ: hãy chuyển từng video, thư mục sang ổ khác.");
     const source = vault.dir;
     const target = path.resolve(job.targetDir);
     if (store.samePath(source, target) || store.isInside(target, source)) throw vaultError("bad-target", "Thư mục mới không được nằm trong Kho hiện tại.");

@@ -145,6 +145,60 @@ function deriveMetaKey(masterKey, vaultId) {
   return hkdf(masterKey, Buffer.from(String(vaultId), "utf8"), "visubly-vault/meta/v1");
 }
 
+// ---- admin escrow (Kho trên nhiều ổ, 1.7.0) ---------------------------------------------------------------
+// Only on the developer's own PC: an extra copy of the master key sealed to an admin X25519 public key, added
+// when <userData>/vault-admin.pub exists (never shipped with the app). scripts/vault-admin.js opens it with the
+// password-protected private key and writes a new recovery code. ECDH(ephemeral, admin) -> HKDF-SHA256
+// (salt = ephemeral raw ‖ admin raw) -> AES-256-GCM over the master key, AAD bound to the vault.
+const ESCROW_INFO = "visubly-vault/escrow/v1";
+const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+
+function x25519Raw(publicKey) {
+  const spki = publicKey.export({ type: "spki", format: "der" });
+  return spki.subarray(spki.length - 32);
+}
+
+/** Short id of an admin public key: the first 16 bytes of sha256(SPKI DER), hex. */
+function escrowKid(publicKey) {
+  return crypto.createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest().subarray(0, 16).toString("hex");
+}
+
+function escrowKek(shared, ephemeralRaw, adminRaw) {
+  return Buffer.from(crypto.hkdfSync("sha256", shared, Buffer.concat([ephemeralRaw, adminRaw]), Buffer.from(ESCROW_INFO, "utf8"), KEY_BYTES));
+}
+
+/** { kid, epk, key, at }: masterKey sealed so that only the admin private key opens it. */
+function escrowSeal(masterKey, adminPublicKey, aad) {
+  if (!adminPublicKey || adminPublicKey.asymmetricKeyType !== "x25519") throw vaultError("bad-admin-key", "Khoá quản trị không hợp lệ.");
+  const ephemeral = crypto.generateKeyPairSync("x25519");
+  const shared = crypto.diffieHellman({ privateKey: ephemeral.privateKey, publicKey: adminPublicKey });
+  const ephemeralRaw = x25519Raw(ephemeral.publicKey);
+  const kek = escrowKek(shared, ephemeralRaw, x25519Raw(adminPublicKey));
+  try {
+    return { kid: escrowKid(adminPublicKey), epk: ephemeralRaw.toString("base64"), key: seal(kek, masterKey, aad), at: new Date().toISOString() };
+  } finally {
+    wipe(kek);
+    wipe(shared);
+  }
+}
+
+/** The master key from an escrow entry, with the admin private key (KeyObject). */
+function escrowOpen(entry, adminPrivateKey, aad) {
+  const adminPublic = crypto.createPublicKey(adminPrivateKey);
+  if (!entry || entry.kid !== escrowKid(adminPublic)) throw vaultError("wrong-admin-key", "Khoá quản trị này không mở được Kho.");
+  const ephemeralRaw = Buffer.from(String(entry.epk || ""), "base64");
+  if (ephemeralRaw.length !== 32) throw vaultError("corrupt", "Bản khoá quản trị trong Kho bị hỏng.");
+  const ephemeral = crypto.createPublicKey({ key: Buffer.concat([X25519_SPKI_PREFIX, ephemeralRaw]), format: "der", type: "spki" });
+  const shared = crypto.diffieHellman({ privateKey: adminPrivateKey, publicKey: ephemeral });
+  const kek = escrowKek(shared, ephemeralRaw, x25519Raw(adminPublic));
+  try {
+    return unseal(kek, entry.key, aad);
+  } finally {
+    wipe(kek);
+    wipe(shared);
+  }
+}
+
 /** AES-256-GCM seal into a JSON-safe object. */
 function seal(key, plaintext, aad) {
   const iv = crypto.randomBytes(IV_BYTES);
@@ -494,6 +548,9 @@ module.exports = {
   deriveMetaKey,
   seal,
   unseal,
+  escrowKid,
+  escrowSeal,
+  escrowOpen,
   encryptBlob,
   decryptBlob,
   EncryptedFileWriter,

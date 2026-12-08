@@ -15,7 +15,7 @@
 
 const os = require("node:os");
 const { spawn } = require("node:child_process");
-const { lowerPriority } = require("./proc-priority");
+const { lowerPriority, idlePriority } = require("./proc-priority");
 
 const FAMILIES = {
   hevc: ["hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265"],
@@ -95,6 +95,9 @@ const KEEP_IF_RATIO = 0.9; // re-encoding must save at least 10 % of the video s
 const NEAR_MISS = 2; // best quality tried still this far below the target (heavy grain/noise) -> keep the original
 const SAMPLE_SECONDS = 4;
 const MAX_EVALUATIONS = 5;
+const MAX_STEP = 8; // the search step doubles while results keep pointing the same way, up to this
+const KEEP_REASON_NOISE = "Video này nhiều hạt hoặc nhiễu: nén lại sẽ thấy khác bản gốc nên ViSUBLY giữ nguyên bản gốc.";
+const KEEP_REASON_SMALL = "Video gốc đã được nén tốt: nén lại không nhỏ hơn đáng kể nên ViSUBLY giữ nguyên bản gốc.";
 const COPY_AUDIO = new Set(["aac", "mp3"]); // plays in Chromium and on iPhone; everything else -> AAC
 const TEXT_SUBTITLES = new Set(["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"]);
 const MAX_SUBTITLE_TRACKS = 4;
@@ -109,10 +112,11 @@ function encoderError(code, message, detail) {
   return Object.assign(new Error(message), { code, detail });
 }
 
-/** Runs ffmpeg and collects stdout (optional) + the tail of stderr. */
-function run(ffmpegPath, args, { input = null, collect = false, timeoutMs = 0, signal = null, maxBytes = MAX_SAMPLE_BYTES } = {}) {
+/** Runs ffmpeg and collects stdout (optional) + the tail of stderr. idle = "Idle" priority (quality analysis). */
+function run(ffmpegPath, args, { input = null, collect = false, timeoutMs = 0, signal = null, maxBytes = MAX_SAMPLE_BYTES, idle = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = lowerPriority(spawn(ffmpegPath, args, { windowsHide: true, stdio: [input ? "pipe" : "ignore", collect ? "pipe" : "ignore", "pipe"] }));
+    const spawned = spawn(ffmpegPath, args, { windowsHide: true, stdio: [input ? "pipe" : "ignore", collect ? "pipe" : "ignore", "pipe"] });
+    const child = idle ? idlePriority(spawned) : lowerPriority(spawned);
     const out = [];
     let outBytes = 0;
     let err = "";
@@ -395,16 +399,62 @@ function nextQuality(range, evaluations, target) {
     const estimate = Math.min(cross(g.score, b.score, target), cross(g.min, b.min, target - MIN_SAMPLE_MARGIN));
     return Math.min(worstBad - 1, Math.max(bestGood + 1, Math.floor(estimate)));
   }
+  // Same direction again (only passes, or only fails): the step doubles each time, so a hint that was off by a lot
+  // still brackets the answer in a few tries.
   if (bestGood !== null) {
     if (bestGood >= range.max) return null;
-    return Math.min(range.max, bestGood + range.step);
+    return Math.min(range.max, bestGood + grownStep(range.step, good.length));
   }
   if (worstBad <= range.min) return null;
-  return Math.max(range.min, worstBad - range.step);
+  return Math.max(range.min, worstBad - grownStep(range.step, bad.length));
+}
+
+function grownStep(step, tries) {
+  return Math.min(MAX_STEP, step * 2 ** Math.max(0, tries - 1));
 }
 
 function passes(evaluation, target) {
   return evaluation.score >= target && evaluation.min >= target - MIN_SAMPLE_MARGIN;
+}
+
+/**
+ * Keeping the original is already certain when a q fails the target although its video needs at least
+ * KEEP_IF_RATIO of the source's bitrate: every q that passes is lower (better quality = more bits), so it cannot
+ * save 10 % either and the full search would end in the same verdict. Returns that evaluation (the best-quality one)
+ * or null. Never when a passing q is already small enough (a noisy measurement must not throw a good result away).
+ */
+function certainKeep(evaluations, target, sourceKbps) {
+  if (!(sourceKbps > 0)) return null;
+  const limit = sourceKbps * KEEP_IF_RATIO;
+  if (evaluations.some((e) => passes(e, target) && e.kbps < limit)) return null;
+  const heavy = evaluations.filter((e) => !passes(e, target) && e.kbps >= limit).sort((a, b) => a.q - b.q);
+  return heavy[0] || null;
+}
+
+/** The range started from this PC's learned result { q, step } (median and spread of the last encodes). */
+function hintedRange(range, hint) {
+  const q = Math.round(Number(hint && hint.q));
+  if (!Number.isFinite(q) || q < range.min || q > range.max) return range;
+  const step = Math.max(1, Math.min(range.step, Math.round(Number(hint.step) || 1)));
+  return { ...range, start: q, step };
+}
+
+/**
+ * The quality search. evaluate(q) resolves { q, score, min, kbps }. Stops when converged (neighbouring pass/fail),
+ * after maxEvaluations, or as soon as keeping the original is certain. Returns { chosen, evaluations, keep }.
+ */
+async function searchQuality({ range, target, evaluate, sourceKbps = 0, maxEvaluations = MAX_EVALUATIONS }) {
+  const evaluations = [];
+  let keep = null;
+  let q = range.start;
+  while (q !== null && evaluations.length < maxEvaluations) {
+    if (evaluations.some((e) => e.q === q)) break; // never measure the same q twice
+    evaluations.push(await evaluate(q));
+    keep = certainKeep(evaluations, target, sourceKbps);
+    if (keep) break;
+    q = nextQuality(range, evaluations, target);
+  }
+  return { chosen: keep || chooseQuality(range, evaluations, target), evaluations, keep };
 }
 
 function chooseQuality(range, evaluations, target) {
@@ -417,9 +467,9 @@ function chooseQuality(range, evaluations, target) {
 /** Keep the original when re-encoding cannot hold the quality (even at the best q tried) or saves too little. */
 function keepVerdict(chosen, target, predictedVideoBytes, sourceVideoBytes) {
   const closeEnough = chosen.score >= target - NEAR_MISS && chosen.min >= target - MIN_SAMPLE_MARGIN - NEAR_MISS;
-  if (!closeEnough) return { keepOriginal: true, reason: "Video này nhiều hạt hoặc nhiễu: nén lại sẽ thấy khác bản gốc nên ViSUBLY giữ nguyên bản gốc." };
+  if (!closeEnough) return { keepOriginal: true, reason: KEEP_REASON_NOISE };
   if (sourceVideoBytes && predictedVideoBytes > sourceVideoBytes * KEEP_IF_RATIO) {
-    return { keepOriginal: true, reason: "Video gốc đã được nén tốt: nén lại không nhỏ hơn đáng kể nên ViSUBLY giữ nguyên bản gốc." };
+    return { keepOriginal: true, reason: KEEP_REASON_SMALL };
   }
   return { keepOriginal: false, reason: "" };
 }
@@ -434,16 +484,18 @@ function parseVmaf(stderr) {
  * Returns { encoder, q, score, minScore, targetVmaf, evaluations, videoKbps, predictedVideoBytes,
  *           sourceVideoBytes, fps, keepOriginal, reason }.
  */
-async function analyze({ ffmpegPath, src, probe, encoder, tenBitOk = true, profile = "", quality = "visual", signal = null, onProgress = () => {}, beforeStep = async () => {} }) {
+async function analyze({ ffmpegPath, src, probe, encoder, tenBitOk = true, profile = "", quality = "visual", hint = null, signal = null, onProgress = () => {}, beforeStep = async () => {} }) {
   const target = QUALITY_TARGETS[quality] || QUALITY_TARGETS.visual;
-  const range = qRange(encoder, profile);
+  const baseRange = qRange(encoder, profile);
+  const range = hintedRange(baseRange, hint);
   const duration = Number(probe && probe.duration) || 0;
   const points = samplePoints(duration);
   const sampleLen = duration > 0 ? Math.min(SAMPLE_SECONDS, duration) : SAMPLE_SECONDS;
   const height = Number(probe && probe.height) || 0;
   // VMAF's default model assumes 1080p viewing: compare 4K at 1080p.
   const vmafScale = height > 1080 ? ",scale=-2:1080:flags=bicubic" : "";
-  const evaluations = [];
+  const sourceVideoBytes = estimateSourceVideoBytes(probe);
+  const sourceKbps = duration > 0 && sourceVideoBytes > 0 ? (sourceVideoBytes * 8) / 1000 / duration : 0;
   let encodedFrames = 0;
   let encodeMs = 0;
   const totalSteps = MAX_EVALUATIONS * points.length;
@@ -458,7 +510,7 @@ async function analyze({ ffmpegPath, src, probe, encoder, tenBitOk = true, profi
       if (signal && signal.aborted) throw encoderError("cancelled", "Đã huỷ.");
       const t0 = Date.now();
       const enc = await run(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-ss", at.toFixed(3), "-t", sampleLen.toFixed(3), "-i", src,
-        "-map", "0:V:0", "-an", "-sn", "-dn", ...vArgs, "-fps_mode", "passthrough", "-f", "matroska", "pipe:1"], { collect: true, signal, timeoutMs: 10 * 60000 });
+        "-map", "0:V:0", "-an", "-sn", "-dn", ...vArgs, "-fps_mode", "passthrough", "-f", "matroska", "pipe:1"], { collect: true, signal, timeoutMs: 10 * 60000, idle: true });
       if (enc.code !== 0 || !enc.stdout || !enc.stdout.length) {
         throw encoderError("encoder-failed", "Bộ mã hoá không chạy được.", enc.stderr.slice(-1500));
       }
@@ -467,32 +519,27 @@ async function analyze({ ffmpegPath, src, probe, encoder, tenBitOk = true, profi
       bytes += enc.stdout.length;
       const vmaf = await run(ffmpegPath, ["-hide_banner", "-nostats", "-i", "pipe:0", "-ss", at.toFixed(3), "-t", sampleLen.toFixed(3), "-i", src,
         "-lavfi", `[0:v]${VMAF_ALIGN},format=yuv420p${vmafScale}[d];[1:v]${VMAF_ALIGN},format=yuv420p${vmafScale}[r];[d][r]libvmaf=n_threads=4:n_subsample=2`,
-        "-f", "null", "-"], { input: enc.stdout, signal, timeoutMs: 10 * 60000 });
+        "-f", "null", "-"], { input: enc.stdout, signal, timeoutMs: 10 * 60000, idle: true });
       const score = parseVmaf(vmaf.stderr);
       if (score === null) throw encoderError("vmaf-failed", "Không đo được chất lượng.", vmaf.stderr.slice(-1500));
       scores.push(score);
       step += 1;
       onProgress({ step, totalSteps, q, at });
     }
-    const evaluation = {
+    return {
       q,
       score: scores.reduce((a, b) => a + b, 0) / scores.length,
       min: Math.min(...scores),
       kbps: (bytes * 8) / 1000 / (sampleLen * points.length)
     };
-    evaluations.push(evaluation);
-    return evaluation;
   };
 
-  let q = range.start;
-  while (q !== null && evaluations.length < MAX_EVALUATIONS) {
-    if (!evaluations.some((e) => e.q === q)) await evaluate(q);
-    q = nextQuality(range, evaluations, target);
-  }
-  const chosen = chooseQuality(range, evaluations, target);
+  const search = await searchQuality({ range, target, evaluate, sourceKbps });
+  const { chosen, evaluations } = search;
   const predictedVideoBytes = duration > 0 ? Math.round((chosen.kbps * 1000 * duration) / 8) : 0;
-  const sourceVideoBytes = estimateSourceVideoBytes(probe);
-  const { keepOriginal, reason } = keepVerdict(chosen, target, predictedVideoBytes, sourceVideoBytes);
+  const verdict = keepVerdict(chosen, target, predictedVideoBytes, sourceVideoBytes);
+  // Stopped early: the full search would have kept the original too (certainKeep), whatever the rounding.
+  const { keepOriginal, reason } = search.keep && !verdict.keepOriginal ? { keepOriginal: true, reason: KEEP_REASON_SMALL } : verdict;
   return {
     encoder,
     profile,
@@ -507,7 +554,9 @@ async function analyze({ ffmpegPath, src, probe, encoder, tenBitOk = true, profi
     sourceVideoBytes,
     fps: encodeMs > 0 ? Math.round((encodedFrames / encodeMs) * 1000) : 0,
     keepOriginal,
-    reason
+    reason,
+    stoppedEarly: Boolean(search.keep),
+    hinted: range !== baseRange
   };
 }
 
@@ -642,6 +691,9 @@ module.exports = {
   samplePoints,
   nextQuality,
   chooseQuality,
+  certainKeep,
+  hintedRange,
+  searchQuality,
   parseVmaf,
   analyze,
   encode,

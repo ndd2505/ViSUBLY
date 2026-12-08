@@ -49,7 +49,8 @@ const checks = [
   ["vault screen hooks", vaultHooks.length >= 8 && vaultHooks.every((name) => vaultJs.includes(`function ${name}(`))],
   ["live enhance status + stutter guard", html.includes("enhance-live.js") && ["renderEnhanceChip", "enhanceGuardPaused"].every((name) => js.includes(`typeof ${name} === "function"`) && enhanceJs.includes(`function ${name}(`)) && preload.includes("video:watchGpu") && main.includes("video:watchGpu")],
   ["vault + Tiến trình are two sidebar items", js.includes('"vault-jobs": "Tiến trình"') && vaultJs.includes('data-screen="vault-jobs"') && vaultJs.includes("function renderVaultJobsScreen(") && js.includes("renderVaultJobsScreen()") && !vaultJs.includes("vs.tab")],
-  ["vault folder always hidden", vaultIpc.includes("hideVaultFolder(opened.dir") && fs.existsSync(path.join(root, "src/main/vault-hide.js"))],
+  ["vault on several drives (1.7.0)", vaultIpc.includes("VaultSet.open(") && vaultIpc.includes("vault:addMember") && preload.includes("vault:addMember") && fs.existsSync(path.join(root, "src/main/vault-set.js"))],
+  ["vault folder always hidden", (vaultIpc.includes("hideVaultFolder(opened.dir") || vaultIpc.includes("for (const entry of opened.present()) hideVaultFolder(entry.dir")) && fs.existsSync(path.join(root, "src/main/vault-hide.js"))],
   ["vault hover preview + cover picture", vaultJs.includes("function startVaultPreview(") && vaultJs.includes("function renderVaultCoverDialog(") && preload.includes("vault:setCover") && vaultIpc.includes("corsEnabled: true") && /img-src[^;]*blob:/.test(html)],
   ["vault queue: push to top / run now", preload.includes("vault:prioritizeJob") && vaultIpc.includes("jobs.prioritize(") && vaultJs.includes('data-vault="job-top"') && vaultJs.includes('data-vault="job-now"')],
   ["no demo leftovers", !/flaggedSegments|sampleCurl|renderApprove|startDownloadSimulation|visubly-app-logo-concept/.test(js)]

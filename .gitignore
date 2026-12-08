@@ -24,3 +24,5 @@ __pycache__/
 scripts/readme-media/demo/
 scripts/readme-media/frames/
 scripts/readme-media/phone-profile/
+# Admin key of the vault (scripts/vault-admin.js): own PC only, never commit
+admin-key/

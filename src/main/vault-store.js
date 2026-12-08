@@ -9,6 +9,13 @@
 //                                         imported with discardSource (deleted for good, never to the Recycle Bin)
 //   <vault>/.lock                         owner (pid/host/heartbeat), so two ViSUBLY copies never write at once
 //   <vault>/.move.json                    journal while the vault is being moved to another folder
+//   <vault>/.set/<member id>.json         Kho trên nhiều ổ (1.7.0): copies of the other drives' headers, to find
+//                                         them again (new PC / reinstall) and to repair a lost header
+//
+// Kho trên nhiều ổ: one vault folder per drive, shown as one Kho (vault-set.js). The first one keeps its id; the
+// others are created with setId = that id. Every key derivation and AAD that names the vault uses keyId
+// (setId || id), so all of them share the master key and an item folder moves between drives byte for byte.
+// The lock part of the header is the same on every drive; lockVersion / lockAt tell which copy is newest.
 "use strict";
 
 const fs = require("node:fs");
@@ -27,13 +34,15 @@ const MOVING_DIR = ".moving";
 const INCOMING_DIR = ".incoming";
 const MOVE_JOURNAL = ".move.json";
 const LOCK_FILE = ".lock";
+const SET_DIR = ".set";
 // Folder name -> { desc, cover: { kind: "auto" | "item" | "image", itemId, jpeg (base64) }, updatedAt }.
 // Sealed with the meta key while the vault has a lock (folder names and pictures are private too).
 const FOLDERS_PLAIN = "folders.json";
 const FOLDERS_SEALED = "folders.vsm";
 const DEFAULT_SUBFOLDER = "ViSUBLY Vault";
 const FORMAT = "visubly-vault";
-const VERSION = 1;
+// 2: a member of a Kho trên nhiều ổ (setId). A lone vault is still written as 1, so older versions open it.
+const VERSION = 2;
 const MAX_DEVICES = 10;
 const LOCK_STALE_MS = 3 * 60 * 1000;
 const LOCK_HEARTBEAT_MS = 60 * 1000;
@@ -188,8 +197,22 @@ async function dirStats(dir) {
 // ---- header -------------------------------------------------------------------------------------------
 
 function validHeader(header) {
-  return header && header.format === FORMAT && typeof header.id === "string" && /^[0-9a-f]{32}$/.test(header.id);
+  return Boolean(header && header.format === FORMAT && typeof header.id === "string" && /^[0-9a-f]{32}$/.test(header.id)
+    && (header.setId == null || (typeof header.setId === "string" && /^[0-9a-f]{32}$/.test(header.setId))));
 }
+
+/** The id every key and AAD of the vault is bound to: shared by all the drives of one Kho. */
+const keyIdOf = (header) => (header && header.setId) || (header && header.id) || "";
+
+/** Which copy of the lock is newer (> 0: a). */
+function compareLock(a, b) {
+  const va = Number((a && a.lockVersion) || 0);
+  const vb = Number((b && b.lockVersion) || 0);
+  if (va !== vb) return va - vb;
+  return String((a && a.lockAt) || "").localeCompare(String((b && b.lockAt) || ""));
+}
+
+const sameLock = (a, b) => JSON.stringify((a && a.lock) || null) === JSON.stringify((b && b.lock) || null);
 
 async function readHeader(dir) {
   let sawFile = false;
@@ -250,10 +273,18 @@ class Vault {
     this.heartbeat = null;
   }
 
-  static async create(dir) {
+  /** setId (+ the lock copy): a new drive of an existing Kho (vault-set.js addMember). */
+  static async create(dir, { setId = null, lock = null, lockVersion = 0, lockAt = "" } = {}) {
     const target = path.resolve(dir);
     await fsp.mkdir(path.join(target, ITEMS_DIR), { recursive: true });
-    const header = { format: FORMAT, version: VERSION, id: vc.randomId(), createdAt: new Date().toISOString(), lock: null, movedFrom: null };
+    const header = { format: FORMAT, version: setId ? 2 : 1, id: vc.randomId(), createdAt: new Date().toISOString(), lock: setId ? lock : null, movedFrom: null };
+    if (setId) {
+      header.setId = setId;
+      if (lockVersion) {
+        header.lockVersion = lockVersion;
+        header.lockAt = lockAt;
+      }
+    }
     await writeHeader(target, header);
     return new Vault(target, header);
   }
@@ -267,6 +298,26 @@ class Vault {
 
   get id() {
     return this.header.id;
+  }
+
+  /** setId || id: what the keys are bound to (the same on every drive of one Kho). */
+  get keyId() {
+    return keyIdOf(this.header);
+  }
+
+  /** The folder of the drive holding item id: always this one (vault-set.js routes between drives). */
+  dirOf() {
+    return this.dir;
+  }
+
+  /** p is this vault folder or inside it. */
+  contains(p) {
+    return samePath(p, this.dir) || isInside(p, this.dir);
+  }
+
+  /** p is inside the download staging folder (.incoming). */
+  isIncoming(p) {
+    return isInside(p, path.join(this.dir, INCOMING_DIR));
   }
 
   get hasLock() {
@@ -300,9 +351,21 @@ class Vault {
     if (this.isLocked) throw vaultError("locked", "Kho riêng đang khoá.");
   }
 
-  async _saveHeader(header) {
-    await writeHeader(this.dir, header);
-    this.header = header;
+  /** A change of the lock part bumps lockVersion (newest copy wins between drives), unless it is a copy (syncedLock). */
+  async _saveHeader(header, { syncedLock = false } = {}) {
+    let next = header;
+    if (!syncedLock && !sameLock(header, this.header)) {
+      next = { ...header, lockVersion: Number(this.header.lockVersion || 0) + 1, lockAt: new Date().toISOString() };
+    }
+    await writeHeader(this.dir, next);
+    this.header = next;
+  }
+
+  /** Takes the lock part (and its version) of another drive of the same Kho. */
+  async adoptLock(source) {
+    if (keyIdOf(source) !== this.keyId) throw vaultError("foreign", "Ổ này thuộc một Kho khác.");
+    const next = { ...this.header, lock: source.lock || null, lockVersion: Number(source.lockVersion || 0), lockAt: String(source.lockAt || "") };
+    await this._saveHeader(next, { syncedLock: true });
   }
 
   // -- owner lock file ---------------------------------------------------------------------------------
@@ -366,7 +429,7 @@ class Vault {
   _setMasterKey(mk) {
     this.lock();
     this.mk = mk;
-    this.metaKey = vc.deriveMetaKey(mk, this.id);
+    this.metaKey = vc.deriveMetaKey(mk, this.keyId);
   }
 
   /** Forgets the keys (the vault becomes locked if it has a lock). */
@@ -386,7 +449,7 @@ class Vault {
         id: device.id,
         name: String(device.name || "").slice(0, 64),
         salt: salt.toString("base64"),
-        key: vc.seal(kek, mk, aadDevice(header.id, device.id)),
+        key: vc.seal(kek, mk, aadDevice(keyIdOf(header), device.id)),
         addedAt: new Date().toISOString()
       };
     } finally {
@@ -398,7 +461,7 @@ class Vault {
     const salt = crypto.randomBytes(16);
     const kek = vc.deriveRecoveryKey(vc.parseRecoveryCode(code), salt);
     try {
-      return { salt: salt.toString("base64"), key: vc.seal(kek, mk, aadRecovery(header.id)), createdAt: new Date().toISOString() };
+      return { salt: salt.toString("base64"), key: vc.seal(kek, mk, aadRecovery(keyIdOf(header))), createdAt: new Date().toISOString() };
     } finally {
       vc.wipe(kek);
     }
@@ -411,7 +474,7 @@ class Vault {
     if (!entry) throw vaultError("no-device-pin", "Máy này chưa có mã PIN cho Kho này. Hãy mở bằng mã khôi phục.");
     const kek = await vc.derivePinKey(pin, device.secret, Buffer.from(entry.salt, "base64"), this.header.lock.kdf);
     try {
-      return vc.unseal(kek, entry.key, aadDevice(this.id, device.id));
+      return vc.unseal(kek, entry.key, aadDevice(this.keyId, device.id));
     } catch {
       throw vaultError("wrong-pin", "Sai mã PIN.");
     } finally {
@@ -452,7 +515,7 @@ class Vault {
     const recovery = this.header.lock.recovery;
     const kek = vc.deriveRecoveryKey(bytes, Buffer.from(recovery.salt, "base64"));
     try {
-      this._setMasterKey(vc.unseal(kek, recovery.key, aadRecovery(this.id)));
+      this._setMasterKey(vc.unseal(kek, recovery.key, aadRecovery(this.keyId)));
     } catch {
       throw vaultError("wrong-recovery", "Sai mã khôi phục.");
     } finally {
@@ -491,13 +554,13 @@ class Vault {
     return recoveryCode;
   }
 
-  /** Removes the lock once no item is encrypted any more (after a decrypt-all job). */
-  async removeLock() {
+  /** Removes the lock once no item is encrypted any more (after a decrypt-all job). folders: from every drive. */
+  async removeLock(folders = null) {
     this.requireUnlocked();
     if (!this.hasLock) return;
     const items = await this.listItems();
     if (items.some((item) => item.encrypted || item.broken)) throw vaultError("still-encrypted", "Vẫn còn video đang được mã hoá trong Kho.");
-    const folders = await this.readFolders();
+    if (!folders) folders = await this.readFolders();
     await this._saveHeader({ ...this.header, lock: null });
     await this.writeFolders(folders); // sealed -> plain
     this.lock();
@@ -720,7 +783,7 @@ class Vault {
     try {
       if (await exists(sealed)) {
         if (!this.metaKey) return {}; // lock removed but the file was not rewritten (crash): automatic look
-        return JSON.parse(vc.decryptBlob(this.metaKey, await fsp.readFile(sealed), `folders:${this.id}`).toString("utf8")) || {};
+        return JSON.parse(vc.decryptBlob(this.metaKey, await fsp.readFile(sealed), `folders:${this.keyId}`).toString("utf8")) || {};
       }
       if (await exists(plain)) return JSON.parse(await fsp.readFile(plain, "utf8")) || {};
     } catch (error) {
@@ -730,17 +793,19 @@ class Vault {
     return {};
   }
 
-  async writeFolders(folders) {
+  /** keepEmpty: write {} instead of deleting the file (several drives: the newest file wins, so a drive that was
+   *  away does not bring back folders that were removed meanwhile). */
+  async writeFolders(folders, { keepEmpty = false } = {}) {
     this.requireUnlocked();
     const clean = {};
     for (const [name, record] of Object.entries(folders || {})) if (name && record && typeof record === "object") clean[name] = record;
     const sealed = path.join(this.dir, FOLDERS_SEALED);
     const plain = path.join(this.dir, FOLDERS_PLAIN);
-    if (!Object.keys(clean).length) {
+    if (!Object.keys(clean).length && !keepEmpty) {
       await fsp.unlink(sealed).catch(() => {});
       await fsp.unlink(plain).catch(() => {});
     } else if (this.hasLock) {
-      await writeFileAtomic(sealed, vc.encryptBlob(this.metaKey, Buffer.from(JSON.stringify(clean), "utf8"), `folders:${this.id}`));
+      await writeFileAtomic(sealed, vc.encryptBlob(this.metaKey, Buffer.from(JSON.stringify(clean), "utf8"), `folders:${this.keyId}`));
       await fsp.unlink(plain).catch(() => {});
     } else {
       await writeFileAtomic(plain, JSON.stringify(clean));
@@ -871,7 +936,7 @@ async function inspectFolder(dir) {
     info.isVault = true;
     try {
       const vault = await Vault.open(target);
-      info.vault = { id: vault.id, hasLock: vault.hasLock, createdAt: vault.header.createdAt, ...(await vault.stats()) };
+      info.vault = { id: vault.id, keyId: vault.keyId, setId: vault.header.setId || null, hasLock: vault.hasLock, createdAt: vault.header.createdAt, ...(await vault.stats()) };
     } catch (error) {
       info.vault = { error: error.code || "broken" };
     }
@@ -907,7 +972,7 @@ async function resolveVaultFolder(dir) {
 
 /** Deletes every vault file in dir (items, staging, header, journal, lock), then the folder if it is empty. */
 async function removeVaultData(dir) {
-  for (const name of [ITEMS_DIR, TMP_DIR, MOVING_DIR, MOVE_JOURNAL, LOCK_FILE, FOLDERS_PLAIN, FOLDERS_SEALED, HEADER_FILE, HEADER_BACKUP]) {
+  for (const name of [ITEMS_DIR, TMP_DIR, MOVING_DIR, MOVE_JOURNAL, LOCK_FILE, FOLDERS_PLAIN, FOLDERS_SEALED, SET_DIR, HEADER_FILE, HEADER_BACKUP]) {
     await rmRetry(path.join(dir, name)).catch(() => {});
   }
   // Download staging: only when empty. A download still running there finishes, is refused by the moved vault
@@ -970,6 +1035,7 @@ async function recoverMove(vault) {
 
 module.exports = {
   HEADER_FILE,
+  HEADER_BACKUP,
   FOLDERS_PLAIN,
   FOLDERS_SEALED,
   ITEMS_DIR,
@@ -977,11 +1043,19 @@ module.exports = {
   MOVING_DIR,
   INCOMING_DIR,
   MOVE_JOURNAL,
+  SET_DIR,
+  LOCK_FILE,
+  FOLDERS_FILES: [FOLDERS_SEALED, FOLDERS_PLAIN],
   DEFAULT_SUBFOLDER,
   ITEM_ID_RE,
   Vault,
   readHeader,
   writeHeader,
+  validHeader,
+  keyIdOf,
+  compareLock,
+  sameLock,
+  aadRecovery,
   isVaultFolderSync,
   inspectFolder,
   resolveVaultFolder,

@@ -13,6 +13,7 @@ const { Readable } = require("node:stream");
 const vc = require("./vault-crypto");
 const { createJobMonitor } = require("./job-monitor");
 const store = require("./vault-store");
+const { VaultSet } = require("./vault-set");
 const { VaultJobs, quickFingerprint, formatBytes, DEFAULT_RESERVE } = require("./vault-jobs");
 const { VaultSession, AUTO_LOCK_CHOICES } = require("./vault-session");
 const { DeviceStore, AttemptLimiter } = require("./vault-device");
@@ -59,6 +60,7 @@ const FORMATS = ["keep", "av1", "hevc"];
 const QUALITIES = ["visual", "compact"];
 const MAX_IMPORT_FILES = 500;
 const MAX_KNOWN_DIRS = 10;
+const MAX_MEMBERS = 7; // drives besides the primary (vault-set.js MAX_MEMBERS = 8 in all)
 const FAT32_MAX = 4 * 1024 ** 3 - 1;
 const STATS_TTL_MS = 5000;
 
@@ -68,6 +70,13 @@ function sanitizeVaultSettings(input, base) {
   next.vaultKnownDirs = Array.isArray(input.vaultKnownDirs)
     ? [...new Set(input.vaultKnownDirs.filter((d) => typeof d === "string" && path.isAbsolute(d)).map((d) => path.normalize(d)))].slice(0, MAX_KNOWN_DIRS)
     : base.vaultKnownDirs;
+  // Kho trên nhiều ổ: the other drives of the Kho ({ id, dir }); the drives also list each other (.set/).
+  next.vaultMembers = Array.isArray(input.vaultMembers)
+    ? input.vaultMembers
+      .filter((m) => m && /^[0-9a-f]{32}$/.test(String(m.id)) && typeof m.dir === "string" && path.isAbsolute(m.dir))
+      .map((m) => ({ id: String(m.id), dir: path.normalize(m.dir) }))
+      .slice(0, MAX_MEMBERS)
+    : base.vaultMembers || [];
   next.vaultFormat = FORMATS.includes(input.vaultFormat) ? input.vaultFormat : base.vaultFormat;
   next.vaultQuality = QUALITIES.includes(input.vaultQuality) ? input.vaultQuality : base.vaultQuality;
   next.vaultAutoLockMin = AUTO_LOCK_CHOICES.includes(Number(input.vaultAutoLockMin)) ? Number(input.vaultAutoLockMin) : base.vaultAutoLockMin;
@@ -99,12 +108,51 @@ function sanitizeEncodeStats(input, fallback) {
   for (const [key, v] of Object.entries(input).slice(0, 48)) {
     if (!ENCODE_STAT_KEY.test(key) || !v || typeof v !== "object") continue;
     const fps = Number(v.fps);
-    if (!(fps > 0.2 && fps < 5000)) continue;
+    const hasFps = fps > 0.2 && fps < 5000;
+    const qs = sanitizeQualityHistory(v.qs);
+    if (!hasFps && !qs) continue; // an entry may hold only q results (analysed, not encoded yet)
     const analyzeSec = Number(v.analyzeSec);
-    out[key] = { fps: Math.round(fps * 10) / 10, analyzeSec: analyzeSec >= 0 && analyzeSec < 36000 ? Math.round(analyzeSec) : null, n: Math.min(1000, Math.max(1, Math.round(Number(v.n) || 1))) };
+    out[key] = {
+      fps: hasFps ? Math.round(fps * 10) / 10 : null,
+      analyzeSec: analyzeSec >= 0 && analyzeSec < 36000 ? Math.round(analyzeSec) : null,
+      n: Math.min(1000, Math.max(hasFps ? 1 : 0, Math.round(Number(v.n) || 0))),
+      ...(qs ? { qs } : {})
+    };
   }
   return out;
 }
+
+/** { visual: [q…], compact: [q…] }: the last chosen quality values (newest last), integers 0-63. */
+function sanitizeQualityHistory(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const out = {};
+  for (const quality of ["visual", "compact"]) {
+    const list = Array.isArray(input[quality]) ? input[quality].map(Number).filter((q) => Number.isInteger(q) && q >= 0 && q <= 63) : [];
+    if (list.length) out[quality] = list.slice(-QUALITY_HISTORY);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * Where to start the q search for this encoder / profile / height / quality: the median of this PC's last results
+ * and their spread as the first step. Null until MIN_QUALITY_HISTORY results exist.
+ */
+function qualityHintFrom(stats, { encoder, profile = "", height = 0, quality = "visual" } = {}) {
+  const entry = stats && stats[`${encoder}|${profile}|${encodeBucket(height)}`];
+  const list = entry && entry.qs && entry.qs[quality];
+  if (!Array.isArray(list) || list.length < MIN_QUALITY_HISTORY) return null;
+  const median = (values) => {
+    const s = values.slice().sort((a, b) => a - b);
+    const mid = Math.floor(s.length / 2);
+    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  };
+  const q = median(list);
+  const spread = median(list.map((v) => Math.abs(v - q)));
+  return { q: Math.round(q), step: Math.max(1, Math.round(spread * 1.5)) };
+}
+
+const QUALITY_HISTORY = 24; // chosen q values kept per encoder / profile / height / quality
+const MIN_QUALITY_HISTORY = 3;
 
 function encodeBucket(height) {
   const h = Number(height) || 1080;
@@ -114,6 +162,7 @@ function encodeBucket(height) {
 const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultDir: "",
   vaultKnownDirs: [],
+  vaultMembers: [],
   vaultFormat: "keep",
   vaultQuality: "visual",
   vaultAutoLockMin: 15,
@@ -193,6 +242,20 @@ function setupVault(ctx) {
 
   const settings = () => ctx.getSettings();
   const device = () => deviceStore.device();
+  // Header copies of every drive of the Kho, kept on this PC (vault-set.js).
+  const headerCopiesDir = path.join(ctx.userDataDir, "vault-headers");
+  // Admin escrow, own PC only: <userData>/vault-admin.pub put there by scripts/vault-admin.js install-pub.
+  const adminKeyFile = path.join(ctx.userDataDir, "vault-admin.pub");
+  let adminKeyCache = { mtime: -1, key: null };
+  function adminPublicKey() {
+    try {
+      const st = fs.statSync(adminKeyFile);
+      if (st.mtimeMs !== adminKeyCache.mtime) adminKeyCache = { mtime: st.mtimeMs, key: crypto.createPublicKey(fs.readFileSync(adminKeyFile, "utf8")) };
+      return adminKeyCache.key && adminKeyCache.key.asymmetricKeyType === "x25519" ? adminKeyCache.key : null;
+    } catch {
+      return null;
+    }
+  }
 
   const session = new VaultSession({
     autoLockMin: settings().vaultAutoLockMin,
@@ -212,6 +275,8 @@ function setupVault(ctx) {
     previewSettings: () => ({ enabled: settings().vaultPreview !== false, sec: settings().vaultPreviewSec || 15 }),
     previewSource: (id) => previewSource(id),
     onEncodeStats: (stat) => { recordEncodeStats(stat).catch(() => {}); },
+    onAnalyzed: (result) => { recordAnalysis(result); },
+    qualityHint: (key) => qualityHintFrom(settings().vaultEncodeStats, key),
     // Two imports side by side only where it pays off: a plain copy, or a hardware encoder (NVENC / QSV / AMF).
     parallelOk: (job) => {
       const p = parallelInfo();
@@ -416,6 +481,24 @@ function setupVault(ctx) {
     }
   }
 
+  /** Every drive of the Kho with its videos and free space (Cài đặt › Kho trên từng ổ, thanh trạng thái Kho). */
+  async function memberStates() {
+    if (!vault || !vault.isVaultSet) return [];
+    const stats = await vaultStats();
+    const per = new Map((stats.members || []).map((m) => [m.id, m]));
+    const out = [];
+    for (const m of vault.members) {
+      const st = per.get(m.id) || {};
+      out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: m.present ? await freeFor(m.dir) : null });
+    }
+    return out;
+  }
+
+  async function rememberMembers(set) {
+    const list = set.memberList();
+    if (JSON.stringify(list) !== JSON.stringify(settings().vaultMembers || [])) await ctx.saveSettings({ vaultMembers: list });
+  }
+
   async function publicState() {
     const s = settings();
     const dir = s.vaultDir || "";
@@ -434,6 +517,7 @@ function setupVault(ctx) {
       prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15 },
       waitMs: 0,
       autoLock: session.status(),
+      members: [],
       jobs: jobs.summary(),
       moving: jobs.hasMove(),
       encodeStats: s.vaultEncodeStats || {},
@@ -454,6 +538,9 @@ function setupVault(ctx) {
       devicePin: dev ? vault.hasDevicePin(dev.id) : false,
       deviceProtected: dev ? dev.protected : false,
       stats: await vaultStats(),
+      members: await memberStates(),
+      // Own PC only (scripts/vault-admin.js install-pub): the "Chìa quản trị" line in Cài đặt.
+      adminKey: Boolean(adminPublicKey()),
       mediaKey: vault.isLocked ? null : mediaKey,
       waitMs: vault.hasLock ? limiter.check(vault.id).waitMs : 0
     };
@@ -484,7 +571,7 @@ function setupVault(ctx) {
     }
     let opened;
     try {
-      opened = await store.Vault.open(dir);
+      opened = await VaultSet.open(dir, { members: settings().vaultMembers || [], copiesDir: headerCopiesDir, adminKey: adminPublicKey, log });
     } catch (error) {
       // Folder gone (drive unplugged, renamed) or no header any more -> "missing"; unreadable header -> "broken".
       vault = null;
@@ -492,7 +579,8 @@ function setupVault(ctx) {
       statusError = { code: error.code || "broken", message: status === "missing" ? `Không tìm thấy Kho tại ${dir}.` : error.message };
       return;
     }
-    const recovered = await store.recoverMove(opened).catch((error) => {
+    // A whole-Kho move (one drive only) cut short by a crash: finish it or roll it back first.
+    const recovered = opened.entries.length > 1 ? {} : await store.recoverMove(opened.primary).catch((error) => {
       log("warn", `move recovery failed: ${error.message}`);
       return {};
     });
@@ -509,6 +597,8 @@ function setupVault(ctx) {
       vault = null;
       return;
     }
+    // Same lock and folder names on every drive, header copies up to date (a drive may have been away).
+    await opened.prepare().catch((error) => log("warn", `vault drives sync failed: ${error.message}`));
     await opened.cleanupTemp().catch(() => {});
     if (carryKeyFrom && carryKeyFrom.mk && carryKeyFrom.id === opened.id) {
       opened._setMasterKey(Buffer.from(carryKeyFrom.mk));
@@ -518,7 +608,8 @@ function setupVault(ctx) {
     status = "ready";
     statusError = null;
     // Always hidden from Explorer (Hidden + System, not indexed); re-applied on every open, also after a move.
-    hideVaultFolder(opened.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+    for (const entry of opened.present()) hideVaultFolder(entry.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+    await rememberMembers(opened).catch(() => {});
     rotateMediaKey();
     if (vault.hasLock && !vault.isLocked) session.unlocked();
     else session.locked();
@@ -542,7 +633,7 @@ function setupVault(ctx) {
       known = known.filter((d) => !store.samePath(d, oldDir));
       if (!forgetOld && store.isVaultFolderSync(oldDir)) known = [oldDir, ...known];
     }
-    await ctx.saveSettings({ vaultDir: dir, vaultKnownDirs: known.slice(0, MAX_KNOWN_DIRS) });
+    await ctx.saveSettings({ vaultDir: dir, vaultKnownDirs: known.slice(0, MAX_KNOWN_DIRS), vaultMembers: [] });
     await openCurrent({ carryKeyFrom });
     jobs.onUnlocked();
     await broadcast();
@@ -596,8 +687,8 @@ function setupVault(ctx) {
     }
     if (plan.current && plan.current.available) {
       if (store.samePath(dir, plan.current.dir)) plan.kind = "same";
-      else if (store.isInside(dir, plan.current.dir)) plan.blocked = { code: "inside-vault", message: "Thư mục mới không được nằm trong Kho hiện tại." };
-      else if (store.isInside(plan.current.dir, dir) && resolved.kind === "existing") plan.blocked = { code: "nested", message: "Không thể chọn một Kho chứa Kho hiện tại." };
+      else if (vault.contains(dir)) plan.blocked = { code: "inside-vault", message: "Thư mục mới không được nằm trong Kho hiện tại." };
+      else if (vault.entries.some((e) => store.isInside(e.dir, dir)) && resolved.kind === "existing") plan.blocked = { code: "nested", message: "Không thể chọn một Kho chứa Kho hiện tại." };
     }
     if (jobs.isActive()) plan.blocked = plan.blocked || { code: "busy", message: "Hãy chờ các việc trong Tiến trình xong hoặc huỷ chúng trước khi đổi thư mục Kho." };
 
@@ -606,13 +697,18 @@ function setupVault(ctx) {
     if (volume.driveType === "removable") plan.warnings.push({ code: "removable", message: "Đây là ổ rời (USB). Khi rút ổ, Kho sẽ không mở được." });
     if (volume.driveType === "network") plan.warnings.push({ code: "network", message: "Đây là ổ mạng: có thể chậm và mất kết nối." });
     if (volume.fs === "FAT32") plan.warnings.push({ code: "fat32", message: "Ổ này định dạng FAT32 nên không chứa được video lớn hơn 4 GB." });
+    // 1.7.0: a new Kho never goes to a USB drive / memory card or a FAT32 drive (one that is already there still opens).
+    const driveRule = volume.driveType === "removable" ? "Ổ rời (USB, thẻ nhớ) không dùng làm Kho." : volume.fs === "FAT32" ? "Ổ định dạng FAT32 không chứa được video lớn hơn 4 GB: không dùng làm Kho." : null;
+    if (driveRule && plan.kind === "create") plan.blocked = plan.blocked || { code: "drive-type", message: driveRule };
 
     const current = plan.current;
     if (current && current.available && plan.kind !== "same") {
       plan.sameVolume = await store.sameVolume(current.dir, dir);
       const hasData = current.count > 0;
       if (plan.kind === "create") {
-        const moveBlocked = volume.fs === "FAT32" && current.largest > FAT32_MAX
+        const moveBlocked = vault && vault.entries.length > 1
+          ? "Kho đang nằm trên nhiều ổ: hãy chuyển từng video, thư mục sang ổ khác."
+          : volume.fs === "FAT32" && current.largest > FAT32_MAX
           ? "Kho có video lớn hơn 4 GB, ổ FAT32 không chứa được."
           : !plan.sameVolume && plan.free && plan.free.free < current.bytes + DEFAULT_RESERVE
             ? `Cần ${formatBytes(current.bytes)} (cộng ${formatBytes(DEFAULT_RESERVE)} dự phòng), ổ mới chỉ còn ${formatBytes(plan.free.free)}.`
@@ -794,7 +890,7 @@ function setupVault(ctx) {
         continue;
       }
       if (stat.isDirectory()) {
-        if (store.isVaultFolderSync(p) || store.samePath(p, v.dir) || store.isInside(p, v.dir)) {
+        if (store.isVaultFolderSync(p) || v.contains(p)) {
           skipped += 1;
           continue;
         }
@@ -841,7 +937,7 @@ function setupVault(ctx) {
       try {
         const stat = await fs.promises.stat(c.path);
         entry.size = stat.size;
-        if (store.isInside(c.path, v.dir)) return { ...entry, error: { code: "inside-vault", message: "Đã nằm trong thư mục Kho." } };
+        if (v.contains(c.path)) return { ...entry, error: { code: "inside-vault", message: "Đã nằm trong thư mục Kho." } };
         if (!entry.subtitles.length && ctx.findSubtitle) {
           const sub = await ctx.findSubtitle(c.path).catch(() => null);
           if (sub) entry.subtitles = [sub];
@@ -984,7 +1080,7 @@ function setupVault(ctx) {
   function stagingJob(id) {
     const job = jobs.list().find((j) => j.id === id);
     if (!job || job.type !== "import" || !job.options || !job.options.discardSource || !job.source) return null;
-    if (!vault || !store.isInside(job.source.path, path.join(vault.dir, store.INCOMING_DIR))) return null;
+    if (!vault || !vault.isIncoming(job.source.path)) return null;
     return job;
   }
 
@@ -1120,18 +1216,43 @@ function setupVault(ctx) {
   }
 
   /** Average of the last encodes (newer ones weigh half), per encoder / profile / height: the queue estimate learns this PC. */
-  async function recordEncodeStats({ encoder, profile = "", height = 0, fps, analyzeSec } = {}) {
-    if (!encoder || !(fps > 0)) return;
+  // Both lanes may finish at the same moment: stat updates run one after the other so neither overwrites the other.
+  let statsWrites = Promise.resolve();
+  function updateEncodeStats(change) {
+    statsWrites = statsWrites.then(async () => {
+      const all = { ...(settings().vaultEncodeStats || {}) };
+      if (change(all) === false) return;
+      await ctx.saveSettings({ vaultEncodeStats: all });
+    }).catch((error) => log("warn", `encode stats: ${error.message}`));
+    return statsWrites;
+  }
+
+  function recordEncodeStats({ encoder, profile = "", height = 0, fps, analyzeSec } = {}) {
+    if (!encoder || !(fps > 0)) return Promise.resolve();
     const key = `${encoder}|${profile}|${encodeBucket(height)}`;
-    const all = { ...(settings().vaultEncodeStats || {}) };
-    const old = all[key];
-    const mix = (a, b) => (a > 0 ? a * 0.5 + b * 0.5 : b);
-    all[key] = {
-      fps: mix(old && old.fps, fps),
-      analyzeSec: analyzeSec >= 0 ? mix(old && old.analyzeSec, analyzeSec) : (old ? old.analyzeSec : null),
-      n: ((old && old.n) || 0) + 1
-    };
-    await ctx.saveSettings({ vaultEncodeStats: all });
+    return updateEncodeStats((all) => {
+      const old = all[key];
+      const mix = (a, b) => (a > 0 ? a * 0.5 + b * 0.5 : b);
+      all[key] = {
+        ...(old || {}),
+        fps: mix(old && old.fps, fps),
+        analyzeSec: analyzeSec >= 0 ? mix(old && old.analyzeSec, analyzeSec) : (old ? old.analyzeSec : null),
+        n: ((old && old.n) || 0) + 1
+      };
+    });
+  }
+
+  /** Remembers where the q search ended (clean results only: reached the target, re-encoded). */
+  function recordAnalysis({ encoder, profile = "", height = 0, quality = "visual", q, keptOriginal, reachedTarget } = {}) {
+    if (!encoder || keptOriginal || !reachedTarget || !Number.isInteger(q)) return Promise.resolve();
+    const key = `${encoder}|${profile}|${encodeBucket(height)}`;
+    const which = quality === "compact" ? "compact" : "visual";
+    return updateEncodeStats((all) => {
+      const old = all[key] || { fps: null, analyzeSec: null, n: 0 };
+      const qs = { ...(old.qs || {}) };
+      qs[which] = [...(qs[which] || []), q].slice(-QUALITY_HISTORY);
+      all[key] = { ...old, qs };
+    });
   }
 
   // ---- jobs side effects ------------------------------------------------------------------------------
@@ -1218,7 +1339,7 @@ function setupVault(ctx) {
 
   function importDownload({ file, title = "", format, quality, downloadId, group = "", srcKeys = null }) {
     requireReadyForDownloads();
-    if (!file || !store.isInside(file, path.join(vault.dir, store.INCOMING_DIR))) {
+    if (!file || !vault.isIncoming(file)) {
       throw vc.vaultError("bad-source", "File tải về không nằm trong thư mục chờ của Kho riêng.");
     }
     const s = settings();
@@ -1330,6 +1451,8 @@ function setupVault(ctx) {
         current,
         dir: plan ? plan.dir : "",
         kind: plan ? plan.kind : "",
+        // A Kho already at the drive root (first-run screen: "Tìm thấy Kho có sẵn"): keyId groups the drives of one Kho.
+        existing: plan && plan.existing ? { ...plan.existing } : null,
         blocked: plan ? plan.blocked : null,
         move: plan && plan.options ? plan.options.move || null : null,
         warnings: plan ? plan.warnings.map((w) => w.message) : [],
@@ -1338,6 +1461,71 @@ function setupVault(ctx) {
     }
     const stats = vault && status === "ready" ? await vaultStats(true) : { count: 0, bytes: 0 };
     return { drives: out, current: { dir: vault ? vault.dir : "", count: stats.count, bytes: stats.bytes } };
+  });
+  // ---- Kho trên nhiều ổ (Cài đặt › Kho trên từng ổ) ----------------------------------------------------
+  function addBlocked(d) {
+    if (d.driveType === "removable") return "Ổ rời (USB, thẻ nhớ) không dùng làm Kho.";
+    if (d.driveType === "network") return "Ổ mạng không dùng làm Kho.";
+    if (d.fs === "FAT32") return "Ổ định dạng FAT32 không chứa được video lớn hơn 4 GB.";
+    if (d.free < DEFAULT_RESERVE) return `Ổ còn dưới ${formatBytes(DEFAULT_RESERVE)} trống.`;
+    return null;
+  }
+  handle("vault:drives", async () => {
+    const drives = await listDrives();
+    const members = await memberStates();
+    return {
+      members,
+      drives: drives.map((d) => {
+        const member = members.find((m) => m.root === d.root.toUpperCase()) || null;
+        const reason = member ? "Ổ này đã có trong Kho." : addBlocked(d);
+        return { ...d, member, system: Boolean(process.env.SystemDrive && d.letter === process.env.SystemDrive.toUpperCase()), add: { allowed: !reason, reason } };
+      })
+    };
+  });
+  handle("vault:addMember", async ({ dir } = {}) => {
+    const v = requireOpen();
+    let target = path.resolve(String(dir || ""));
+    // A drive picked as a whole (F:\): the Kho goes to F:\ViSUBLY Vault.
+    if (path.parse(target).root === target) target = path.join(target, store.DEFAULT_SUBFOLDER);
+    const blocked = blockedReason(target);
+    if (blocked) throw vaultError(blocked.code, blocked.message);
+    const volume = await volumeInfo(target);
+    const reason = addBlocked({ ...volume, free: Infinity });
+    if (reason) throw vaultError("drive-type", reason);
+    const free = await freeFor(target);
+    if (free && free.free < DEFAULT_RESERVE) throw vaultError("disk-full", `Ổ còn dưới ${formatBytes(DEFAULT_RESERVE)} trống.`);
+    const member = await v.addMember(target);
+    hideVaultFolder(member.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+    await rememberMembers(v);
+    statsCache = null;
+    log("info", `vault drive ${member.created ? "added" : "attached again"}: ${path.parse(member.dir).root}`);
+    await broadcast();
+    return { member };
+  });
+  handle("vault:removeMember", async ({ id, forget = false } = {}) => {
+    const v = requireOpen();
+    if (jobs.isActive()) throw vaultError("busy", "Hãy chờ các việc trong Tiến trình xong rồi gỡ ổ.");
+    const removed = await v.removeMember(String(id || ""), { forget: Boolean(forget) });
+    await rememberMembers(v);
+    statsCache = null;
+    await broadcast();
+    return { removed };
+  });
+  // "Đặt làm Kho chính": another drive of the same Kho becomes settings.vaultDir (same keys, no PIN asked).
+  handle("vault:setPrimary", async ({ id } = {}) => {
+    const v = requireOpen();
+    if (jobs.isActive()) throw vaultError("busy", "Hãy chờ các việc trong Tiến trình xong.");
+    const entry = v.entries.find((e) => e.id === String(id || "") && e.vault);
+    if (!entry) throw vaultError("drive-missing", "Không thấy ổ này.");
+    if (entry.primary) return {};
+    const others = v.entries.filter((e) => e !== entry).map((e) => ({ id: e.id, dir: e.dir }));
+    await v.release();
+    vault = null;
+    await ctx.saveSettings({ vaultDir: entry.dir, vaultMembers: others });
+    await openCurrent({ carryKeyFrom: v });
+    jobs.onUnlocked();
+    await broadcast();
+    return {};
   });
   handle("vault:setFolder", async (arg) => {
     const result = await setFolder(arg);
@@ -1492,7 +1680,7 @@ function setupVault(ctx) {
     session.touch();
     await ctx.saveSettings({ vaultDeleteOriginal: Boolean(deleteOriginal) });
     const clean = files
-      .filter((f) => f && typeof f.path === "string" && path.isAbsolute(f.path) && !store.isInside(f.path, v.dir))
+      .filter((f) => f && typeof f.path === "string" && path.isAbsolute(f.path) && !v.contains(f.path))
       .map((f) => ({
         path: f.path,
         size: Number(f.size) || 0,
@@ -1751,4 +1939,4 @@ function setupVault(ctx) {
   };
 }
 
-module.exports = { setupVault, SCHEME, SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings, parseRange };
+module.exports = { setupVault, SCHEME, SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings, sanitizeEncodeStats, qualityHintFrom, parseRange };

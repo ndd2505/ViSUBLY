@@ -1,0 +1,738 @@
+// Kho trên nhiều ổ (1.7.0): one vault folder per drive, shown and used as one Kho. VaultSet has the same API as
+// Vault (vault-store.js), so vault-ipc, vault-jobs and the iPhone Remote work on it unchanged. No Electron:
+// tested by scripts/test-vault-set.js.
+//
+//   primary   the drive at settings.vaultDir. It must be there to open the Kho; new videos go to it (GĐ 3 adds
+//             the choice of drive). Any drive of the Kho can be the primary: they all share keyId / the master key.
+//   members   every drive, primary included: { id, dir, vault, state }. A drive that is not there (unplugged,
+//             letter changed, broken header) stays listed with vault = null; its videos are simply not listed.
+//   lock      the same lock part on every drive. A PIN change while a drive is away is copied to it when it is
+//             back (newest lockVersion wins, syncLock). Setting or removing the PIN needs every drive.
+//   folders   folder names / covers: written to every drive; the newest file wins when a drive comes back.
+//   copies    every drive keeps the other drives' headers in .set/, and this PC keeps them in userData too:
+//             a reinstall still finds every drive, and a lost header is rebuilt from a copy.
+//   escrow    own PC only: when <userData>/vault-admin.pub exists, the lock also holds the master key sealed
+//             to that key (scripts/vault-admin.js recover). Never added on other PCs.
+"use strict";
+
+const fs = require("node:fs");
+const fsp = fs.promises;
+const path = require("node:path");
+const vc = require("./vault-crypto");
+const store = require("./vault-store");
+
+const { vaultError } = vc;
+const STAGE_NAME = /^([0-9a-f]{32})(\.new)?$/;
+const MAX_MEMBERS = 8;
+const MAX_ESCROW = 4;
+
+const aadEscrow = (keyId, kid) => `visubly-vault:${keyId}:escrow:${kid}`;
+
+function driveRoot(dir) {
+  return path.parse(path.resolve(String(dir || ""))).root.toUpperCase();
+}
+
+async function readJson(file) {
+  try {
+    return JSON.parse(await fsp.readFile(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** Header copies in a folder: [{ dir, savedAt, header }] (valid headers only). */
+async function readCopies(dir) {
+  let names = [];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (!/^[0-9a-f]{32}\.json$/.test(name)) continue;
+    const record = await readJson(path.join(dir, name));
+    if (record && typeof record.dir === "string" && path.isAbsolute(record.dir) && store.validHeader(record.header)) out.push(record);
+  }
+  return out;
+}
+
+/** Every header copy kept on this PC (userData/vault-headers/<keyId>/<member id>.json). */
+async function readLocalCopies(copiesDir) {
+  if (!copiesDir) return [];
+  let sets = [];
+  try {
+    sets = await fsp.readdir(copiesDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of sets) if (/^[0-9a-f]{32}$/.test(name)) out.push(...(await readCopies(path.join(copiesDir, name))));
+  return out;
+}
+
+const newestCopy = (records) => records.slice().sort((a, b) => String(b.savedAt || "").localeCompare(String(a.savedAt || "")))[0] || null;
+
+/**
+ * Opens dir; a folder that still has its videos (items/) but lost its header gets it back from a copy.
+ * pick(records) chooses the copy that belongs there.
+ */
+async function openOrRepair(dir, copies, pick, log) {
+  try {
+    return await store.Vault.open(dir);
+  } catch (error) {
+    if (!["not-vault", "broken"].includes(error.code) || !fs.existsSync(path.join(dir, store.ITEMS_DIR))) throw error;
+    const record = newestCopy(pick(copies));
+    if (!record) throw error;
+    await store.writeHeader(dir, record.header);
+    if (log) log("warn", `vault header rebuilt from a copy (${dir})`);
+    return store.Vault.open(dir);
+  }
+}
+
+class VaultSet {
+  /**
+   * @param {object} o
+   * @param {Array<object>} o.entries   [{ id, dir, vault, state, error, primary }], primary first
+   * @param {string} [o.copiesDir]      userData/vault-headers
+   * @param {() => (import("node:crypto").KeyObject|null)} [o.adminKey]  admin public key (own PC only)
+   * @param {(level: string, message: string) => void} [o.log]
+   * @param {(a: string, b: string) => Promise<boolean>} [o.sameDrive]  tests: temp folders all sit on one drive
+   */
+  constructor({ entries, copiesDir = "", adminKey = null, log = null, sameDrive = null }) {
+    this.entries = entries;
+    this.o = { copiesDir, adminKey, log, sameDrive };
+    this.itemMap = new Map(); // item id -> entry
+    this.isVaultSet = true;
+  }
+
+  /**
+   * Opens the Kho whose primary drive is primaryDir. members: [{ id, dir }] remembered by this PC; the drives
+   * listed in the primary's .set/ are added (new PC, reinstall). Only reads, except a header rebuilt from a copy:
+   * the rest of the repairs (lock, folders, copies) wait for prepare(), after acquire().
+   */
+  static async open(primaryDir, { members = [], copiesDir = "", adminKey = null, log = null, sameDrive = null } = {}) {
+    const local = await readLocalCopies(copiesDir);
+    const primary = await openOrRepair(path.resolve(primaryDir), local, (all) => all.filter((r) => store.samePath(r.dir, primaryDir)), log);
+    const keyId = primary.keyId;
+    const onDrive = await readCopies(path.join(primary.dir, store.SET_DIR));
+    const copies = [...onDrive, ...local].filter((r) => store.keyIdOf(r.header) === keyId);
+    const wanted = new Map();
+    for (const m of members) if (m && /^[0-9a-f]{32}$/.test(String(m.id)) && typeof m.dir === "string" && path.isAbsolute(m.dir)) wanted.set(m.id, path.resolve(m.dir));
+    for (const r of onDrive) if (store.keyIdOf(r.header) === keyId && !wanted.has(r.header.id)) wanted.set(r.header.id, path.resolve(r.dir));
+    wanted.delete(primary.id);
+    const entries = [{ id: primary.id, dir: primary.dir, vault: primary, state: "ready", error: null, primary: true }];
+    for (const [id, dir] of [...wanted].slice(0, MAX_MEMBERS - 1)) {
+      if (store.samePath(dir, primary.dir)) continue;
+      entries.push(await VaultSet._openMember(id, dir, keyId, copies, log));
+    }
+    return new VaultSet({ entries, copiesDir, adminKey, log, sameDrive });
+  }
+
+  static async _openMember(id, dir, keyId, copies, log) {
+    const entry = { id, dir, vault: null, state: "missing", error: null, primary: false };
+    if (!fs.existsSync(dir)) {
+      entry.error = { code: "drive-missing", message: `Không thấy ổ ${driveRoot(dir)}` };
+      return entry;
+    }
+    try {
+      const vault = await openOrRepair(dir, copies, (all) => all.filter((r) => r.header.id === id), log);
+      if (vault.keyId !== keyId || vault.id !== id) {
+        entry.state = "foreign";
+        entry.error = { code: "foreign", message: "Thư mục này giờ là một Kho khác." };
+        return entry;
+      }
+      entry.vault = vault;
+      entry.state = "ready";
+    } catch (error) {
+      entry.state = error.code === "not-vault" ? "missing" : "broken";
+      entry.error = { code: error.code || "broken", message: error.message };
+    }
+    return entry;
+  }
+
+  // ---- who is where ---------------------------------------------------------------------------------------
+
+  get primaryEntry() {
+    return this.entries[0];
+  }
+
+  get primary() {
+    return this.entries[0].vault;
+  }
+
+  /** Drives that are here and open. */
+  present() {
+    return this.entries.filter((e) => e.vault);
+  }
+
+  /** For the screens: every drive of the Kho. */
+  get members() {
+    return this.entries.map((e) => ({ id: e.id, dir: e.dir, root: driveRoot(e.dir), primary: Boolean(e.primary), present: Boolean(e.vault), state: e.state, error: e.error }));
+  }
+
+  /** What settings.vaultMembers keeps: the drives other than the primary. */
+  memberList() {
+    return this.entries.filter((e) => !e.primary).map((e) => ({ id: e.id, dir: e.dir }));
+  }
+
+  /** One folder per drive: same letter, or (for a drive that is here) the same volume. */
+  async _sameDrive(dir, entry) {
+    if (this.o.sameDrive) return this.o.sameDrive(dir, entry.dir);
+    if (driveRoot(dir) === driveRoot(entry.dir)) return true;
+    return Boolean(entry.vault) && store.sameVolume(dir, entry.dir);
+  }
+
+  _requireAll(message) {
+    const away = this.entries.find((e) => !e.vault);
+    if (away) throw vaultError("drive-missing", `${message} (không thấy ổ ${driveRoot(away.dir)}).`);
+  }
+
+  _entryByPath(p) {
+    return this.present().find((e) => store.samePath(p, e.dir) || store.isInside(p, e.dir)) || null;
+  }
+
+  /** The drive holding item id, or null. */
+  _find(id) {
+    const known = this.itemMap.get(id);
+    if (known && known.vault && fs.existsSync(known.vault.itemDir(id))) return known;
+    for (const e of this.present()) {
+      if (fs.existsSync(e.vault.itemDir(id))) {
+        this.itemMap.set(id, e);
+        return e;
+      }
+    }
+    return null;
+  }
+
+  /** The drive holding item id; the primary when no drive has it (its errors, like not-found, are the right ones). */
+  _of(id) {
+    return this._find(id) || this.primaryEntry;
+  }
+
+  // ---- Vault API: identity and keys -----------------------------------------------------------------------
+
+  get id() {
+    return this.primary.keyId;
+  }
+
+  get keyId() {
+    return this.primary.keyId;
+  }
+
+  get dir() {
+    return this.primary.dir;
+  }
+
+  get header() {
+    return this.primary.header;
+  }
+
+  get mk() {
+    return this.primary.mk;
+  }
+
+  get metaKey() {
+    return this.primary.metaKey;
+  }
+
+  get uiLocked() {
+    return this.primary.uiLocked;
+  }
+
+  get hasLock() {
+    return this.primary.hasLock;
+  }
+
+  get isLocked() {
+    return this.primary.isLocked;
+  }
+
+  get hasKey() {
+    return this.primary.hasKey;
+  }
+
+  requireKey() {
+    this.primary.requireKey();
+  }
+
+  requireUnlocked() {
+    this.primary.requireUnlocked();
+  }
+
+  hasDevicePin(deviceId) {
+    return this.primary.hasDevicePin(deviceId);
+  }
+
+  lockUi() {
+    for (const e of this.present()) e.vault.lockUi();
+  }
+
+  lock() {
+    for (const e of this.present()) e.vault.lock();
+  }
+
+  _setMasterKey(mk) {
+    this.primary._setMasterKey(mk);
+    this._shareKey();
+  }
+
+  /** The primary's keys to every other drive (each keeps and wipes its own copy). */
+  _shareKey() {
+    const p = this.primary;
+    for (const e of this.present()) {
+      if (e.vault === p) continue;
+      if (p.mk) e.vault._setMasterKey(Buffer.from(p.mk));
+      else e.vault.lock();
+    }
+  }
+
+  async _saveHeader(header, opts) {
+    await this.primary._saveHeader(header, opts);
+    await this._spreadLock();
+  }
+
+  /** The primary's lock part to every other drive that is here. */
+  async _spreadLock() {
+    const source = this.primary.header;
+    for (const e of this.present()) {
+      if (e.vault === this.primary) continue;
+      const h = e.vault.header;
+      if (store.sameLock(h, source) && Number(h.lockVersion || 0) === Number(source.lockVersion || 0)) continue;
+      await e.vault.adoptLock(source);
+    }
+    await this.writeCopies().catch((error) => this._log("warn", `header copies: ${error.message}`));
+  }
+
+  async unlockWithPin(pin, device) {
+    await this.primary.unlockWithPin(pin, device);
+    this._shareKey();
+    await this.ensureEscrow().catch((error) => this._log("warn", `escrow: ${error.message}`));
+  }
+
+  async verifyPin(pin, device) {
+    return this.primary.verifyPin(pin, device);
+  }
+
+  async unlockWithRecovery(code) {
+    await this.primary.unlockWithRecovery(code);
+    this._shareKey();
+    await this.ensureEscrow().catch((error) => this._log("warn", `escrow: ${error.message}`));
+  }
+
+  async setDevicePin(pin, device) {
+    await this.primary.setDevicePin(pin, device);
+    await this._spreadLock();
+  }
+
+  async changePin(oldPin, newPin, device) {
+    await this.primary.changePin(oldPin, newPin, device);
+    await this._spreadLock();
+  }
+
+  async newRecoveryCode() {
+    const code = await this.primary.newRecoveryCode();
+    await this._spreadLock();
+    return code;
+  }
+
+  /** Same lock and master key on every drive, so every drive is needed. */
+  async enableLock(pin, device) {
+    this._requireAll("Cần cắm đủ các ổ của Kho để đặt mã PIN");
+    const folders = await this.readFolders();
+    const result = await this.primary.enableLock(pin, device);
+    for (const e of this.present()) if (e.vault !== this.primary) await e.vault.adoptLock(this.primary.header);
+    this._shareKey();
+    await this.writeFolders(folders);
+    await this.ensureEscrow().catch((error) => this._log("warn", `escrow: ${error.message}`));
+    await this.writeCopies().catch(() => {});
+    return result;
+  }
+
+  async removeLock() {
+    if (!this.hasLock) return;
+    this._requireAll("Cần cắm đủ các ổ của Kho để bỏ mã PIN");
+    this.requireUnlocked();
+    const items = await this.listItems();
+    if (items.some((item) => item.encrypted || item.broken)) throw vaultError("still-encrypted", "Vẫn còn video đang được mã hoá trong Kho.");
+    const folders = await this.readFolders();
+    for (const e of this.present()) await e.vault.removeLock(folders);
+    await this.writeCopies().catch(() => {});
+  }
+
+  /** Own PC only: the master key sealed to the admin key in the lock part, once per admin key. */
+  async ensureEscrow() {
+    const adminKey = this.o.adminKey ? this.o.adminKey() : null;
+    const p = this.primary;
+    if (!adminKey || !p.hasLock || !p.mk) return false;
+    const kid = vc.escrowKid(adminKey);
+    const lock = p.header.lock;
+    if ((lock.escrow || []).some((e) => e && e.kid === kid)) return false;
+    const entry = vc.escrowSeal(p.mk, adminKey, aadEscrow(p.keyId, kid));
+    const escrow = [...(lock.escrow || []).filter((e) => e && e.kid !== kid), entry].slice(-MAX_ESCROW);
+    await p._saveHeader({ ...p.header, lock: { ...lock, escrow } });
+    await this._spreadLock();
+    this._log("info", "admin escrow added to the vault lock");
+    return true;
+  }
+
+  // ---- owner lock files --------------------------------------------------------------------------------------
+
+  /** The primary must be free (throws in-use); a drive held by another ViSUBLY is left out. */
+  async acquire(opts) {
+    await this.primary.acquire(opts);
+    for (const e of this.present()) {
+      if (e.vault === this.primary) continue;
+      try {
+        await e.vault.acquire(opts);
+      } catch (error) {
+        e.vault = null;
+        e.state = error.code === "in-use" ? "in-use" : "broken";
+        e.error = { code: error.code || "failed", message: error.message };
+      }
+    }
+  }
+
+  async release() {
+    for (const e of this.present()) await e.vault.release();
+  }
+
+  releaseSync() {
+    for (const e of this.present()) e.vault.releaseSync();
+  }
+
+  /** After acquire(): same lock and folders on every drive, header copies up to date. */
+  async prepare() {
+    await this.syncLock();
+    await this.syncFolders();
+    await this.writeCopies();
+  }
+
+  /** Newest lock part wins (a PIN changed while a drive was away). */
+  async syncLock() {
+    const present = this.present();
+    if (present.length < 2) return false;
+    let newest = present[0];
+    for (const e of present) if (store.compareLock(e.vault.header, newest.vault.header) > 0) newest = e;
+    const source = newest.vault.header;
+    let changed = false;
+    for (const e of present) {
+      if (e === newest) continue;
+      const h = e.vault.header;
+      if (store.sameLock(h, source) && Number(h.lockVersion || 0) === Number(source.lockVersion || 0)) continue;
+      if (!source.lock && h.lock) {
+        // Never drop the lock of a drive that still has encrypted videos (their key would be lost).
+        const st = await e.vault.stats();
+        if (st.count > (st.plain || 0)) {
+          this._log("warn", `lock not copied: ${e.dir} still has encrypted videos`);
+          continue;
+        }
+      }
+      await e.vault.adoptLock(source);
+      changed = true;
+    }
+    if (changed && newest.vault !== this.primary && this.primary.mk) this._shareKey();
+    return changed;
+  }
+
+  /** The newest folder file (names, covers) to every drive: a byte copy, no key needed. */
+  async syncFolders() {
+    const present = this.present();
+    if (present.length < 2) return;
+    let best = null;
+    for (const e of present) {
+      for (const name of store.FOLDERS_FILES) {
+        try {
+          const st = await fsp.stat(path.join(e.dir, name));
+          if (!best || st.mtimeMs > best.mtime) best = { e, name, mtime: st.mtimeMs };
+        } catch {}
+      }
+    }
+    if (!best) return;
+    const data = await fsp.readFile(path.join(best.e.dir, best.name));
+    for (const e of present) {
+      if (e === best.e) continue;
+      let same = false;
+      try {
+        same = (await fsp.readFile(path.join(e.dir, best.name))).equals(data);
+      } catch {}
+      if (!same) await store.writeFileAtomic(path.join(e.dir, best.name), data);
+      for (const other of store.FOLDERS_FILES) if (other !== best.name) await fsp.unlink(path.join(e.dir, other)).catch(() => {});
+    }
+  }
+
+  /** Every drive keeps the other drives' headers in .set/; this PC keeps all of them in userData. */
+  async writeCopies() {
+    const present = this.present();
+    const savedAt = new Date().toISOString();
+    const names = new Set(this.entries.map((e) => `${e.id}.json`));
+    for (const e of present) {
+      const setDir = path.join(e.dir, store.SET_DIR);
+      let existing = [];
+      try {
+        existing = await fsp.readdir(setDir);
+      } catch {}
+      for (const name of existing) if (!names.has(name) || name === `${e.id}.json`) await fsp.rm(path.join(setDir, name), { force: true }).catch(() => {});
+      const others = present.filter((o) => o !== e);
+      if (!others.length) continue;
+      await fsp.mkdir(setDir, { recursive: true });
+      for (const o of others) await store.writeFileAtomic(path.join(setDir, `${o.id}.json`), JSON.stringify({ dir: o.dir, savedAt, header: o.vault.header }));
+    }
+    if (this.o.copiesDir) {
+      const dir = path.join(this.o.copiesDir, this.id);
+      await fsp.mkdir(dir, { recursive: true });
+      let existing = [];
+      try {
+        existing = await fsp.readdir(dir);
+      } catch {}
+      for (const name of existing) if (!names.has(name)) await fsp.rm(path.join(dir, name), { force: true }).catch(() => {});
+      for (const o of present) await store.writeFileAtomic(path.join(dir, `${o.id}.json`), JSON.stringify({ dir: o.dir, savedAt, header: o.vault.header }));
+    }
+  }
+
+  // ---- adding / removing a drive -----------------------------------------------------------------------------
+
+  /**
+   * Adds a drive: dir is created as a vault with this Kho's setId and lock, or an existing drive of this Kho is
+   * attached again. One folder per drive. The vault must be unlocked when it has a PIN (folders are sealed).
+   * The caller checks the drive type (no USB, no FAT32, no network drive).
+   */
+  async addMember(dir) {
+    const p = this.primary;
+    if (p.hasLock && !p.mk) throw vaultError("locked", "Hãy mở khoá Kho trước.");
+    const resolved = await store.resolveVaultFolder(path.resolve(String(dir || "")));
+    if (resolved.kind === "invalid") throw vaultError("invalid", "Không dùng được thư mục này.");
+    const found = resolved.kind === "existing" ? await store.readHeader(resolved.dir).catch(() => null) : null;
+    if (resolved.kind === "existing" && !found) throw vaultError("broken", "Kho ở thư mục này bị hỏng hoặc được tạo bởi phiên bản ViSUBLY mới hơn.");
+    if (found && store.keyIdOf(found) !== this.id) throw vaultError("other-vault", "Ổ này đã có một Kho khác. Hãy chọn thư mục khác.");
+    // A drive of this Kho coming back (forgotten, or its letter changed): attached again in its old place.
+    const back = found ? this.entries.find((e) => e.id === found.id) : null;
+    if (back && back.vault) {
+      if (store.samePath(back.dir, resolved.dir)) return { id: back.id, dir: back.dir, created: false };
+      throw vaultError("duplicate", "Ổ này là bản chép của một ổ đang có trong Kho.");
+    }
+    if (!back && this.entries.length >= MAX_MEMBERS) throw vaultError("too-many", `Kho có tối đa ${MAX_MEMBERS} ổ.`);
+    for (const e of this.entries) {
+      if (e === back) continue;
+      if (store.samePath(resolved.dir, e.dir) || store.isInside(resolved.dir, e.dir) || store.isInside(e.dir, resolved.dir)) {
+        throw vaultError("nested", "Thư mục này trùng hoặc nằm trong một ổ của Kho.");
+      }
+      if (await this._sameDrive(resolved.dir, e)) throw vaultError("same-drive", `Ổ ${driveRoot(e.dir)} đã có Kho.`);
+    }
+    let vault;
+    if (found) {
+      vault = await store.Vault.open(resolved.dir);
+    } else {
+      if (!resolved.inspection.writable) throw vaultError("not-writable", "Không ghi được vào ổ này.");
+      vault = await store.Vault.create(resolved.dir, { setId: this.id, lock: p.header.lock, lockVersion: p.header.lockVersion || 0, lockAt: p.header.lockAt || "" });
+    }
+    await vault.acquire();
+    const entry = { id: vault.id, dir: vault.dir, vault, state: "ready", error: null, primary: false };
+    if (back) this.entries.splice(this.entries.indexOf(back), 1, entry);
+    else this.entries.push(entry);
+    if (store.compareLock(vault.header, p.header) > 0) await this.syncLock();
+    else if (!store.sameLock(vault.header, p.header) || Number(vault.header.lockVersion || 0) !== Number(p.header.lockVersion || 0)) await vault.adoptLock(p.header);
+    if (p.mk) vault._setMasterKey(Buffer.from(p.mk));
+    await this.syncFolders();
+    await this.writeCopies();
+    return { id: entry.id, dir: entry.dir, created: !found };
+  }
+
+  /**
+   * Takes a drive out of the Kho. A drive that is here must be empty (its vault files are deleted); one that is
+   * away is only forgotten with forget: true (its files stay on it).
+   */
+  async removeMember(id, { forget = false } = {}) {
+    const index = this.entries.findIndex((e) => e.id === id);
+    if (index < 0) return false;
+    const e = this.entries[index];
+    if (e.primary) throw vaultError("primary", "Không gỡ được Kho chính. Hãy đặt ổ khác làm Kho chính trước.");
+    if (e.vault) {
+      const st = await e.vault.stats();
+      if (st.count > 0) throw vaultError("not-empty", "Ổ này còn video. Hãy chuyển các video sang ổ khác trước.");
+      e.vault.lock();
+      await e.vault.release();
+      await store.removeVaultData(e.dir);
+    } else if (!forget) {
+      throw vaultError("drive-missing", `Không thấy ổ ${driveRoot(e.dir)}.`);
+    }
+    this.entries.splice(index, 1);
+    for (const [itemId, owner] of this.itemMap) if (owner === e) this.itemMap.delete(itemId);
+    await this.writeCopies();
+    return true;
+  }
+
+  // ---- Vault API: paths and items ----------------------------------------------------------------------------
+
+  itemsDir() {
+    return this.primary.itemsDir();
+  }
+
+  itemDir(id) {
+    return this._of(id).vault.itemDir(id);
+  }
+
+  tmpDir() {
+    return this.primary.tmpDir();
+  }
+
+  /** The folder of the drive holding item id (space checks); the primary for a new item. */
+  dirOf(id) {
+    return id ? this._of(id).dir : this.primary.dir;
+  }
+
+  contains(p) {
+    return this.entries.some((e) => store.samePath(p, e.dir) || store.isInside(p, e.dir));
+  }
+
+  isIncoming(p) {
+    return this.entries.some((e) => store.isInside(p, path.join(e.dir, store.INCOMING_DIR)));
+  }
+
+  /** <id> / <id>.new of an item: staged on that item's drive (renames stay on one volume). */
+  async stageDir(name, memberId = "") {
+    let entry = this.primaryEntry;
+    if (memberId) {
+      entry = this.present().find((e) => e.id === memberId);
+      if (!entry) throw vaultError("drive-missing", "Không thấy ổ lưu của video này.");
+    } else {
+      const match = STAGE_NAME.exec(String(name));
+      if (match) entry = this._find(match[1]) || entry;
+    }
+    return entry.vault.stageDir(name);
+  }
+
+  async commitStaged(stagedDir, id) {
+    const entry = this._entryByPath(stagedDir) || this.primaryEntry;
+    await entry.vault.commitStaged(stagedDir, id);
+    this.itemMap.set(id, entry);
+  }
+
+  async swapItem(id, newDir) {
+    return this._of(id).vault.swapItem(id, newDir);
+  }
+
+  fileKeyOf(meta) {
+    return this.primary.fileKeyOf(meta);
+  }
+
+  async readMeta(id, dir) {
+    const entry = dir ? this._entryByPath(dir) || this.primaryEntry : this._of(id);
+    return entry.vault.readMeta(id, dir);
+  }
+
+  async writeMeta(meta, dir) {
+    const entry = dir ? this._entryByPath(dir) || this.primaryEntry : this._of(meta.id);
+    return entry.vault.writeMeta(meta, dir);
+  }
+
+  async writeItemBlob(dir, fileName, buffer, opts) {
+    return (this._entryByPath(dir) || this.primaryEntry).vault.writeItemBlob(dir, fileName, buffer, opts);
+  }
+
+  async readItemBlob(meta, fileName, aad, dir) {
+    const entry = dir ? this._entryByPath(dir) || this.primaryEntry : this._of(meta.id);
+    return entry.vault.readItemBlob(meta, fileName, aad, dir);
+  }
+
+  /** Every item of every drive that is here, newest first; memberId says which drive. */
+  async listItems(opts) {
+    const byId = new Map();
+    for (const e of this.present()) {
+      for (const item of await e.vault.listItems(opts)) {
+        const known = byId.get(item.id);
+        // The same video on two drives (a move cut short): keep the readable copy, the first drive otherwise.
+        if (known && !(known.broken && !item.broken)) continue;
+        byId.set(item.id, { ...item, memberId: e.id });
+        this.itemMap.set(item.id, e);
+      }
+    }
+    return [...byId.values()].sort((a, b) => String(b.addedAt || "").localeCompare(String(a.addedAt || "")));
+  }
+
+  async openVideo(id) {
+    return this._of(id).vault.openVideo(id);
+  }
+
+  async readThumb(id) {
+    return this._of(id).vault.readThumb(id);
+  }
+
+  async setThumb(id, jpeg) {
+    return this._of(id).vault.setThumb(id, jpeg);
+  }
+
+  async readPreview(id) {
+    return this._of(id).vault.readPreview(id);
+  }
+
+  async setPreview(id, mp4, sec) {
+    return this._of(id).vault.setPreview(id, mp4, sec);
+  }
+
+  async readSubtitle(id, index) {
+    return this._of(id).vault.readSubtitle(id, index);
+  }
+
+  async updateMeta(id, patch) {
+    return this._of(id).vault.updateMeta(id, patch);
+  }
+
+  async deleteItem(id) {
+    const entry = this._find(id);
+    if (!entry) return;
+    await entry.vault.deleteItem(id);
+    this.itemMap.delete(id);
+  }
+
+  /** The newest folder file of the drives that are here. */
+  async readFolders() {
+    this.requireUnlocked();
+    let best = null;
+    for (const e of this.present()) {
+      for (const name of store.FOLDERS_FILES) {
+        try {
+          const st = await fsp.stat(path.join(e.dir, name));
+          if (!best || st.mtimeMs > best.mtime) best = { e, mtime: st.mtimeMs };
+        } catch {}
+      }
+    }
+    return best ? best.e.vault.readFolders() : {};
+  }
+
+  async writeFolders(folders) {
+    this.requireUnlocked();
+    const present = this.present();
+    let clean = {};
+    for (const e of present) clean = await e.vault.writeFolders(folders, { keepEmpty: this.entries.length > 1 });
+    return clean;
+  }
+
+  /** Sum of the drives that are here, plus each drive. */
+  async stats() {
+    const total = { count: 0, bytes: 0, largest: 0, plain: 0, members: [] };
+    for (const e of this.entries) {
+      if (!e.vault) {
+        total.members.push({ id: e.id, dir: e.dir, present: false, count: 0, bytes: 0 });
+        continue;
+      }
+      const st = await e.vault.stats();
+      total.count += st.count;
+      total.bytes += st.bytes;
+      total.largest = Math.max(total.largest, st.largest);
+      total.plain += st.plain || 0;
+      total.members.push({ id: e.id, dir: e.dir, present: true, count: st.count, bytes: st.bytes });
+    }
+    return total;
+  }
+
+  async cleanupTemp() {
+    for (const e of this.present()) await e.vault.cleanupTemp().catch(() => {});
+  }
+
+  _log(level, message) {
+    if (this.o.log) this.o.log(level, message);
+  }
+}
+
+module.exports = { VaultSet, aadEscrow, readCopies, driveRoot, MAX_MEMBERS };

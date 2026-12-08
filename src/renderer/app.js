@@ -919,7 +919,7 @@ function renderDownloadRow(item) {
         </div>
         <div class="dl-actions">${actions}</div>
       </div>
-      ${logOpen ? `<pre class="dl-log" tabindex="0" aria-label="Log tải của ${escapeAttr(item.name)}">${escapeHtml([item.error ? `Lỗi: ${item.error}` : "", ...logs].filter(Boolean).join("\n") || "Chưa có log.")}</pre>` : ""}
+      ${logOpen ? `<pre class="dl-log" tabindex="0" aria-label="Log tải của ${escapeAttr(item.name)}">${escapeHtml([typeof vaultDownloadDriveLine === "function" ? vaultDownloadDriveLine(item) : "", item.error ? `Lỗi: ${item.error}` : "", ...logs].filter(Boolean).join("\n") || "Chưa có log.")}</pre>` : ""}
     </div>
   `;
 }
@@ -2546,6 +2546,9 @@ document.addEventListener("click", async (event) => {
     return render();
   }
   if (action === "change-download-dir") return changeDownloadDir();
+  if (action === "capture-drive-toggle" || action === "capture-drive-pick") {
+    return typeof captureDriveAction === "function" ? captureDriveAction(action, actionEl.dataset.value || "") : undefined;
+  }
   if (action === "toggle-capture-vault") {
     state.capture.toVault = !state.capture.toVault;
     return render();
@@ -3493,6 +3496,7 @@ async function confirmCurrentCapture(start) {
       toVault,
       vaultGroup: vaultGroup || "",
       cover: Boolean(state.capture.cover),
+      ...(toVault && typeof captureVaultDrivePick === "function" && captureVaultDrivePick() ? { vaultDrive: captureVaultDrivePick() } : {}),
       ...(typeof audioCapturePayload === "function" && !toVault && audioCapturePayload(capture) !== null ? { addAudio: audioCapturePayload(capture) } : {}),
       replace: (() => { const info = captureDupInfo(capture); return info && info.replace ? { kind: info.m.kind, id: info.m.id } : null; })(),
       start

@@ -77,6 +77,8 @@ function sanitizeVaultSettings(input, base) {
       .map((m) => ({ id: String(m.id), dir: path.normalize(m.dir) }))
       .slice(0, MAX_MEMBERS)
     : base.vaultMembers || [];
+  // Where a new video goes when the Kho spans several drives: the Kho on the source's drive, or the Kho chính.
+  next.vaultTargetRule = ["same", "main"].includes(input.vaultTargetRule) ? input.vaultTargetRule : base.vaultTargetRule || "same";
   next.vaultFormat = FORMATS.includes(input.vaultFormat) ? input.vaultFormat : base.vaultFormat;
   next.vaultQuality = QUALITIES.includes(input.vaultQuality) ? input.vaultQuality : base.vaultQuality;
   next.vaultAutoLockMin = AUTO_LOCK_CHOICES.includes(Number(input.vaultAutoLockMin)) ? Number(input.vaultAutoLockMin) : base.vaultAutoLockMin;
@@ -163,6 +165,7 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultDir: "",
   vaultKnownDirs: [],
   vaultMembers: [],
+  vaultTargetRule: "same",
   vaultFormat: "keep",
   vaultQuality: "visual",
   vaultAutoLockMin: 15,
@@ -266,6 +269,7 @@ function setupVault(ctx) {
 
   const jobs = new VaultJobs({
     getVault: () => (status === "ready" ? vault : null),
+    targetRule: () => settings().vaultTargetRule || "same",
     probe: (file) => probeMedia(file),
     makeThumb: (file, info) => makeThumbnail(file, info),
     trash: (file) => shell.trashItem(file),
@@ -514,7 +518,7 @@ function setupVault(ctx) {
       stats: null,
       free: dir ? await freeFor(dir) : null,
       knownDirs: (s.vaultKnownDirs || []).map((d) => ({ dir: d, exists: store.isVaultFolderSync(d) })),
-      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15 },
+      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same" },
       waitMs: 0,
       autoLock: session.status(),
       members: [],
@@ -541,6 +545,7 @@ function setupVault(ctx) {
       members: await memberStates(),
       // Own PC only (scripts/vault-admin.js install-pub): the "Chìa quản trị" line in Cài đặt.
       adminKey: Boolean(adminPublicKey()),
+      restoredQueue: vault.isLocked ? null : restoredInfo,
       mediaKey: vault.isLocked ? null : mediaKey,
       waitMs: vault.hasLock ? limiter.check(vault.id).waitMs : 0
     };
@@ -614,6 +619,8 @@ function setupVault(ctx) {
     if (vault.hasLock && !vault.isLocked) session.unlocked();
     else session.locked();
     sweepStagingLeftovers().catch(() => {});
+    waitedForPin = Boolean(vault.hasLock && !vault.hasKey);
+    maybeRestoreQueue().catch((error) => log("warn", `vault queue restore failed: ${error.message}`));
   }
 
   function rememberKnown(dir, keep = true) {
@@ -850,6 +857,7 @@ function setupVault(ctx) {
     session.unlocked();
     jobs.onUnlocked();
     statsCache = null;
+    maybeRestoreQueue().catch((error) => log("warn", `vault queue restore failed: ${error.message}`));
   }
 
   // ---- import helpers ---------------------------------------------------------------------------------
@@ -931,6 +939,18 @@ function setupVault(ctx) {
     const existing = new Map();
     for (const item of await v.listItems()) if (item.quick) existing.set(item.quick, item.title);
     const encrypted = v.hasLock;
+    // Kho trên nhiều ổ: the drive each file goes to by the rule (Cài đặt › Video mới vào Kho ở ổ nào); the dialog
+    // changes it per folder / per video. The drive of a source is looked up once per drive letter.
+    const multi = Boolean(v.isVaultSet && v.entries.length > 1);
+    const drives = multi ? await v.drivesInfo() : null;
+    const onDrive = new Map();
+    const rule = settings().vaultTargetRule || "same";
+    const suggest = async (file, size) => {
+      const root = path.parse(file).root.toUpperCase();
+      if (!onDrive.has(root)) onDrive.set(root, await v.memberOnDriveOf(file));
+      const picked = await v.pickTarget({ source: file, need: size, reserve: DEFAULT_RESERVE, rule, info: drives, here: onDrive.get(root) });
+      return { memberId: picked.memberId, reason: picked.reason };
+    };
     const files = await mapLimit(unique, 4, async (c) => {
       // source: the dropped folder ("" = a file picked on its own), so the dialog can group rows by where they came from.
       const entry = { path: c.path, name: path.basename(c.path), title: path.basename(c.path, path.extname(c.path)), group: c.group, source: c.source || "", subtitles: c.subtitles, size: 0 };
@@ -959,7 +979,15 @@ function setupVault(ctx) {
         if (info && info.error === "no-video") return { ...entry, error: { code: "not-video", message: "Không có hình video." } };
         const quick = await quickFingerprint(c.path, stat.size);
         if (existing.has(quick)) entry.duplicateOf = existing.get(quick);
-        entry.sameVolume = await store.sameVolume(c.path, v.dir);
+        if (multi) {
+          entry.suggest = await suggest(c.path, stat.size);
+          // onMember: the drive of this Kho on the same disk as the file ("" = none): storing there is a rename.
+          const on = onDrive.get(path.parse(c.path).root.toUpperCase());
+          entry.onMember = on ? on.id : "";
+          entry.sameVolume = Boolean(on && on.id === entry.suggest.memberId);
+        } else {
+          entry.sameVolume = await store.sameVolume(c.path, v.dir);
+        }
         entry.subtitles = entry.subtitles.map((s) => ({ path: s, name: path.basename(s) }));
         return entry;
       } catch (error) {
@@ -973,7 +1001,10 @@ function setupVault(ctx) {
       truncated,
       encrypted,
       free: await freeFor(v.dir),
-      reserveBytes: DEFAULT_RESERVE
+      reserveBytes: DEFAULT_RESERVE,
+      // Kho trên nhiều ổ: [{ id, dir, root, primary, present, failing, free }] for the dialog's "Ổ" column and totals.
+      drives: drives || [],
+      targetRule: rule
     };
   }
 
@@ -1278,8 +1309,109 @@ function setupVault(ctx) {
     } catch {}
   }
 
+  // ---- "Đã nhớ hàng đợi" (bảng L): the queue across a restart ---------------------------------------------
+  // <userData>/vault-queue.json: { v, keyId, savedAt, jobs } or, for a Kho with a lock, { v, keyId, savedAt, sealed }
+  // (titles, folder names and paths stay unreadable without the PIN; the queue then waits for the unlock).
+  const queueFile = path.join(ctx.userDataDir || ".", "vault-queue.json");
+  let queueSig = "";
+  let queueTimer = null;
+  let restoredFor = ""; // keyId whose kept queue was looked at
+  let restoredInfo = null; // the banner: { at, count, restarted: [names], waited }
+  let waitedForPin = false; // the Kho opened locked: the kept queue waited for the PIN
+  const aadQueue = (keyId) => `visubly-vault:${keyId}:queue`;
+
+  // live: the job ids (random, nothing readable) still to do. With the keys gone (Kho locked) the sealed list
+  // cannot be rewritten, but a job that ends meanwhile still drops out of live and is not done twice.
+  function queueBody() {
+    if (!vault || status !== "ready") return null;
+    const list = jobs.snapshot();
+    if (!list.length) return { empty: true };
+    const sig = JSON.stringify(list);
+    if (sig === queueSig) return { same: true };
+    const plain = { v: 1, keyId: vault.keyId, savedAt: Date.now(), live: list.map((d) => d.qid) };
+    if (!vault.hasLock) return { ...plain, jobs: list, sig };
+    if (!vault.hasKey) return { trim: plain.live, sig };
+    return { ...plain, sealed: vc.seal(vault.metaKey, Buffer.from(sig, "utf8"), aadQueue(vault.keyId)), sig };
+  }
+
+  function saveQueueNow() {
+    clearTimeout(queueTimer);
+    queueTimer = null;
+    if (restoredFor !== (vault && vault.keyId)) return; // the kept queue of this Kho was not read back yet
+    const body = queueBody();
+    if (!body) return;
+    try {
+      if (body.empty) {
+        queueSig = "";
+        fs.rmSync(queueFile, { force: true });
+        return;
+      }
+      if (body.same) return;
+      let { sig, trim, ...data } = body;
+      if (trim) {
+        let kept = null;
+        try { kept = JSON.parse(fs.readFileSync(queueFile, "utf8")); } catch {}
+        if (!kept || !kept.sealed || kept.keyId !== vault.keyId) return;
+        const live = (Array.isArray(kept.live) ? kept.live : []).filter((id) => trim.includes(id));
+        if (live.length === (kept.live || []).length) return;
+        data = { ...kept, live };
+      }
+      const tmp = `${queueFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data));
+      fs.renameSync(tmp, queueFile);
+      queueSig = sig;
+    } catch (error) {
+      log("warn", `could not keep the vault queue: ${error.message}`);
+    }
+  }
+
+  function scheduleQueueSave() {
+    if (quitting || queueTimer) return;
+    queueTimer = setTimeout(saveQueueNow, 600);
+    if (queueTimer.unref) queueTimer.unref();
+  }
+
+  /** After open / unlock: the queue kept at the last quit comes back in its old order (once per Kho). */
+  async function maybeRestoreQueue() {
+    if (!vault || status !== "ready" || restoredFor === vault.keyId) return;
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(queueFile, "utf8"));
+    } catch {}
+    if (!data || data.keyId !== vault.keyId) {
+      restoredFor = vault.keyId;
+      return;
+    }
+    let list = data.jobs;
+    if (data.sealed) {
+      if (!vault.hasKey) return; // waits for the PIN
+      try {
+        list = JSON.parse(vc.unseal(vault.metaKey, data.sealed, aadQueue(vault.keyId)).toString("utf8"));
+      } catch (error) {
+        log("warn", `kept vault queue unreadable: ${error.message}`);
+        list = [];
+      }
+    }
+    restoredFor = vault.keyId;
+    if (Array.isArray(list) && Array.isArray(data.live)) list = list.filter((d) => d && data.live.includes(d.qid));
+    if (!Array.isArray(list) || !list.length) return;
+    // Half-written exports of a job that was running: decrypted bytes, deleted before it starts again.
+    for (const d of list) if (d && d.interrupted && Array.isArray(d.partPaths)) for (const p of d.partPaths) if (typeof p === "string" && /\.part$/.test(p)) fs.rmSync(p, { force: true });
+    const ids = jobs.restore(list);
+    if (!ids.length) return;
+    restoredInfo = {
+      at: Number(data.savedAt) || 0,
+      count: ids.length,
+      restarted: list.filter((d) => d && d.interrupted).map((d) => String(d.name || "")).filter(Boolean).slice(0, 5),
+      waited: Boolean(data.sealed && waitedForPin)
+    };
+    log("info", `vault queue restored: ${ids.length} job(s)`);
+    broadcast().catch(() => {});
+  }
+
   let lastPaused = null;
   jobs.on("update", (list) => {
+    scheduleQueueSave();
     if (keyHeld) finishHeldLockIfDone();
     send("vault:jobs", list);
     updateProgressUi();
@@ -1328,16 +1460,64 @@ function setupVault(ctx) {
     if (jobs.hasMove()) throw vc.vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
   }
 
-  /** Folder for downloads going into the vault; the vault may be locked (the import then waits for the PIN). */
-  async function downloadStaging() {
-    requireReadyForDownloads();
-    const dir = path.join(vault.dir, store.INCOMING_DIR);
+  async function makeStaging(base) {
+    const dir = path.join(base, store.INCOMING_DIR);
     await fs.promises.mkdir(dir, { recursive: true });
     if (process.platform === "win32") execFile("attrib", ["+h", dir], { windowsHide: true }, () => {});
     return dir;
   }
 
-  function importDownload({ file, title = "", format, quality, downloadId, group = "", srcKeys = null }) {
+  /**
+   * Where a download into the vault is staged: { dir, memberId, letter, note }. The vault may be locked (the import
+   * then waits for the PIN). A Kho on several drives picks the drive by the download rules (bảng P), fixed now:
+   * replace { kind: "vault", id } | { kind: "download", file } (the old copy), group (vault folder), need (estimate).
+   */
+  async function downloadTarget({ replace = null, group = "", need = 0, pick = "" } = {}) {
+    requireReadyForDownloads();
+    if (!vault.isVaultSet || vault.entries.length < 2) return { dir: await makeStaging(vault.dir), memberId: "", letter: "", note: "" };
+    const plan = await planDownloadDrive({ replace, group, need, pick });
+    const chosen = plan.chosen;
+    return { dir: await makeStaging(vault.memberDir(chosen.memberId)), memberId: chosen.memberId, letter: vault.letterOf(chosen.memberId), note: chosen.manual ? "Bạn chọn" : chosen.reason || chosen.why };
+  }
+
+  /**
+   * The download rules for the "Tải video này?" dialog (bảng P): auto = what the app picks, chosen = the drive used
+   * (pick: one the user picked, kept only while it is here, healthy and has room), drives = every drive with
+   * fits = here, healthy and free >= need + reserve. replace.kind "download" names an older download by id.
+   */
+  async function planDownloadDrive({ replace = null, group = "", need = 0, pick = "" } = {}) {
+    const want = Math.max(0, Number(need) || 0);
+    let oldFile = "";
+    if (replace && replace.kind === "download") oldFile = String(replace.file || (ctx.downloadFileOf ? ctx.downloadFileOf(String(replace.id || "")) : "") || "");
+    const auto = await vault.pickDownloadTarget({
+      replaceItemId: replace && replace.kind === "vault" ? String(replace.id || "") : "",
+      replaceFile: oldFile,
+      group: String(group || "").trim(),
+      need: want,
+      reserve: DEFAULT_RESERVE
+    });
+    const info = await vault.drivesInfo();
+    const drives = info.map((d) => ({
+      id: d.id, letter: d.root.slice(0, 2).toUpperCase(), primary: d.primary, present: d.present, failing: d.failing, free: d.free,
+      fits: d.present && !d.failing && (!d.free || d.free.free >= want + DEFAULT_RESERVE)
+    }));
+    const picked = pick ? drives.find((d) => d.id === pick && d.fits) : null;
+    const chosen = picked && picked.id !== auto.memberId ? { memberId: picked.id, manual: true, why: "Bạn chọn", reason: "" } : { ...auto, manual: false };
+    return { several: true, need: want, reserve: DEFAULT_RESERVE, auto, chosen, drives };
+  }
+
+  async function downloadStaging(opts) {
+    return (await downloadTarget(opts)).dir;
+  }
+
+  /** Every drive's staging folder that exists (cleanup of leftovers after a crash). */
+  async function stagingDirs() {
+    requireReadyForDownloads();
+    const bases = vault.isVaultSet ? vault.present().map((e) => e.dir) : [vault.dir];
+    return bases.map((b) => path.join(b, store.INCOMING_DIR)).filter((d) => fs.existsSync(d));
+  }
+
+  function importDownload({ file, title = "", format, quality, downloadId, group = "", srcKeys = null, memberNote = "" }) {
     requireReadyForDownloads();
     if (!file || !vault.isIncoming(file)) {
       throw vc.vaultError("bad-source", "File tải về không nằm trong thư mục chờ của Kho riêng.");
@@ -1348,7 +1528,9 @@ function setupVault(ctx) {
     let size = 0;
     try { size = fs.statSync(file).size; } catch {}
     const folder = String(group || "").trim().slice(0, 200);
-    const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download", size, group: folder, srcKeys }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
+    // Stored on the drive it was downloaded to (no copy across drives): the drive was picked when it started.
+    const memberId = vault.isVaultSet ? vault.memberIdOf(file) : "";
+    const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download", size, group: folder, srcKeys, memberId, memberNote: memberNote ? String(memberNote) : "" }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
     if (!jobId) throw vc.vaultError("busy", "Video này đang được chuyển vào Kho riêng.");
     // Duration for the queue's time estimate (the import itself probes again when it runs).
     probeMedia(file).then((info) => { if (info && info.duration > 0) jobs.setJobInfo(jobId, { duration: info.duration, fps: info.fps, height: info.height }); }).catch(() => {});
@@ -1546,6 +1728,7 @@ function setupVault(ctx) {
     if (typeof prefs.remote === "boolean") partial.vaultRemote = prefs.remote;
     if (typeof prefs.remoteUnlock === "boolean") partial.vaultRemoteUnlock = prefs.remoteUnlock;
     if (typeof prefs.embedCover === "boolean") partial.vaultEmbedCover = prefs.embedCover;
+    if (["same", "main"].includes(prefs.targetRule)) partial.vaultTargetRule = prefs.targetRule;
     if (typeof prefs.preview === "boolean") partial.vaultPreview = prefs.preview;
     if (Number(prefs.previewSec) >= 5 && Number(prefs.previewSec) <= 60) partial.vaultPreviewSec = Math.round(Number(prefs.previewSec));
     if (prefs.parallel === 1 || prefs.parallel === 2 || prefs.parallel === null) partial.vaultParallel = prefs.parallel;
@@ -1643,6 +1826,16 @@ function setupVault(ctx) {
     }));
     return { items, mediaKey, folders: publicFolders(await v.readFolders(), items) };
   });
+  handle("vault:downloadDrive", async ({ replace = null, group = "", need = 0, pick = "" } = {}) => {
+    if (!vault || status !== "ready" || !vault.isVaultSet || vault.entries.length < 2) return { several: false };
+    const safeReplace = replace && typeof replace === "object" && ["vault", "download"].includes(replace.kind) ? { kind: replace.kind, id: String(replace.id || "") } : null;
+    return planDownloadDrive({ replace: safeReplace, group: String(group || "").slice(0, 200), need: Number(need) || 0, pick: String(pick || "") });
+  });
+  handle("vault:dismissRestored", async () => {
+    restoredInfo = null;
+    await broadcast();
+    return {};
+  });
   handle("vault:prepareImport", async (arg) => {
     session.touch();
     return prepareImport(arg);
@@ -1689,7 +1882,10 @@ function setupVault(ctx) {
         height: Number(f.height) > 0 ? Number(f.height) : 0,
         group: typeof f.group === "string" ? f.group : "",
         title: typeof f.title === "string" ? f.title : "",
-        subtitles: (f.subtitles || []).map((s) => (typeof s === "string" ? s : s && s.path)).filter((s) => typeof s === "string" && path.isAbsolute(s))
+        subtitles: (f.subtitles || []).map((s) => (typeof s === "string" ? s : s && s.path)).filter((s) => typeof s === "string" && path.isAbsolute(s)),
+        // A drive of this Kho picked in the dialog; anything else -> the rules decide when the job runs.
+        memberId: v.isVaultSet && typeof f.memberId === "string" && v.entries.some((e) => e.id === f.memberId) ? f.memberId : "",
+        memberNote: typeof f.memberNote === "string" ? f.memberNote : ""
       }));
     const q = QUALITIES.includes(quality) ? quality : settings().vaultQuality || "visual";
     if (FORMATS.includes(format)) await ctx.saveSettings({ vaultFormat: format, vaultQuality: q });
@@ -1911,11 +2107,14 @@ function setupVault(ctx) {
       return { kind: "vault", name: "Chuyển video vào Kho riêng", count: summary.active, percent: Math.floor(summary.percent || 0), etaSec: summary.etaSec };
     },
     stopForQuit: () => {
+      saveQueueNow();
       quitting = true;
       return jobs.stopAll();
     },
     downloadStaging,
     importDownload,
+    downloadTarget,
+    stagingDirs,
     findDuplicates,
     removeReplacedItem,
     cancelDownloadJob,
@@ -1923,6 +2122,7 @@ function setupVault(ctx) {
     remote,
     isBusy: () => jobs.isActive(),
     shutdown() {
+      if (!quitting) saveQueueNow();
       quitting = true;
       monitor.stop();
       jobs.stopAll(0).catch(() => {});

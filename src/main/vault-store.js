@@ -32,6 +32,8 @@ const ITEMS_DIR = "items";
 const TMP_DIR = ".tmp";
 const MOVING_DIR = ".moving";
 const INCOMING_DIR = ".incoming";
+// In a staged import that renamed the original in (no lock, same drive): { from, file }. Removed before the commit.
+const ORIGIN_FILE = ".origin.json";
 const MOVE_JOURNAL = ".move.json";
 const LOCK_FILE = ".lock";
 const SET_DIR = ".set";
@@ -891,6 +893,18 @@ class Vault {
       const freshDone = (await exists(path.join(fresh, "meta.json"))) || (await exists(path.join(fresh, "meta.vsm")));
       await renameRetry(freshDone ? fresh : path.join(tmp, entry.name), target).catch(() => {});
     }
+    // An import that renamed the original in and stopped before its commit: the original goes back where it was.
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const journal = JSON.parse(await fsp.readFile(path.join(tmp, entry.name, ORIGIN_FILE), "utf8"));
+        const moved = path.join(tmp, entry.name, path.basename(String(journal.file || "")));
+        if (journal.from && path.isAbsolute(journal.from) && (await exists(moved)) && !(await exists(journal.from))) {
+          await fsp.mkdir(path.dirname(journal.from), { recursive: true });
+          await renameRetry(moved, journal.from);
+        }
+      } catch {}
+    }
     await rmRetry(tmp).catch(() => {});
   }
 }
@@ -1042,6 +1056,7 @@ module.exports = {
   TMP_DIR,
   MOVING_DIR,
   INCOMING_DIR,
+  ORIGIN_FILE,
   MOVE_JOURNAL,
   SET_DIR,
   LOCK_FILE,

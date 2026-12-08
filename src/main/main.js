@@ -569,7 +569,12 @@ const vaultApi = gotSingleInstanceLock
       onJobsActivity: () => { if (afterAll) afterAll.check(); },
       // Downloads on their way into the vault: locking keeps the keys until they are in (screens-only lock).
       pendingVaultDownloads: () => downloadQueue.items.filter((item) => item.toVault && downloadBusyStatuses.has(item.status)).map((item) => item.id),
-      onDownloadImport: (downloadId, info) => onVaultDownloadUpdate(downloadId, info)
+      onDownloadImport: (downloadId, info) => onVaultDownloadUpdate(downloadId, info),
+      // "Thay bản cũ" of a download still on its way into the vault: its staging file (the drive it is on).
+      downloadFileOf: (id) => {
+        const other = downloadQueue.items.find((x) => x.id === id);
+        return other && other.toVault && other.output ? other.output : "";
+      }
     })
   : null;
 // The vault on the iPhone Remote (only while it is open on the PC; see vault-remote.js).
@@ -2193,7 +2198,7 @@ function handOffToVault(item) {
   }
   item.vault = { state: "handing-off", jobId: "", error: "" };
   try {
-    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, group: item.toVault.group || "", srcKeys: item.srcKeys || null, downloadId: item.id });
+    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, group: item.toVault.group || "", srcKeys: item.srcKeys || null, downloadId: item.id, memberNote: (item.toVault.drive && item.toVault.drive.note) || "" });
     if (item.vault && item.vault.state === "handing-off") item.vault.state = "queued"; // the callback may have run already
     if (item.vault) item.vault.jobId = jobId;
     appendDownloadLog(item, "Handed over to the vault.");
@@ -2416,12 +2421,16 @@ const appStartedAt = Date.now();
  * unencrypted video: delete whatever predates this launch and is not the output of a listed download.
  */
 async function cleanVaultStaging() {
-  let dir;
+  let dirs;
   try {
-    dir = await vaultApi.downloadStaging();
+    dirs = await vaultApi.stagingDirs(); // a Kho on several drives: one staging folder per drive
   } catch {
     return;
   }
+  for (const dir of dirs) await cleanStagingDir(dir);
+}
+
+async function cleanStagingDir(dir) {
   const keep = new Set(downloadQueue.items.filter((item) => item.toVault && item.output).map((item) => path.resolve(item.output).toLowerCase()));
   const stale = async (target) => {
     try {
@@ -3600,13 +3609,27 @@ async function confirmCapture(payload = {}) {
     { name }
   );
   const toVault = Boolean(payload.toVault);
+  // "Thay bản cũ": only an older copy the check finds again now (never a path or id taken from the renderer as is).
+  let replaces = null;
+  if (payload.replace && typeof payload.replace === "object") {
+    const matches = await findDownloadDuplicates(capture, name).catch(() => []);
+    const match = matches.find((m) => m.kind === String(payload.replace.kind || "") && m.id === String(payload.replace.id || ""));
+    if (match) replaces = { kind: match.kind, id: match.id, name: match.name, height: match.height || 0 };
+  }
   try {
     if (toVault) {
       if (!vaultApi) throw new Error("Kho riêng không dùng được trên máy này.");
-      // Hidden folder inside the vault, named by id: no readable title on disk while it downloads.
-      item.output = path.join(await vaultApi.downloadStaging(), `${item.id}.mp4`);
       // group: vault folder chosen in the download dialog ("" = Video lẻ).
-      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality, cover: payload.cover !== false, group: String(payload.vaultGroup || "").trim().slice(0, 200) };
+      const group = String(payload.vaultGroup || "").trim().slice(0, 200);
+      // A Kho on several drives: the drive is picked now by the download rules (bảng P) and kept for this download.
+      const old = replaces && replaces.kind === "download" ? downloadQueue.items.find((other) => other.id === replaces.id) : null;
+      const replace = replaces && replaces.kind === "vault" ? { kind: "vault", id: replaces.id } : old && old.toVault && old.output ? { kind: "download", file: old.output } : null;
+      const bandwidth = Number(variant && variant.bandwidth) || 0;
+      const need = bandwidth && prepared.durationSec ? Math.round((bandwidth * Number(prepared.durationSec)) / 8) : 0;
+      const target = await vaultApi.downloadTarget({ replace, group, need, pick: String(payload.vaultDrive || "") });
+      // Hidden folder inside the vault, named by id: no readable title on disk while it downloads.
+      item.output = path.join(target.dir, `${item.id}.mp4`);
+      item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality, cover: payload.cover !== false, group, ...(target.letter ? { drive: { memberId: target.memberId, letter: target.letter, note: target.note } } : {}) };
     } else {
       item.output = resolveDownloadOutput({ name });
     }
@@ -3623,12 +3646,8 @@ async function confirmCapture(payload = {}) {
   item.pageImage = capture.pageImage || "";
   item.host = capture.host || item.host;
   item.srcKeys = captureSrcKeys(capture);
-  // "Thay bản cũ": only an older copy the check finds again now (never a path or id taken from the renderer as is).
-  if (payload.replace && typeof payload.replace === "object") {
-    const matches = await findDownloadDuplicates(capture, name).catch(() => []);
-    const match = matches.find((m) => m.kind === String(payload.replace.kind || "") && m.id === String(payload.replace.id || ""));
-    if (match) item.replaces = { kind: match.kind, id: match.id, name: match.name, height: match.height || 0 };
-  }
+  if (replaces) item.replaces = replaces;
+  if (item.toVault && item.toVault.drive) appendDownloadLog(item, `Vault drive ${item.toVault.drive.letter} (${item.toVault.drive.note}).`);
   appendDownloadLog(
     item,
     capture.origin === "manual" ? "Added from a pasted link." : `Captured from ${capture.pageUrl || capture.host}.`

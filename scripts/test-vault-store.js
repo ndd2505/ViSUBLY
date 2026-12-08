@@ -198,7 +198,7 @@ function writeVideo(dir, name, bytes) {
       const before2 = (await vault.listItems()).length;
       const pa = writeVideo(src, "side-a.mp4", crypto.randomBytes(24 * 1024 * 1024));
       const pb = writeVideo(src, "side-b.mp4", crypto.randomBytes(24 * 1024 * 1024));
-      const jobsSide = makeJobs(() => vault, { forceCopy: true, parallelOk: () => true });
+      const jobsSide = makeJobs(() => vault, { forceCopy: true, parallelOk: () => true, copySlots: 2 }); // one drive: 2 copies only with copySlots
       const [ia, ib] = jobsSide.enqueueImport([{ path: pa }, { path: pb }], {});
       const byId = (id) => jobsSide.list().find((j) => j.id === id);
       const bothRunning = await new Promise((resolve) => {
@@ -304,6 +304,19 @@ function writeVideo(dir, name, bytes) {
     check("same-drive delete original = rename (no trash)", job.status === "done" && job.stages.some((s) => s.key === "move") && jobsFast.trashed.length === 0 && !fs.existsSync(fastVideo) && fastItem);
     opened = await vault.openVideo(fastItem.id);
     check("renamed item reads back", (await readAll(opened.reader)).equals(fastBytes));
+
+    // fast rename stopped before its commit (app closed, power cut): the next open puts the original back
+    {
+      const bytes = crypto.randomBytes(50000);
+      const orig = path.join(src, "interrupted-fast.mp4");
+      const stage = await vault.stageDir(vc.randomId());
+      fs.writeFileSync(path.join(stage, store.ORIGIN_FILE), JSON.stringify({ from: orig, file: "interrupted-fast.mp4" }));
+      fs.writeFileSync(path.join(stage, "interrupted-fast.mp4"), bytes);
+      await vault.cleanupTemp();
+      check("interrupted fast rename: original back where it was", fs.existsSync(orig) && fs.readFileSync(orig).equals(bytes) && !fs.existsSync(stage));
+      check("a committed fast rename leaves no journal", !fs.existsSync(path.join(vault.itemDir(fastItem.id), store.ORIGIN_FILE)));
+      fs.rmSync(orig, { force: true });
+    }
 
     // trash failure -> warning, item still in the vault
     const keepVideo = writeVideo(src, "locked-file.mp4", crypto.randomBytes(5000));

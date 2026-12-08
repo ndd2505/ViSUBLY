@@ -28,6 +28,14 @@ const MAX_ESCROW = 4;
 
 const aadEscrow = (keyId, kid) => `visubly-vault:${keyId}:escrow:${kid}`;
 
+/** "412 GB", "1,8 TB" (the screens' style, comma decimals). */
+function formatGb(bytes) {
+  const gb = Number(bytes || 0) / 1024 ** 3;
+  if (gb >= 1000) return `${(gb / 1024).toFixed(1).replace(".", ",")} TB`;
+  if (gb >= 10) return `${Math.round(gb)} GB`;
+  return `${gb.toFixed(1).replace(".", ",")} GB`;
+}
+
 function driveRoot(dir) {
   return path.parse(path.resolve(String(dir || ""))).root.toUpperCase();
 }
@@ -98,10 +106,11 @@ class VaultSet {
    * @param {() => (import("node:crypto").KeyObject|null)} [o.adminKey]  admin public key (own PC only)
    * @param {(level: string, message: string) => void} [o.log]
    * @param {(a: string, b: string) => Promise<boolean>} [o.sameDrive]  tests: temp folders all sit on one drive
+   * @param {(dir: string) => boolean} [o.isFailing]  Windows says this disk is failing (GĐ4)
    */
-  constructor({ entries, copiesDir = "", adminKey = null, log = null, sameDrive = null }) {
+  constructor({ entries, copiesDir = "", adminKey = null, log = null, sameDrive = null, isFailing = null }) {
     this.entries = entries;
-    this.o = { copiesDir, adminKey, log, sameDrive };
+    this.o = { copiesDir, adminKey, log, sameDrive, isFailing };
     this.itemMap = new Map(); // item id -> entry
     this.isVaultSet = true;
   }
@@ -111,7 +120,7 @@ class VaultSet {
    * listed in the primary's .set/ are added (new PC, reinstall). Only reads, except a header rebuilt from a copy:
    * the rest of the repairs (lock, folders, copies) wait for prepare(), after acquire().
    */
-  static async open(primaryDir, { members = [], copiesDir = "", adminKey = null, log = null, sameDrive = null } = {}) {
+  static async open(primaryDir, { members = [], copiesDir = "", adminKey = null, log = null, sameDrive = null, isFailing = null } = {}) {
     const local = await readLocalCopies(copiesDir);
     const primary = await openOrRepair(path.resolve(primaryDir), local, (all) => all.filter((r) => store.samePath(r.dir, primaryDir)), log);
     const keyId = primary.keyId;
@@ -126,7 +135,7 @@ class VaultSet {
       if (store.samePath(dir, primary.dir)) continue;
       entries.push(await VaultSet._openMember(id, dir, keyId, copies, log));
     }
-    return new VaultSet({ entries, copiesDir, adminKey, log, sameDrive });
+    return new VaultSet({ entries, copiesDir, adminKey, log, sameDrive, isFailing });
   }
 
   static async _openMember(id, dir, keyId, copies, log) {
@@ -562,6 +571,130 @@ class VaultSet {
     return true;
   }
 
+  // ---- where new videos go (GĐ3: K2, bảng K / P) -------------------------------------------------------------
+
+  /** Every drive with its free space (null when away or unreadable). */
+  async drivesInfo() {
+    const out = [];
+    for (const e of this.entries) {
+      let free = null;
+      if (e.vault) {
+        try {
+          free = await store.freeSpace(e.dir);
+        } catch {}
+      }
+      out.push({ id: e.id, dir: e.dir, root: driveRoot(e.dir), primary: Boolean(e.primary), present: Boolean(e.vault), failing: Boolean(e.vault && this._failing(e)), free });
+    }
+    return out;
+  }
+
+  /** GĐ4: Windows says the disk is failing (o.isFailing). Such a drive takes no new videos. */
+  _failing(entry) {
+    return Boolean(this.o.isFailing && this.o.isFailing(entry.dir));
+  }
+
+  /** The drive of this Kho on the same disk as p (a source file), or null. */
+  async memberOnDriveOf(p) {
+    for (const e of this.present()) if (await this._sameDrive(p, e)) return e;
+    return null;
+  }
+
+  /**
+   * Where a new video goes. rule "same": the Kho on the source's drive when there is one (no copy across drives),
+   * else the Kho chính; rule "main": the Kho chính. A drive that is away, failing or short of need + reserve bytes
+   * is passed over for the one with the most free space; reason says why (shown in the dialog / job details).
+   * prefer: a drive picked before (download rules 1–2, a folder's drive), tried first. info: drivesInfo() read once
+   * for many files; here: the drive of the source, when the caller knows it (memberOnDriveOf, cached per drive).
+   * fallback "primary" (imports, bảng K): Kho chính next, then the roomiest; "roomiest" (downloads, bảng P): straight
+   * to the drive with the most free space.
+   * Returns { memberId, dir, reason, short } (short: no drive has room; the job will stop on disk-full).
+   */
+  async pickTarget({ source = "", need = 0, reserve = 0, rule = "same", prefer = "", info = null, here, fallback = "primary" } = {}) {
+    if (!info) info = await this.drivesInfo();
+    const byId = new Map(info.map((d) => [d.id, d]));
+    const roomy = (d) => d && d.present && !d.failing && (!d.free || d.free.free >= need + reserve);
+    const letter = (d) => d.root.slice(0, 2);
+    const primary = info.find((d) => d.primary);
+    let first = null;
+    let why = "";
+    if (prefer && byId.has(prefer)) first = byId.get(prefer);
+    else if (rule === "same" && source) {
+      const on = here !== undefined ? here : await this.memberOnDriveOf(source);
+      first = (on && byId.get(on.id)) || primary;
+    } else first = primary;
+    if (roomy(first)) return { memberId: first.id, dir: first.dir, reason: "", short: false };
+    if (!first.present) why = `Ổ ${letter(first)} không có mặt`;
+    else if (first.failing) why = `Ổ ${letter(first)} đang báo sắp hỏng nên không nhận video mới`;
+    else why = `Ổ ${letter(first)} không đủ chỗ (còn ${formatGb(first.free.free)})`;
+    // Next: the Kho chính, then the drive with the most free space.
+    if (fallback === "primary" && first !== primary && roomy(primary)) return { memberId: primary.id, dir: primary.dir, reason: `${why}: vào Kho chính ${letter(primary)}`, short: false };
+    const best = info.filter(roomy).sort((a, b) => (b.free ? b.free.free : 0) - (a.free ? a.free.free : 0))[0];
+    if (best) return { memberId: best.id, dir: best.dir, reason: `${why}: vào ổ ${letter(best)}, ổ còn nhiều chỗ nhất`, short: false };
+    const last = first.present && !first.failing ? first : info.find((d) => d.present && !d.failing) || primary;
+    return { memberId: last.id, dir: last.dir, reason: `${why}; không ổ nào của Kho còn đủ chỗ`, short: true };
+  }
+
+  /** The drive (member id) of a path inside this Kho, e.g. a download staged in <drive>/.incoming; "" if none. */
+  memberIdOf(p) {
+    const e = this._entryByPath(p);
+    return e ? e.id : "";
+  }
+
+  /** The drive holding item id; "" when no drive here has it. */
+  memberIdOfItem(id) {
+    const e = this._find(id);
+    return e ? e.id : "";
+  }
+
+  /**
+   * Where a download into the Kho is staged (bảng P), decided when it starts: 1. it replaces a copy -> that copy's
+   * drive (replaceItemId: a video in the Kho; replaceFile: an older download still in a drive's .incoming); 2. it goes
+   * into a folder that has videos -> the drive holding most of them; 3. else the Kho chính. 4. That drive away,
+   * failing or short of need + reserve -> the drive with the most free space, reason given.
+   * Returns { memberId, dir, why, reason, short }: why = the rule used (job details), reason = why it moved.
+   */
+  async pickDownloadTarget({ replaceItemId = "", replaceFile = "", group = "", need = 0, reserve = 0 } = {}) {
+    let prefer = "";
+    let why = "";
+    const old = replaceItemId ? this.memberIdOfItem(replaceItemId) : replaceFile ? this.memberIdOf(replaceFile) : "";
+    if (old) {
+      prefer = old;
+      why = `Thay bản cũ: cùng ổ với bản cũ (${this.letterOf(old)})`;
+    } else if (group && this.hasLock && !this.hasKey) {
+      why = "Kho chính (Kho khoá nên chưa biết thư mục nằm ở ổ nào)";
+    } else if (group) {
+      const count = new Map();
+      const items = await this.listItems().catch(() => []);
+      for (const item of items) if (item.group === group && item.memberId) count.set(item.memberId, (count.get(item.memberId) || 0) + 1);
+      let n = 0;
+      for (const [id, c] of count) if (c > n && this.hasMember(id)) [prefer, n] = [id, c];
+      if (prefer) why = count.size > 1 ? `Thư mục “${group}” có nhiều video nhất ở ổ ${this.letterOf(prefer)}` : `Thư mục “${group}” ở ổ ${this.letterOf(prefer)}`;
+    }
+    if (!prefer) {
+      prefer = this.primaryEntry.id;
+      why = why || "Kho chính";
+    }
+    const picked = await this.pickTarget({ prefer, need, reserve, fallback: "roomiest" });
+    return { ...picked, why };
+  }
+
+  /** The folder of a drive that is here (throws drive-missing). */
+  memberDir(memberId) {
+    const e = memberId ? this.present().find((x) => x.id === memberId) : this.primaryEntry;
+    if (!e || !e.vault) throw vaultError("drive-missing", "Không thấy ổ lưu của video này.");
+    return e.dir;
+  }
+
+  hasMember(memberId) {
+    return this.present().some((e) => e.id === memberId);
+  }
+
+  /** "E:" for a drive of this Kho. */
+  letterOf(memberId) {
+    const e = this.entries.find((x) => x.id === memberId);
+    return e ? driveRoot(e.dir).slice(0, 2) : "";
+  }
+
   // ---- Vault API: paths and items ----------------------------------------------------------------------------
 
   itemsDir() {
@@ -735,4 +868,4 @@ class VaultSet {
   }
 }
 
-module.exports = { VaultSet, aadEscrow, readCopies, driveRoot, MAX_MEMBERS };
+module.exports = { VaultSet, aadEscrow, readCopies, driveRoot, formatGb, MAX_MEMBERS };

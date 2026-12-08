@@ -4630,6 +4630,86 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .vault-chip.is-off svg { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) { .vault-member-chev { transition: none; } }
 .vault-imp-note { margin-right: auto; align-self: center; }
+/* Kho trên nhiều ổ: cột "Ổ" (bảng K) */
+.vault-imp-dest select.vault-imp-drv { width: 76px; font-family: var(--font-mono); }
+.vault-imp-drv.is-row { flex: 0 0 auto; width: 76px; align-self: center; height: 28px; padding: 0 6px; font-family: var(--font-mono); font-size: 12px; }
+.vault-import-row:has(.vault-imp-drv) .vault-import-text { flex: 1 1 auto; min-width: 0; }
+.vault-imp-group:has(.vault-imp-drv) .vault-imp-dest select:not(.vault-imp-drv) { max-width: 170px; }
+.vault-imp-gcount.is-inline { font-size: 12.5px; font-weight: 400; }
+.vault-imp-drv.is-quiet { border-color: transparent; background: transparent; color: var(--muted); }
+.vault-imp-drv.is-quiet:hover { border-color: var(--line); }
+.vault-imp-drv.is-diff { border-color: var(--select-border, var(--accent)); color: var(--text); font-weight: 600; }
+.vault-imp-hint { padding: 0 12px 8px 46px; color: var(--muted); }
+.vault-imp-group.is-open .vault-imp-hint { padding-top: 8px; border-bottom: 1px solid var(--line); }
+.vault-imp-group.is-open .vault-imp-ghead:has(+ .vault-imp-hint) { border-bottom: 0; }
+.vault-dcard { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.vault-dcard.is-over { border-color: color-mix(in srgb, var(--danger) 60%, transparent); }
+.vault-dcard .is-danger, .vault-imp-warnline { color: var(--danger); }
+.vault-imp-over { align-items: center; }
+.vault-imp-over > span { flex: 1; }
+.vault-imp-over .btn { flex: none; }
+/* Tải video này? › Lưu ở ổ (bảng P) */
+.capture-drive { flex-basis: 100%; display: flex; flex-direction: column; gap: 8px; padding: 2px 0 2px 28px; font-size: 13px; }
+.capture-drive-row { display: flex; align-items: center; gap: 10px; }
+.capture-drive-label { flex: none; font-weight: 600; }
+.capture-drive-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.capture-drive-name { display: flex; align-items: center; gap: 8px; font-size: 13.5px; }
+.capture-drive-list { display: flex; flex-direction: column; gap: 6px; }
+.capture-drive-opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--text); text-align: left; font: inherit; cursor: pointer; }
+.capture-drive-opt.is-on { border-color: var(--select-border, var(--accent)); background: var(--accent-soft); }
+.capture-drive-opt:disabled { opacity: 0.55; cursor: default; }
+.capture-drive-opt:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.capture-drive-opt .up-radio { margin-top: 2px; }
+.capture-drive-opt.is-on .up-radio { border-color: var(--accent); box-shadow: inset 0 0 0 4px var(--accent); }
+.capture-drive-opt-text { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.capture-drive-reset { align-self: flex-start; }
+.capture-drive-warn { display: flex; align-items: flex-start; gap: 6px; color: var(--warn); }
+.capture-drive-warn svg { flex: none; margin-top: 2px; }
+/* Đã nhớ hàng đợi từ lần trước (bảng L) */
+.vault-restored { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 12px; border: 1px solid color-mix(in srgb, var(--mint) 40%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--mint) 8%, transparent); }
+.vault-restored-icon { display: grid; place-items: center; flex: none; color: var(--mint); }
+.vault-restored-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; line-height: 1.5; }
+.vault-restored-actions { display: flex; gap: 8px; flex: none; }
+@media (max-width: 760px) { .vault-restored { flex-wrap: wrap; } .vault-restored-actions { width: 100%; justify-content: flex-end; } }
+/* Tiến trình theo làn (bảng L) */
+.vault-lanes-card { display: flex; flex-direction: column; gap: 10px; }
+.vault-lanes-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.vault-lanes-head .vault-qhead { margin: 0; }
+.vault-lanes { display: flex; flex-direction: column; gap: 6px; }
+.vault-lane { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; --lane: var(--muted); }
+.vault-lane.is-enc { --lane: var(--accent); }
+.vault-lane.is-ana { --lane: var(--mint); }
+.vault-lane.is-copy { --lane: var(--text); }
+.vault-lane.is-excl { --lane: var(--warn); }
+.vault-lane.is-idle { background: transparent; border-style: dashed; }
+.vault-lane-head { display: grid; grid-template-columns: auto 170px minmax(0, 1fr) auto; align-items: center; gap: 12px; width: 100%; padding: 10px 14px; border: 0; background: none; color: var(--text); text-align: left; font: inherit; cursor: pointer; }
+.vault-lane-head:disabled { cursor: default; }
+.vault-lane-head:not(:disabled):hover { background: var(--hover); }
+.vault-lane-head:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.vault-lane-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--lane); }
+.vault-lane.is-idle .vault-lane-dot { background: transparent; border: 1.5px solid var(--muted); }
+.vault-lane-name { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.vault-lane-name strong { font-size: 13.5px; }
+.vault-lane-name .muted { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vault-lane-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.vault-lane-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.vault-lane-title strong { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vault-lane-stage { flex: none; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--lane) 14%, transparent); font-size: 11.5px; line-height: 1.6; white-space: nowrap; }
+.vault-lane-prog { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+.vault-lane-prog .up-bar { height: 5px; }
+.vault-lane-prog .up-bar > span { background: var(--lane); }
+.vault-lane-idle { line-height: 1.45; }
+.vault-lane-chev { display: grid; place-items: center; color: var(--muted); transition: transform 0.15s; }
+.vault-lane.is-open .vault-lane-chev { transform: rotate(90deg); }
+.vault-lane-detail { padding: 0 10px 10px; }
+.vault-lane-detail .vault-now { margin: 0; }
+.vault-ahead-stats { padding: 4px 14px 8px 38px; }
+@media (max-width: 760px) { .vault-lane-head { grid-template-columns: auto minmax(0, 1fr) auto; } .vault-lane-chev { grid-column: 3; grid-row: 1; } .vault-lane-body { grid-column: 2 / 4; } }
+@media (prefers-reduced-motion: reduce) { .vault-lane-chev { transition: none; } }
+/* Cài đặt › Video mới vào Kho ở ổ nào (bảng J) */
+.vault-target-rule { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vault-target-rule .segmented { align-self: flex-start; }
+.vault-target-lines { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 @media (max-width: 900px) {
   .vault-imp-body { grid-template-columns: minmax(0, 1fr); }
   .vault-imp-dest select { max-width: 150px; }

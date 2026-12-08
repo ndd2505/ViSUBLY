@@ -31,15 +31,26 @@ const readAll = async (reader) => {
 };
 const device = { id: "device-a", name: "PC-A", secret: crypto.randomBytes(32) };
 const notSameDrive = async () => false;
+// "Drives" are temp folders <root>/E, <root>/F...: a path is on a vault's drive when it sits under that vault's parent.
+const fakeDrive = async (a, b) => path.resolve(a).toLowerCase().startsWith(path.dirname(path.resolve(b)).toLowerCase() + path.sep);
 
-function makeJobs(getVault) {
+function makeJobs(getVault, extra = {}) {
   return new VaultJobs({
+    ...extra,
     getVault,
     probe: async () => ({ duration: 12.5, width: 1280, height: 720, videoCodec: "h264" }),
     makeThumb: async () => Buffer.from("fake-jpeg-bytes"),
     trash: async (file) => fs.rmSync(file, { force: true }),
     freeSpace: async () => ({ free: 500 * 1024 ** 3, total: 1000 * 1024 ** 3 }),
-    reserveBytes: 0
+    reserveBytes: 0,
+    ...extra
+  });
+}
+function waitFor(test, ms) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => (test() ? resolve(true) : Date.now() - started > ms ? resolve(false) : setTimeout(tick, 25));
+    tick();
   });
 }
 function idle(jobs) {
@@ -56,7 +67,7 @@ async function main() {
   const src = path.join(root, "src");
   fs.mkdirSync(src, { recursive: true });
   for (const d of [E, F, G]) fs.mkdirSync(path.dirname(d), { recursive: true });
-  const open = (extra = {}) => VaultSet.open(E, { copiesDir, sameDrive: notSameDrive, ...extra });
+  const open = (extra = {}) => VaultSet.open(E, { copiesDir, sameDrive: fakeDrive, ...extra });
   let set = null;
   try {
     // ---- one drive: same as before ------------------------------------------------------------------------
@@ -148,6 +159,128 @@ async function main() {
     // stats
     const st = await set.stats();
     check("stats sum the drives and list each", st.count === 2 && st.members.length === 2 && st.members.every((m) => m.present));
+
+    // ---- where new videos go (GĐ3: K2) ----------------------------------------------------------------------
+    const fSrc = path.join(root, "F", "Phim");
+    const cSrc = path.join(root, "C", "Desktop");
+    fs.mkdirSync(fSrc, { recursive: true });
+    fs.mkdirSync(cSrc, { recursive: true });
+    let pick = await set.pickTarget({ source: path.join(fSrc, "x.mp4"), need: 1024, rule: "same" });
+    check("rule same: a file on F goes to the Kho on F", pick.memberId === added.id && !pick.reason, JSON.stringify(pick));
+    pick = await set.pickTarget({ source: path.join(cSrc, "x.mp4"), need: 1024, rule: "same" });
+    check("rule same: a drive without a Kho -> Kho chính", pick.memberId === set.primary.id);
+    pick = await set.pickTarget({ source: path.join(fSrc, "x.mp4"), need: 1024, rule: "main" });
+    check("rule main: always the Kho chính", pick.memberId === set.primary.id);
+    set.o.isFailing = (dir) => store.samePath(dir, F);
+    pick = await set.pickTarget({ source: path.join(fSrc, "x.mp4"), need: 1024, rule: "same" });
+    check("a failing drive takes no new videos (reason shown)", pick.memberId === set.primary.id && /sắp hỏng/.test(pick.reason), pick.reason);
+    set.o.isFailing = null;
+    pick = await set.pickTarget({ source: path.join(fSrc, "x.mp4"), need: 1e18, rule: "same" });
+    check("no drive has room: short + reason", pick.short && /không đủ chỗ/.test(pick.reason), pick.reason);
+    check("drivesInfo: every drive with free space", (await set.drivesInfo()).every((d) => d.present && d.free && d.free.total > 0));
+    // Imports follow the drive: rule, explicit pick, explicit pick of a drive that is away.
+    fs.writeFileSync(path.join(fSrc, "onF.mp4"), crypto.randomBytes(64 * 1024));
+    fs.writeFileSync(path.join(fSrc, "toE.mp4"), crypto.randomBytes(64 * 1024));
+    fs.writeFileSync(path.join(cSrc, "away.mp4"), crypto.randomBytes(64 * 1024));
+    const rjobs = makeJobs(() => set);
+    rjobs.enqueueImport([
+      { path: path.join(fSrc, "onF.mp4"), group: "Định tuyến" },
+      { path: path.join(fSrc, "toE.mp4"), group: "Định tuyến", memberId: set.primary.id },
+      { path: path.join(cSrc, "away.mp4"), group: "Định tuyến", memberId: "a".repeat(32) }
+    ], { format: "keep" });
+    await idle(rjobs);
+    const routed = (await set.listItems()).filter((i) => i.group === "Định tuyến");
+    const byTitle = Object.fromEntries(routed.map((i) => [i.title, i]));
+    check("import by rule: file on F -> stored on F", byTitle.onF && byTitle.onF.memberId === added.id, JSON.stringify(rjobs.list().map((j) => j.error)));
+    check("import with a picked drive -> stored there", byTitle.toE && byTitle.toE.memberId === set.primary.id);
+    const awayJob = rjobs.list().find((j) => j.name === "away");
+    check("picked drive away when it runs -> rules decide, note says why", byTitle.away && byTitle.away.memberId === set.primary.id && /không có mặt/.test(awayJob.memberNote || ""), awayJob && awayJob.memberNote);
+    check("job tells which drive it used (details only)", rjobs.list().every((j) => /^[0-9a-f]{32}$/.test(j.memberId)));
+    // Downloads into the Kho (bảng P): 1 replace -> old copy's drive, 2 folder -> its main drive, 3 Kho chính, 4 fallback.
+    let dl = await set.pickDownloadTarget({ replaceItemId: byTitle.onF.id, need: 1024 });
+    check("download rule 1: replacing a copy -> that copy's drive", dl.memberId === added.id && /Thay bản cũ/.test(dl.why), JSON.stringify(dl));
+    dl = await set.pickDownloadTarget({ replaceFile: path.join(F, ".incoming", "x.mp4"), need: 1024 });
+    check("download rule 1: an older download staged on F -> F", dl.memberId === added.id);
+    dl = await set.pickDownloadTarget({ group: "Định tuyến", need: 1024 });
+    check("download rule 2: folder -> the drive with most of its videos", dl.memberId === set.primary.id && /nhiều video nhất/.test(dl.why), dl.why);
+    dl = await set.pickDownloadTarget({ group: "", need: 1024 });
+    check("download rule 3: otherwise the Kho chính", dl.memberId === set.primary.id && dl.why === "Kho chính");
+    set.o.isFailing = (dir) => store.samePath(dir, F);
+    dl = await set.pickDownloadTarget({ replaceItemId: byTitle.onF.id, need: 1024 });
+    check("download rule 4: that drive failing -> roomiest drive, reason given", dl.memberId === set.primary.id && /sắp hỏng/.test(dl.reason) && /ổ còn nhiều chỗ nhất/.test(dl.reason), dl.reason);
+    set.o.isFailing = null;
+    check("memberIdOf: a staged download names its drive", set.memberIdOf(path.join(F, ".incoming", "a.mp4")) === added.id && set.memberIdOf(path.join(root, "C", "x.mp4")) === "");
+    for (const i of routed) await set.deleteItem(i.id);
+    check("routed test videos removed again", (await set.listItems()).length === 2);
+
+    // ---- lanes (bảng L): one copy lane per drive, re-encodes in their own lane, analysis ahead, previews after ----
+    {
+      const eSrc = path.join(root, "E", "Phim");
+      fs.mkdirSync(eSrc, { recursive: true });
+      const big = (dir, n) => { const p = path.join(dir, n); fs.writeFileSync(p, crypto.randomBytes(12 * 1024 * 1024)); return p; };
+      const ljobs = makeJobs(() => set);
+      let maxRun = 0;
+      let overlap = false;
+      const watch = () => {
+        const run = ljobs.list().filter((j) => j.status === "running" || j.status === "paused");
+        maxRun = Math.max(maxRun, run.length);
+        const lanes = run.map((j) => (j.lanes || [""])[0]);
+        if (new Set(lanes).size !== lanes.length) overlap = true;
+      };
+      ljobs.on("update", watch);
+      ljobs.enqueueImport([
+        { path: big(fSrc, "lane-f1.mp4"), group: "Làn", memberId: added.id },
+        { path: big(fSrc, "lane-f2.mp4"), group: "Làn", memberId: added.id },
+        { path: big(eSrc, "lane-e1.mp4"), group: "Làn", memberId: set.primary.id }
+      ], { format: "keep" });
+      await idle(ljobs);
+      ljobs.off("update", watch);
+      check("lanes: copies to two drives run side by side", maxRun === 2, String(maxRun));
+      check("lanes: never two copies on one drive at once", !overlap);
+      check("lanes: all copies done", ljobs.list().every((j) => j.status === "done"), JSON.stringify(ljobs.list().map((j) => [j.name, j.status, j.error])));
+
+      // Analysis ahead: a (1 encode lane) is stuck analysing; b is analysed meanwhile, keeps its original and goes
+      // through F's copy lane at once, without a second analysis.
+      let releaseA;
+      const gate = new Promise((resolve) => { releaseA = resolve; });
+      const analyzed = [];
+      const previewsMade = [];
+      const fakeEncoder = {
+        pick: async () => ({ name: "fake_nvenc", label: "Fake NVENC", hw: true, profile: "" }),
+        fallback: async () => null,
+        analyze: async ({ src, beforeStep, onProgress }) => {
+          const name = path.basename(src);
+          analyzed.push(name);
+          if (name.startsWith("ahead-a")) await gate;
+          await beforeStep();
+          onProgress({ step: 1, totalSteps: 1 });
+          return { q: 30, score: 95, minScore: 94, targetVmaf: 95, reachedTarget: true, predictedVideoBytes: 1000, sourceVideoBytes: 1000, fps: 30, keepOriginal: true, reason: "too-small" };
+        },
+        extractSubtitles: async () => [],
+        makePreview: async ({ src }) => { previewsMade.push(src); return Buffer.from("fake-preview-mp4"); }
+      };
+      const ajobs = makeJobs(() => set, {
+        encoder: fakeEncoder,
+        parallelOk: () => false,
+        previewSettings: () => ({ enabled: true, sec: 15 }),
+        previewSource: async (id) => ({ input: `vault-item:${id}`, close: async () => {} })
+      });
+      const [ja, jb] = ajobs.enqueueImport([{ path: big(fSrc, "ahead-a.mp4"), memberId: added.id }, { path: big(fSrc, "ahead-b.mp4"), memberId: added.id }], { format: "hevc" });
+      const byId = (id) => ajobs.list().find((j) => j.id === id);
+      const bDone = await waitFor(() => byId(jb).status === "done", 15000);
+      check("analysis ahead: the next video is analysed while the encode lane is busy", analyzed.includes("ahead-b.mp4"), analyzed.join(","));
+      check("analysis ahead: kept original -> copy lane, done before the first", bDone && byId(ja).status === "running", `${byId(jb).status} ${byId(ja).status}`);
+      check("analysis ahead: used as is (one analysis)", byId(jb).encode && byId(jb).encode.ahead === true && byId(jb).result.keptOriginal && analyzed.filter((n) => n === "ahead-b.mp4").length === 1);
+      releaseA();
+      await idle(ajobs);
+      check("analysis ahead: the first one finishes too", byId(ja).status === "done", JSON.stringify(byId(ja).error));
+      const pj = ajobs.list().filter((j) => j.type === "previews");
+      const ids = [byId(ja).result.itemId, byId(jb).result.itemId];
+      check("previews: made in the background lane after the import, batched", pj.length >= 1 && pj.every((j) => j.status === "done" && j.options.background) && ids.every((id) => previewsMade.includes(`vault-item:${id}`)), JSON.stringify(pj.map((j) => [j.status, j.options.ids.length, j.error])));
+      check("previews: stored on the item", (await set.listItems()).filter((i) => ids.includes(i.id)).every((i) => i.previewSec === 15));
+      for (const i of (await set.listItems()).filter((x) => x.group === "Làn" || /^ahead-/.test(x.title))) await set.deleteItem(i.id);
+      check("lane test videos removed again", (await set.listItems()).length === 2);
+    }
 
     // ---- PIN changes reach every drive ------------------------------------------------------------------------
     const lvBefore = Number(set.header.lockVersion);
@@ -296,7 +429,7 @@ async function main() {
     // ---- any drive can be the primary ---------------------------------------------------------------------------
     set.lock();
     await set.release();
-    set = await VaultSet.open(F, { members: [], copiesDir, sameDrive: notSameDrive });
+    set = await VaultSet.open(F, { members: [], copiesDir, sameDrive: fakeDrive });
     await set.acquire();
     await set.prepare();
     check("F as primary: same Kho id, E found from F's .set/", set.id === store.keyIdOf(JSON.parse(fs.readFileSync(path.join(E, store.HEADER_FILE), "utf8"))) && set.entries.length === 2 && set.entries[1].state === "ready");

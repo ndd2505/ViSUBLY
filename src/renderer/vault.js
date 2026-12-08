@@ -264,7 +264,7 @@ function applyVaultState(s) {
 function applyVaultJobs(list) {
   const prev = vs.jobs;
   vs.jobs = Array.isArray(list) ? list : [];
-  const sig = (arr) => arr.map((j) => `${j.id}:${j.order}:${j.status}:${j.pauseWanted ? 1 : 0}:${j.stage}:${j.duration || 0}:${j.size || 0}:${j.error ? 1 : 0}:${j.warning ? 1 : 0}:${(j.encode && j.encode.encoder) || ""}:${(j.encode && j.encode.q) || ""}`).join("|");
+  const sig = (arr) => arr.map((j) => `${j.id}:${j.order}:${j.status}:${j.pauseWanted ? 1 : 0}:${j.stage}:${j.duration || 0}:${j.size || 0}:${j.error ? 1 : 0}:${j.warning ? 1 : 0}:${(j.encode && j.encode.encoder) || ""}:${(j.encode && j.encode.q) || ""}:${(j.lanes || []).join(",")}:${j.ahead ? `${j.ahead.status}${j.ahead.keptOriginal ? "k" : ""}` : ""}`).join("|");
   const newlyDone = vs.jobs.some((j) => j.status === "done" && !prev.some((p) => p.id === j.id && p.status === "done"));
   // "Mã hoá ngay" stays in its busy state from the end of the job until the vault state brings the new counts;
   // otherwise the button comes back for a moment with the old number.
@@ -1413,7 +1413,10 @@ async function openVaultImport(paths, options = {}) {
   if (!r.ok) {
     m.error = vError(r, "Không đọc được các file này.");
   } else {
+    r.files.forEach((f, i) => { f.i = i; });
     m.prep = r;
+    m.drive = {}; // Kho trên nhiều ổ: folder key -> drive id picked in its "Ổ" box
+    m.rowDrive = {}; // file index -> drive id picked at the end of its row
     m.exclude = r.files.map((f, i) => (f.duplicateOf ? i : -1)).filter((i) => i >= 0);
   }
   render();
@@ -1435,8 +1438,9 @@ async function submitVaultImport() {
   const files = m.prep.files
     .map((f, i) => ({ f, i }))
     .filter(({ f, i }) => !f.error && !m.exclude.includes(i))
-    .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, fps: f.fps || 0, height: f.height || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path) }));
+    .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, fps: f.fps || 0, height: f.height || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path), ...vImpTarget(m, f) }));
   if (!files.length) return;
+  if (vImpDrives(m) && vImpOver(m, vaultImportEstimate(m)).length) return;
   m.busy = true;
   render();
   const r = await vaultApi.importFiles(files, { deleteOriginal: m.deleteOriginal, format: m.format, quality: m.quality });
@@ -1693,6 +1697,18 @@ async function handleVaultAction(action, el) {
     case "import-all":
       if (m && m.type === "import" && m.prep) m.exclude = m.exclude.length ? [] : m.prep.files.map((f, i) => i);
       return render();
+    case "import-fix-drive":
+      // Every chosen video bound for the short drive goes to the drive with room instead.
+      if (m && m.type === "import" && m.prep) {
+        const est = vaultImportEstimate(m);
+        const over = vImpOver(m, est).find((o) => o.drive.id === value);
+        const to = over && vImpFixTarget(m, est, over);
+        if (to) {
+          for (const source of vaultImportSources(m)) if (vImpGroupDrive(m, source) === value) vImpSetGroupDrive(m, source.key, to.id);
+          for (const f of est.files) if (vImpDriveOf(m, f) === value) vImpSetRowDrive(m, f.i, to.id);
+        }
+      }
+      return render();
     case "import-submit":
       return submitVaultImport();
     case "modal-close":
@@ -1939,6 +1955,17 @@ async function handleVaultAction(action, el) {
       vs.doneOpen = !open;
       return render();
     }
+    case "restored-dismiss":
+      if (vs.st) vs.st.restoredQueue = null;
+      render();
+      return vaultApi.dismissRestored();
+    case "lane-toggle": {
+      const lanes = vaultLaneList(vaultRunningJobs());
+      const busy = lanes.filter((l) => l.job || l.ahead).map((l) => l.key);
+      const open = vs.laneOpen === "" ? "" : busy.includes(vs.laneOpen) ? vs.laneOpen : busy[0] || "";
+      vs.laneOpen = open === value ? "" : value;
+      return render();
+    }
     case "keep-awake":
       return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
     case "jobs-pause":
@@ -2064,6 +2091,8 @@ async function handleVaultAction(action, el) {
       if (r.count) showToast(`Đang tạo video xem trước cho ${r.count} video (xem trong Tiến trình).`);
       return render();
     }
+    case "pref-target-rule":
+      return vaultApi.updatePrefs({ targetRule: value === "main" ? "main" : "same" });
     case "pref-embed-cover":
       return vaultApi.updatePrefs({ embedCover: !(vs.st && vs.st.prefs && vs.st.prefs.embedCover !== false) });
     default:
@@ -2249,6 +2278,14 @@ if (vaultApi) {
     const m = vs.modal;
     if (t.matches("[data-vault-dest]") && m && m.type === "import") {
       m.dest = { ...(m.dest || {}), [t.dataset.vaultDest]: t.value };
+      return render();
+    }
+    if (t.matches("[data-vault-gdrive]") && m && m.type === "import" && m.prep) {
+      vImpSetGroupDrive(m, t.dataset.vaultGdrive, t.value);
+      return render();
+    }
+    if (t.matches("[data-vault-rowdrive]") && m && m.type === "import" && m.prep) {
+      vImpSetRowDrive(m, Number(t.dataset.vaultRowdrive), t.value);
       return render();
     }
     if (t.matches("[data-vault-include]") && m && m.type === "import") {
@@ -3341,6 +3378,9 @@ function renderVaultJobStats(j) {
   if (e && e.vmaf) stats.push(["Chất lượng đo được", `VMAF ${vNum(e.vmaf)} · mục tiêu ${vNum(e.target)}`]);
   else if (e && j.stage === "analyze") stats.push(["Chất lượng đo được", "đang đo…"]);
   if (j.count) stats.push(["Đã xong", `${j.doneCount || 0}/${j.count} video`]);
+  const members = (vs.st && vs.st.members) || [];
+  const member = j.type === "import" && j.memberId && members.length > 1 ? members.find((x) => x.id === j.memberId) : null;
+  if (member) stats.push(["Lưu ở", `ổ ${String(member.root || "").slice(0, 2)}${j.memberNote ? ` · ${j.memberNote}` : ""}`]);
   return stats.map(([k, v]) => `<div class="vault-now-stat"><dt class="muted up-small">${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("");
 }
 
@@ -3444,7 +3484,7 @@ function renderVaultQueue(queue) {
     const format = j.type === "import" && j.options && j.options.format && j.options.format !== "keep" ? (j.options.format === "av1" ? "AV1" : "HEVC") : "";
     const meta = j.status === "waiting-unlock"
       ? "Chờ mở khoá Kho để tiếp tục"
-      : [V_JOB_TYPES[j.type] || j.type, format, j.size ? vBytes(j.size) : "", est != null ? `dự kiến ≈ ${est < 60 ? "dưới 1 phút" : vDuration(est)}` : ""].filter(Boolean).join(" · ");
+      : [V_JOB_TYPES[j.type] || j.type, format, j.size ? vBytes(j.size) : "", est != null ? `dự kiến ≈ ${est < 60 ? "dưới 1 phút" : vDuration(est)}` : "", vaultAheadNote(j)].filter(Boolean).join(" · ");
     return `
       <div class="vault-qrow" data-vault-job="${escapeAttr(j.id)}">
         <span class="vault-qpos" aria-hidden="true">${i + 1}</span>
@@ -3542,7 +3582,7 @@ function renderVaultDoneFold(finished) {
     </section>`;
 }
 
-/** "Chuyển vào Kho cùng lúc: 1 / 2 video": picked from this PC by default; a warning when 2 will not help here. */
+/** "Nén cùng lúc: 1 / 2 video" (encode lanes; copies have a lane per drive): picked from this PC by default. */
 function renderVaultParallelCard() {
   const p = vs.st && vs.st.parallel;
   if (!p) return "";
@@ -3557,11 +3597,11 @@ function renderVaultParallelCard() {
   return `
     <div class="vault-awake-card vault-par-card">
       <span class="vault-awake-text">
-        <strong>Chuyển vào Kho cùng lúc</strong>
+        <strong>Nén cùng lúc</strong>
         <span class="muted up-small">${escapeHtml(hint)}${p.value != null && p.value !== p.recommended ? ` <button type="button" class="text-link" data-vault="pref-parallel" data-value="auto">Dùng đề xuất</button>` : ""}</span>
         ${weak ? `<span class="vault-par-warn up-small" role="alert">${icon("warn", { size: 14 })}<span>${escapeHtml(warn)}</span></span>` : ""}
       </span>
-      <div class="segmented" role="group" aria-label="Số video chuyển vào Kho cùng lúc">${seg(1, "1 video")}${seg(2, "2 video")}</div>
+      <div class="segmented" role="group" aria-label="Số video nén cùng lúc">${seg(1, "1 video")}${seg(2, "2 video")}</div>
     </div>`;
 }
 
@@ -3580,10 +3620,143 @@ function renderVaultJobs() {
     return `${runOpts}<div class="vault-empty"><strong>Chưa có việc nào</strong><span class="muted">Khi chuyển video vào Kho, lấy ra hoặc đổi thư mục, tiến trình hiện ở đây. Vẫn dùng app bình thường được trong lúc chạy.</span></div>`;
   }
   return `
+    ${renderVaultRestoredBanner()}
     ${runOpts}
-    ${runningAll.map((j, i) => renderVaultNowCard(j, i === 0)).join("")}
+    ${runningAll.length ? renderVaultLanes(runningAll) : ""}
     ${queue.length ? renderVaultQueue(queue) : ""}
     ${finished.length ? renderVaultDoneFold(finished) : ""}`;
+}
+
+/** "Đã nhớ hàng đợi từ lần trước": the queue kept at the last quit came back (bảng L). */
+function renderVaultRestoredBanner() {
+  const r = vs.st && vs.st.restoredQueue;
+  if (!r || !r.count) return "";
+  const at = r.at ? new Date(r.at) : null;
+  const when = at ? `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}${new Date().toDateString() === at.toDateString() ? "" : ` ngày ${at.getDate()}/${at.getMonth() + 1}`}` : "";
+  const parts = [`App tắt${when ? ` lúc ${when}` : ""} khi còn ${r.count} việc. Hàng đợi chạy tiếp đúng thứ tự cũ.`];
+  if (r.restarted && r.restarted.length) parts.push(`${r.restarted.join(", ")} đang chạy dở nên được làm lại từ đầu: phần làm dở đã dọn, bản gốc vẫn nguyên.`);
+  if (r.waited) parts.push("Lúc mở app Kho đang khoá nên hàng đợi đã chờ tới khi bạn mở khoá.");
+  const paused = vaultQueuePaused();
+  return `
+    <section class="vault-restored" role="status">
+      <span class="vault-restored-icon" aria-hidden="true">${icon("retry", { size: 18 })}</span>
+      <div class="vault-restored-text"><strong>Đã nhớ hàng đợi từ lần trước</strong><span class="muted up-small">${escapeHtml(parts.join(" "))}</span></div>
+      <div class="vault-restored-actions">
+        ${paused ? "" : `<button type="button" class="btn small" data-vault="jobs-pause">${icon("pause", { size: 14 })}<span>Tạm dừng hàng đợi</span></button>`}
+        <button type="button" class="btn small primary" data-vault="restored-dismiss">Đã hiểu</button>
+      </div>
+    </section>`;
+}
+
+// ---- Tiến trình theo làn (1.7.0, bảng L) -------------------------------------------------------------------
+// The main process runs each job in a lane (job.lanes): "enc" (Nén 1, Nén 2), "copy:<drive>" (Chép · ổ X:, one per
+// drive), "bg" (Việc nền: video xem trước) or "excl" (cả Kho, alone). Next to them "Phân tích trước" analyses the
+// next video to encode (job.ahead). Every lane is listed while something runs, idle ones say what they take.
+
+const vLaneOf = (j) => (j && Array.isArray(j.lanes) && j.lanes[0]) || "";
+const vAheadBusy = (j) => Boolean(j && j.ahead && (j.ahead.status === "running" || j.ahead.status === "paused"));
+
+function vaultLaneList(running) {
+  const st = vs.st || {};
+  const excl = running.find((j) => vLaneOf(j) === "excl");
+  if (excl) return [{ key: "excl", name: "Cả Kho", sub: "chạy một mình, các làn khác chờ", kind: "excl", job: excl }];
+  const lanes = [];
+  const enc = running.filter((j) => vLaneOf(j) === "enc");
+  const e = vs.encoders && (vs.encoders.hevc || vs.encoders.av1);
+  const slots = Math.max(enc.length, e ? Math.max(1, (st.parallel && st.parallel.effective) || 1) : 0);
+  const encSub = e ? (e.hw ? `card đồ hoạ · ${e.label || "bộ nén phần cứng"}` : "CPU") : "";
+  for (let i = 0; i < slots; i += 1) {
+    lanes.push({ key: `enc${i}`, name: slots > 1 ? `Nén ${i + 1}` : "Nén", sub: encSub, kind: "enc", job: enc[i] || null, idle: "Rảnh · chờ video cần nén HEVC / AV1" });
+  }
+  if (e) {
+    lanes.push({ key: "ana", name: "Phân tích trước", sub: "CPU · ưu tiên thấp nhất", kind: "ana", ahead: vs.jobs.find(vAheadBusy) || null, idle: "Rảnh · khi làn nén bận, chọn sẵn mức nén cho video kế tiếp" });
+  }
+  const members = st.members || [];
+  const multi = members.length > 1;
+  const copies = multi ? members.map((m) => ({ key: `copy:${m.id}`, letter: String(m.root || "").slice(0, 2), m })) : [{ key: "copy:", letter: "", m: null }];
+  for (const c of copies) {
+    const idle = c.m && !c.m.present ? `Không thấy ổ ${c.letter}: video trên ổ này tạm ẩn` : multi ? `Rảnh · nhận video giữ bản gốc, lấy ra, chuyển giữa các ổ trên ổ ${c.letter}` : "Rảnh · nhận video giữ bản gốc, lấy ra";
+    lanes.push({ key: c.key, name: multi ? `Chép · ổ ${c.letter}` : "Chép", sub: "mã hoá, giữ bản gốc, lấy ra", kind: "copy", job: running.find((j) => (j.lanes || []).includes(c.key)) || null, idle });
+  }
+  lanes.push({ key: "bg", name: "Việc nền", sub: "không chiếm làn nén", kind: "bg", job: running.find((j) => vLaneOf(j) === "bg") || null, idle: "Rảnh · video xem trước tạo sau khi video đã vào Kho" });
+  return lanes;
+}
+
+function renderVaultLanes(running) {
+  const lanes = vaultLaneList(running);
+  const busy = lanes.filter((l) => l.job || l.ahead).map((l) => l.key);
+  // vs.laneOpen: undefined = the first busy lane; "" = all closed; a lane gone idle falls back to the first busy one.
+  const open = vs.laneOpen === "" ? "" : busy.includes(vs.laneOpen) ? vs.laneOpen : busy[0] || "";
+  return `
+    <section class="vault-lanes-card" aria-labelledby="vaultLanesTitle">
+      <div class="vault-lanes-head"><h2 class="vault-qhead" id="vaultLanesTitle">Đang chạy</h2><span class="muted up-small">Bấm một việc để xem chi tiết (ổ lưu, mức nén, thư mục)</span></div>
+      <div class="vault-lanes" role="list">${lanes.map((l) => renderVaultLane(l, l.key === open)).join("")}</div>
+    </section>`;
+}
+
+function vaultAheadPct(a) {
+  return Math.max(0, Math.min(100, Math.round(((a && a.percent) || 0) * 10))); // the analysis counts 0–10 of a job's 100
+}
+
+function renderVaultLane(l, open) {
+  const j = l.job;
+  const owner = l.ahead;
+  const a = owner && owner.ahead;
+  let body;
+  if (j) {
+    const paused = vaultJobPaused(j);
+    const stage = (j.stages || []).find((s) => s.key === j.stage);
+    const label = paused ? "Tạm dừng" : j.type === "previews" && j.currentName ? `${stage ? stage.label : ""} · ${j.currentName}` : stage ? stage.label : "";
+    body = `
+      <span class="vault-lane-title"><strong title="${escapeAttr(j.detail || j.name)}">${escapeHtml(vaultJobTitle(j))}</strong>${label ? `<span class="vault-lane-stage">${escapeHtml(label)}</span>` : ""}</span>
+      <span class="vault-lane-prog"><span class="up-bar ${paused ? "is-paused" : ""}"><span data-vl-bar style="width:${Math.min(100, j.percent || 0).toFixed(1)}%"></span></span><span class="muted up-small" data-vl-pct>${escapeHtml(vaultLanePctText(j))}</span></span>`;
+  } else if (a) {
+    body = `
+      <span class="vault-lane-title"><strong title="${escapeAttr(owner.detail || owner.name)}">${escapeHtml(owner.name)}</strong><span class="vault-lane-stage">${escapeHtml(a.status === "paused" ? "Tạm dừng" : "Thử mức nén")}</span></span>
+      <span class="vault-lane-prog" data-vault-lane-ahead="${escapeAttr(owner.id)}"><span class="up-bar"><span data-vl-bar style="width:${vaultAheadPct(a)}%"></span></span><span class="muted up-small" data-vl-pct>${vaultAheadPct(a)}% · xong trước khi làn nén rảnh</span></span>`;
+  } else {
+    body = `<span class="muted up-small vault-lane-idle">${escapeHtml(l.idle)}</span>`;
+  }
+  const busy = Boolean(j || a);
+  return `
+    <div class="vault-lane is-${l.kind} ${busy ? "" : "is-idle"} ${open ? "is-open" : ""}" role="listitem" ${j ? `data-vault-lane-job="${escapeAttr(j.id)}"` : ""}>
+      <button type="button" class="vault-lane-head" data-vault="lane-toggle" data-value="${escapeAttr(l.key)}" ${busy ? `aria-expanded="${open}"` : "disabled"}>
+        <span class="vault-lane-dot" aria-hidden="true"></span>
+        <span class="vault-lane-name"><strong>${escapeHtml(l.name)}</strong><span class="muted up-small">${escapeHtml(l.sub)}</span></span>
+        <span class="vault-lane-body">${body}</span>
+        ${busy ? `<span class="vault-lane-chev" aria-hidden="true">${icon("chevronRight", { size: 16 })}</span>` : ""}
+      </button>
+      ${open && j ? `<div class="vault-lane-detail">${renderVaultNowCard(j, l.kind === "enc")}</div>` : ""}
+      ${open && a ? `<div class="vault-lane-detail">${renderVaultAheadDetail(owner)}</div>` : ""}
+    </div>`;
+}
+
+function vaultLanePctText(j) {
+  const eta = vaultJobEtaText(j);
+  return `${Math.floor(j.percent || 0)}%${eta ? ` · ${eta}` : ""}`;
+}
+
+function renderVaultAheadDetail(owner) {
+  const a = owner.ahead || {};
+  const e = a.encode || {};
+  const rows = [
+    ["Video", owner.name],
+    e.label ? ["Bộ nén", `${e.format === "av1" ? "AV1" : "HEVC"} · ${e.label}`] : null,
+    e.q ? ["Mức nén", `q ${e.q}${e.vmaf ? ` · VMAF ${vNum(e.vmaf)}` : ""}`] : null,
+    ["Vì sao có làn này", "Phân tích chất lượng chạy trong lúc làn nén đang bận, để làn nén rảnh là nén ngay."],
+    ["Nén không nhỏ hơn được 10 %", "Video giữ bản gốc, chuyển thẳng sang làn chép, không chờ làn nén."]
+  ].filter(Boolean);
+  return `<dl class="vault-now-stats vault-ahead-stats">${rows.map(([k, v]) => `<div class="vault-now-stat"><dt class="muted up-small">${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("")}</dl>`;
+}
+
+/** A waiting video already analysed ahead: what it found. */
+function vaultAheadNote(j) {
+  const a = j.ahead;
+  if (!a) return "";
+  if (a.status === "running" || a.status === "paused") return "đang phân tích trước";
+  if (a.status !== "done") return "";
+  if (a.keptOriginal) return "giữ bản gốc (nén không nhỏ hơn được 10 %), chép ngay khi làn chép rảnh";
+  return a.encode && a.encode.q ? `đã chọn mức nén q ${a.encode.q}` : "đã phân tích";
 }
 
 /** Waiting jobs in run order (the main process runs the lowest `order` first). */
@@ -3657,6 +3830,22 @@ function patchVaultJobs() {
   if (summary && state.screen === "vault-jobs" && vaultReady()) summary.textContent = vaultJobsSummary();
   const qtotal = document.querySelector("[data-vj-qtotal]");
   if (qtotal) qtotal.textContent = vaultJobsTotalText();
+  for (const row of document.querySelectorAll("[data-vault-lane-job]")) {
+    const j = vs.jobs.find((x) => x.id === row.dataset.vaultLaneJob);
+    if (!j) continue;
+    const bar = row.querySelector(".vault-lane-head [data-vl-bar]");
+    if (bar) bar.style.width = `${Math.min(100, j.percent || 0).toFixed(1)}%`;
+    const pct = row.querySelector(".vault-lane-head [data-vl-pct]");
+    if (pct) pct.textContent = vaultLanePctText(j);
+  }
+  for (const box of document.querySelectorAll("[data-vault-lane-ahead]")) {
+    const owner = vs.jobs.find((x) => x.id === box.dataset.vaultLaneAhead);
+    if (!owner || !owner.ahead) continue;
+    const bar = box.querySelector("[data-vl-bar]");
+    if (bar) bar.style.width = `${vaultAheadPct(owner.ahead)}%`;
+    const pct = box.querySelector("[data-vl-pct]");
+    if (pct) pct.textContent = `${vaultAheadPct(owner.ahead)}% · xong trước khi làn nén rảnh`;
+  }
   for (const j of vaultRunningJobs()) {
     const pendState = document.querySelector(`[data-vault-pend-state="${CSS.escape(j.id)}"]`);
     if (pendState) pendState.textContent = vaultPendingStateText(j);
@@ -3889,6 +4078,30 @@ function renderVaultMembers({ ready, locked, busy }) {
         <button type="button" class="btn secondary" data-vault="member-add-open" aria-expanded="${u.adding}" ${busyTitle}>${u.adding ? "Đóng" : "Thêm Kho trên ổ khác"}</button>
       </div>
       ${u.adding ? renderVaultMemberAdd(locked) : ""}
+      ${several ? renderVaultTargetRule(members) : ""}
+    </div>`;
+}
+
+/** Cài đặt › "Video mới vào Kho ở ổ nào" (bảng J): the Kho on the source's drive, or always the Kho chính. */
+function renderVaultTargetRule(members) {
+  const rule = (vs.st && vs.st.prefs && vs.st.prefs.targetRule) || "same";
+  const main = members.find((x) => x.primary) || members[0];
+  const letter = main ? String(main.root || "").slice(0, 2) : "";
+  const lines = rule === "same"
+    ? [
+      `Đỡ chép qua lại giữa các ổ: video nằm trên ổ có Kho thì vào Kho của ổ đó, nhanh hơn và không chiếm chỗ ổ ${letter}.`,
+      `File gốc ở ổ không có Kho (như C:, Desktop) thì vào Kho chính ${letter}.`
+    ]
+    : [`Mọi video mới vào Kho chính ${letter}, kể cả video đang nằm trên ổ khác (phải chép qua, lâu hơn).`];
+  lines.push("Video tải về: bản thay thế vào ổ của bản cũ, video của thư mục có sẵn vào ổ giữ nhiều video của thư mục đó nhất, còn lại vào Kho chính.");
+  lines.push("Ổ không đủ chỗ hay đang báo sắp hỏng thì chọn ổ còn nhiều chỗ nhất và báo lý do. Hộp thoại Chuyển vào Kho đổi được cho từng thư mục, từng video.");
+  return `
+    <div class="vault-target-rule">
+      <span class="setting-label" id="vaultTargetRuleLabel">Video mới vào Kho ở ổ nào</span>
+      <div class="segmented is-fit" role="group" aria-labelledby="vaultTargetRuleLabel">
+        ${vSeg("pref-target-rule", "same", "Cùng ổ với file gốc · đề xuất", rule === "same")}${vSeg("pref-target-rule", "main", `Luôn vào Kho chính (${letter})`, rule === "main")}
+      </div>
+      <ul class="vault-target-lines setting-hint">${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
     </div>`;
 }
 
@@ -4240,6 +4453,125 @@ function vaultImportDest(m, source) {
   return typeof m.into === "string" ? m.into : source.defaultDest;
 }
 
+// ---- Kho trên nhiều ổ: the "Ổ" column (bảng K) ----------------------------------------------------------
+
+/** The drives of the Kho when it spans several, else null (a single drive: no "Ổ" column). */
+function vImpDrives(m) {
+  const d = m && m.prep && m.prep.drives;
+  return d && d.length > 1 ? d : null;
+}
+
+function vImpDrive(m, id) {
+  return (vImpDrives(m) || []).find((d) => d.id === id) || null;
+}
+
+const vImpLetter = (d) => (d && d.root ? d.root.slice(0, 2).toUpperCase() : "");
+
+/** Where a video goes when its own row was not changed: its folder's pick, else the rule's suggestion. */
+function vImpRowDefault(m, f) {
+  const key = f.source || "";
+  if (m.drive && m.drive[key]) return m.drive[key];
+  return (f.suggest && f.suggest.memberId) || "";
+}
+
+function vImpDriveOf(m, f) {
+  return (m.rowDrive && m.rowDrive[f.i]) || vImpRowDefault(m, f);
+}
+
+/** The drive in a folder's "Ổ" box: picked for it, else where most of its videos go. */
+function vImpGroupDrive(m, source) {
+  if (m.drive && m.drive[source.key]) return m.drive[source.key];
+  const count = new Map();
+  for (const i of source.idx) {
+    const id = vImpRowDefault(m, m.prep.files[i]);
+    if (id) count.set(id, (count.get(id) || 0) + 1);
+  }
+  let best = "";
+  let n = 0;
+  for (const [id, c] of count) if (c > n) [best, n] = [id, c];
+  const primary = (vImpDrives(m) || []).find((d) => d.primary);
+  return best || (primary ? primary.id : "");
+}
+
+/** Storing on the Kho of the file's own disk is a rename (no copy) when the original goes away and nothing changes. */
+function vImpSameDisk(m, f) {
+  return vImpDrives(m) ? Boolean(f.onMember && f.onMember === vImpDriveOf(m, f)) : Boolean(f.sameVolume);
+}
+
+/** { memberId, memberNote } sent with a video (multi-drive only); the note is shown in the job's details. */
+function vImpTarget(m, f) {
+  if (!vImpDrives(m)) return {};
+  const memberId = vImpDriveOf(m, f);
+  const note = f.suggest && f.suggest.memberId === memberId ? f.suggest.reason || "" : "";
+  return { memberId, memberNote: note };
+}
+
+function vImpSetGroupDrive(m, key, id) {
+  m.drive = { ...(m.drive || {}), [key]: id };
+  const rows = { ...(m.rowDrive || {}) };
+  for (const f of m.prep.files) if ((f.source || "") === key && rows[f.i] === id) delete rows[f.i];
+  m.rowDrive = rows;
+}
+
+function vImpSetRowDrive(m, index, id) {
+  const f = m.prep.files[index];
+  if (!f) return;
+  const rows = { ...(m.rowDrive || {}) };
+  if (id === vImpRowDefault(m, f)) delete rows[index];
+  else rows[index] = id;
+  m.rowDrive = rows;
+}
+
+/** The line under a folder: why its videos go where they go (another disk = a slower copy). */
+function vImpHint(m, source, groupDrive) {
+  const p = m.prep;
+  const files = source.idx.map((i) => p.files[i]).filter((f) => !f.error);
+  if (!files.length) return "";
+  const roots = new Set(files.map((f) => f.path.slice(0, 2).toUpperCase()));
+  if (roots.size > 1) return "";
+  const src = [...roots][0];
+  const target = vImpDrive(m, groupDrive);
+  if (!target) return "";
+  const to = vImpLetter(target);
+  const toLabel = target.primary ? `Kho chính ${to}` : `Kho ổ ${to}`;
+  const on = files[0].onMember ? vImpDrive(m, files[0].onMember) : null;
+  if (on && on.id === target.id) return "";
+  if (!on) return target.primary ? `Ổ ${src} không có Kho → vào Kho chính ${to}` : `Ổ ${src} không có Kho · đang chọn Kho ổ ${to}`;
+  if (on.failing) return `Ổ ${src} đang báo sắp hỏng → vào ${toLabel}, phải chép sang nên lâu hơn`;
+  const why = files.find((f) => f.suggest && f.suggest.reason && f.suggest.memberId === target.id);
+  if (why) return why.suggest.reason;
+  return `File gốc ở ổ ${src} → phải chép sang ổ ${to}, lâu hơn`;
+}
+
+/** The options of an "Ổ" box: a failing drive or one that is away takes no new videos. */
+function vImpDriveOptions(m, selected) {
+  return (vImpDrives(m) || []).map((d) => {
+    const off = d.failing || !d.present;
+    const label = `${vImpLetter(d)}${d.failing ? " · sắp hỏng" : !d.present ? " · không thấy ổ" : ""}`;
+    return `<option value="${escapeAttr(d.id)}" ${d.id === selected ? "selected" : ""} ${off ? "disabled" : ""}>${escapeHtml(label)}</option>`;
+  }).join("");
+}
+
+/** Drives that would end up short: [{ drive, load }] (need + the reserve ViSUBLY always keeps). */
+function vImpOver(m, est) {
+  const reserve = (m.prep && m.prep.reserveBytes) || 0;
+  const out = [];
+  for (const [id, load] of est.byDrive || []) {
+    const d = vImpDrive(m, id);
+    if (d && d.free && load.need + reserve > d.free.free) out.push({ drive: d, load });
+  }
+  return out;
+}
+
+/** The drive that can take a short drive's videos: here, healthy, with room for them on top of its own. */
+function vImpFixTarget(m, est, over) {
+  const reserve = (m.prep && m.prep.reserveBytes) || 0;
+  const room = (d) => (d.free ? d.free.free : 0) - reserve - ((est.byDrive.get(d.id) || { need: 0 }).need);
+  return (vImpDrives(m) || [])
+    .filter((d) => d.id !== over.drive.id && d.present && !d.failing && room(d) >= over.load.need)
+    .sort((a, b) => room(b) - room(a))[0] || null;
+}
+
 /** Size and time for one format. Speeds are rough (x real time) and shown as estimates. */
 function vaultImportEstimateFor(m, format) {
   const files = vaultImportChosen(m);
@@ -4248,20 +4580,33 @@ function vaultImportEstimateFor(m, format) {
   let need = 0;
   let bytes = 0;
   let duration = 0;
+  const multi = Boolean(vImpDrives(m));
+  const byDrive = new Map(); // drive id -> { n, need, copy } (multi-drive)
   for (const f of files) {
     bytes += f.size || 0;
     duration += f.duration || 0;
-    if (format === "keep" && !encrypted && m.deleteOriginal && f.sameVolume) continue; // a plain rename
-    need += (f.size || 0) * ratio;
+    const rename = format === "keep" && !encrypted && m.deleteOriginal && vImpSameDisk(m, f); // a plain rename
+    const add = rename ? 0 : (f.size || 0) * ratio;
+    need += add;
+    if (multi) {
+      const id = vImpDriveOf(m, f);
+      const load = byDrive.get(id) || { n: 0, need: 0, copy: 0 };
+      load.n += 1;
+      load.need += add;
+      if (!rename) load.copy += f.size || 0;
+      byDrive.set(id, load);
+    }
   }
   let seconds = 0;
-  if (format === "keep") seconds = bytes / (180 * 1024 * 1024);
-  else {
+  if (format === "keep") {
+    // One copy lane per drive: drives copy side by side, so the busiest one sets the time.
+    seconds = multi ? Math.max(0, ...[...byDrive.values()].map((l) => l.copy)) / (180 * 1024 * 1024) : bytes / (180 * 1024 * 1024);
+  } else {
     const enc = vs.encoders && vs.encoders[format];
     const speed = enc ? (enc.hw ? (enc.profile === "uhq" ? 2 : 5) : format === "av1" ? 0.8 : 0.6) : 0;
     seconds = speed ? duration / speed + files.length * 30 : 0; // + quality check per video
   }
-  return { files, need, size: bytes, duration, seconds };
+  return { files, need, size: bytes, duration, seconds, byDrive };
 }
 
 /** Wall-clock time (HH:MM) when something taking `seconds` from now finishes. */
@@ -4319,8 +4664,11 @@ function renderVaultImportDialog(m) {
   };
   const formatBlocked = m.format !== "keep" && ((encoders && !encoders[m.format]) || !vaultCanPlay(m.format));
 
-  const row = (f, i) => {
+  const drives = vImpDrives(m);
+  const row = (f, i, gDrive) => {
     const checked = !f.error && !m.exclude.includes(i);
+    const rDrive = drives && !f.error ? vImpDriveOf(m, f) : "";
+    const diff = Boolean(rDrive && rDrive !== gDrive);
     const info = [vBytes(f.size), f.duration ? formatClock(f.duration) : "", vRes(f), vCodec({ format: "keep", videoCodec: f.videoCodec }), f.hdr ? "HDR" : ""].filter(Boolean).join(" · ");
     const tags = [
       f.subtitles && f.subtitles.length ? `<span class="vault-tag">${f.subtitles.length > 1 ? `${f.subtitles.length} phụ đề` : `phụ đề ${escapeHtml((String(f.subtitles[0].name || "").match(/\.[^.]+$/) || [""])[0].toLowerCase())}`}</span>` : "",
@@ -4336,6 +4684,7 @@ function renderVaultImportDialog(m) {
           <span class="muted up-small">${escapeHtml(info)}</span>
           ${tags ? `<span class="vault-imp-tags">${tags}</span>` : ""}
         </span>
+        ${rDrive ? `<select class="input vault-imp-drv is-row ${diff ? "is-diff" : "is-quiet"}" data-vault-rowdrive="${i}" aria-label="Ổ lưu ${escapeAttr(f.name)}">${vImpDriveOptions(m, rDrive)}</select>` : ""}
       </label>`;
   };
 
@@ -4355,17 +4704,21 @@ function renderVaultImportDialog(m) {
       opt("", "Để ngoài · Video lẻ")
     ].join("");
     const destLabel = dest === "" ? "Video lẻ" : existing.includes(dest) ? `thư mục “${dest}”` : `thư mục mới “${dest}”`;
+    const gDrive = drives ? vImpGroupDrive(m, s) : "";
+    const hint = drives ? vImpHint(m, s, gDrive) : "";
     return `
       <section class="vault-imp-group ${open ? "is-open" : ""}">
         <div class="vault-imp-ghead">
           <button type="button" class="vault-imp-chev" data-vault="import-group-toggle" data-value="${escapeAttr(s.key)}" aria-expanded="${open}" aria-label="${open ? "Thu gọn" : "Mở"} ${escapeAttr(s.name)}">${icon("chevronRight", { size: 16, stroke: 2.2 })}</button>
           <button type="button" class="vault-gcheck" role="checkbox" aria-checked="${checkState}" data-vault="import-group-check" data-value="${escapeAttr(s.key)}" aria-label="Chọn cả ${escapeAttr(s.name)}" ${eligible.length ? "" : "disabled"}><span></span></button>
           <span class="vault-imp-gicon">${icon(s.folder ? "folder" : "video", { size: 18 })}</span>
-          <span class="vault-imp-gtext"><strong title="${escapeAttr(s.name)}">${escapeHtml(s.name)}</strong><span class="muted up-small" title="${escapeAttr(s.key)}">${escapeHtml(s.folder ? s.key : `${s.idx.length} file chọn riêng`)}</span></span>
-          <span class="muted up-small vault-imp-gcount">${on.length}/${s.idx.length} · ${vBytes(size)}</span>
+          <span class="vault-imp-gtext"><strong title="${escapeAttr(s.name)}">${escapeHtml(s.name)}${drives ? `<span class="muted vault-imp-gcount is-inline"> · ${on.length}/${s.idx.length} · ${vBytes(size)}</span>` : ""}</strong><span class="muted up-small" title="${escapeAttr(s.key)}">${escapeHtml(s.folder ? s.key : `${s.idx.length} file chọn riêng`)}</span></span>
+          ${drives ? "" : `<span class="muted up-small vault-imp-gcount">${on.length}/${s.idx.length} · ${vBytes(size)}</span>`}
           <label class="vault-imp-dest"><span class="muted up-small" aria-hidden="true">Vào</span><span class="sr-only">Đưa ${escapeHtml(s.name)} vào</span><select class="input" data-vault-dest="${escapeAttr(s.key)}">${options}</select></label>
+          ${drives ? `<label class="vault-imp-dest"><span class="muted up-small" aria-hidden="true">Ổ</span><span class="sr-only">Lưu ${escapeHtml(s.name)} vào Kho trên ổ</span><select class="input vault-imp-drv" data-vault-gdrive="${escapeAttr(s.key)}">${vImpDriveOptions(m, gDrive)}</select></label>` : ""}
         </div>
-        ${open ? `<div class="vault-imp-rows">${visible.map((i) => row(p.files[i], i)).join("")}</div>` : `<div class="vault-imp-closed muted up-small">${on.length} video sẽ vào: ${escapeHtml(destLabel)}</div>`}
+        ${hint ? `<div class="vault-imp-hint up-small">${escapeHtml(hint)}</div>` : ""}
+        ${open ? `<div class="vault-imp-rows">${visible.map((i) => row(p.files[i], i, gDrive)).join("")}</div>` : `<div class="vault-imp-closed muted up-small">${on.length} video sẽ vào: ${escapeHtml(destLabel)}${drives ? ` · Kho ổ ${escapeHtml(vImpLetter(vImpDrive(m, gDrive)))}` : ""}</div>`}
       </section>`;
   }).join("");
 
@@ -4381,6 +4734,7 @@ function renderVaultImportDialog(m) {
   const usedPct = total ? Math.min(100, ((total - free) / total) * 100) : 0;
   const needPct = total ? Math.min(100 - usedPct, (est.need / total) * 100) : 0;
   const keepAwake = state.settings ? state.settings.keepAwakeUntilDone !== false : true;
+  const overs = drives ? vImpOver(m, est) : [];
   return vDialog(`
     ${vDialogHead("Chuyển vào Kho riêng", sub)}
     <div class="vault-imp-body">
@@ -4389,7 +4743,7 @@ function renderVaultImportDialog(m) {
           <div class="vault-chips" role="group" aria-label="Lọc danh sách">
             ${chip("all", "Tất cả", p.files.length)}${dupCount ? chip("dup", "Trùng", dupCount) : ""}${errCount ? chip("error", "Lỗi", errCount) : ""}
           </div>
-          <span class="muted up-small">Đã chọn ${chosen}/${p.files.length} · ${vBytes(est.size)}</span>
+          <span class="muted up-small">Đã chọn ${chosen}/${p.files.length} · ${vBytes(est.size)}${drives ? " · Cột Ổ: Kho trên ổ nào sẽ giữ video" : ""}</span>
           <button type="button" class="btn small ghost" data-vault="import-all">${m.exclude.length ? "Chọn tất cả" : "Bỏ chọn tất cả"}</button>
         </div>
         <div class="vault-imp-list">${groups || `<div class="vault-imp-empty muted">Không có video nào khớp bộ lọc.</div>`}</div>
@@ -4414,7 +4768,7 @@ function renderVaultImportDialog(m) {
           <span><strong>Giữ máy chạy tới khi xong</strong><span class="muted up-small">Khoá máy, tắt màn hình vẫn chạy. Dùng chung với Tải xuống.</span></span>
           <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-vault="import-awake"><span class="switch-knob"></span></button>
         </div>
-        ${free !== null ? `
+        ${drives ? renderVaultImportTargets(m, est) : free !== null ? `
           <div class="vault-disk" aria-label="Dung lượng ổ chứa Kho">
             <div class="vault-disk-head"><strong>${escapeHtml(vDrive(vs.st && vs.st.dir))}</strong><span class="muted up-small">còn ${vBytes(free)}${total ? ` / ${vBytes(total)}` : ""}</span></div>
             <div class="vault-disk-bar"><span class="is-used" style="width:${usedPct.toFixed(1)}%"></span><span class="is-need ${short ? "is-over" : ""}" style="width:${needPct.toFixed(1)}%"></span></div>
@@ -4423,15 +4777,60 @@ function renderVaultImportDialog(m) {
       </div>
     </div>
     <div class="vault-import-foot">
-      ${short ? `<div class="up-warn is-over" role="alert">${icon("warn", { size: 16 })}<span>Ổ chứa Kho có thể không đủ chỗ (ViSUBLY luôn chừa ${vBytes(p.reserveBytes)} dự phòng và tự dừng khi ổ sắp đầy).</span></div>` : ""}
+      ${drives ? renderVaultImportOver(m, est, overs) : short ? `<div class="up-warn is-over" role="alert">${icon("warn", { size: 16 })}<span>Ổ chứa Kho có thể không đủ chỗ (ViSUBLY luôn chừa ${vBytes(p.reserveBytes)} dự phòng và tự dừng khi ổ sắp đầy).</span></div>` : ""}
       ${m.error ? `<div class="inline-error">${escapeHtml(m.error)}</div>` : ""}
       <div class="up-dialog-actions">
-        <span class="muted up-small vault-imp-note">${p.encrypted ? `${icon("lock", { size: 13 })} Video được mã hoá trong Kho.` : "Kho chưa bật khoá: video được chép nguyên."} Chạy nền trong Tiến trình, vẫn dùng app bình thường.</span>
+        <span class="muted up-small vault-imp-note">${drives && est.seconds && chosen ? `Xong khoảng ${vClockAt(est.seconds)} (${est.seconds < 60 ? "dưới 1 phút" : vDuration(est.seconds)})${est.byDrive.size > 1 ? ` · ${est.byDrive.size} ổ chép song song` : ""}. ` : ""}${p.encrypted ? `${icon("lock", { size: 13 })} Video được mã hoá trong Kho.` : "Kho chưa bật khoá: video được chép nguyên."} Chạy nền trong Tiến trình, vẫn dùng app bình thường.</span>
         <button type="button" class="btn ghost" data-vault="modal-close">Huỷ</button>
-        <button type="button" class="btn primary" data-vault="import-submit" ${!chosen || m.busy || formatBlocked ? "disabled" : ""}>${m.busy ? "Đang bắt đầu…" : `Chuyển ${chosen} video vào Kho`}</button>
+        <button type="button" class="btn primary" data-vault="import-submit" ${!chosen || m.busy || formatBlocked || overs.length ? "disabled" : ""}>${m.busy ? "Đang bắt đầu…" : overs.length ? "Không đủ chỗ trên ổ" : `Chuyển ${chosen} video vào Kho`}</button>
       </div>
     </div>
   `, { cls: "vault-import" });
+}
+
+/** "Lưu vào": one card per drive getting videos (count, need, free after), bảng K. */
+function renderVaultImportTargets(m, est) {
+  const reserve = m.prep.reserveBytes || 0;
+  const approx = m.format === "keep" ? "" : "≈ ";
+  const order = (vImpDrives(m) || []).filter((d) => est.byDrive.has(d.id));
+  const cards = order.map((d) => {
+    const load = est.byDrive.get(d.id);
+    const free = d.free ? d.free.free : null;
+    const total = d.free ? d.free.total : 0;
+    const over = free !== null && load.need + reserve > free;
+    const usedPct = total ? Math.min(100, ((total - free) / total) * 100) : 0;
+    const needPct = total ? Math.max(load.need ? 0.8 : 0, Math.min(100 - usedPct, (load.need / total) * 100)) : 0;
+    const note = free === null ? "Không đọc được dung lượng trống" : over ? `Không đủ chỗ: còn ${vBytes(free)} (luôn chừa ${vBytes(reserve)} dự phòng)` : `còn ${vBytes(Math.max(0, free - load.need))} sau khi xong`;
+    return `
+      <div class="vault-dcard ${over ? "is-over" : ""}">
+        <div class="vault-disk-head"><strong>${escapeHtml(`${d.primary ? "Kho chính" : "Kho ổ"} ${vImpLetter(d)}`)}</strong><span class="muted up-small">${load.n} video · cần ${approx}${vBytes(load.need)}</span></div>
+        <div class="vault-disk-bar is-thin" aria-hidden="true"><span class="is-used" style="width:${usedPct.toFixed(1)}%"></span><span class="is-need ${over ? "is-over" : ""}" style="width:${needPct.toFixed(1)}%"></span></div>
+        <span class="up-small ${over ? "is-danger" : "muted"}">${escapeHtml(note)}</span>
+      </div>`;
+  }).join("");
+  const failing = (vImpDrives(m) || []).filter((d) => d.failing).map(vImpLetter);
+  const rule = m.prep.targetRule === "main" ? "Video mới vào Kho chính (Cài đặt › Kho riêng)." : "Tự chọn Kho cùng ổ với file gốc (đỡ chép qua lại).";
+  return `
+    <div class="up-block" aria-label="Lưu vào Kho trên các ổ">
+      <div class="up-label">Lưu vào</div>
+      ${cards || `<span class="muted up-small">Chưa chọn video nào.</span>`}
+      ${failing.length ? `<span class="up-small vault-imp-warnline">Ổ ${escapeHtml(failing.join(", "))} đang báo sắp hỏng nên không nhận video mới.</span>` : ""}
+      <span class="muted up-small">${rule} Đổi cho cả thư mục ở ô Ổ, cho từng video ở cuối dòng.</span>
+    </div>`;
+}
+
+/** A drive that would run short: say so and offer the drive with room (bảng K). */
+function renderVaultImportOver(m, est, overs) {
+  if (!overs.length) return "";
+  const o = overs[0];
+  const to = vImpFixTarget(m, est, o);
+  const from = vImpLetter(o.drive);
+  const text = `Ổ ${from} không đủ chỗ: cần ${vBytes(o.load.need)}, còn ${vBytes(o.drive.free.free)} (luôn chừa ${vBytes(m.prep.reserveBytes || 0)} dự phòng).`;
+  return `
+    <div class="up-warn is-over vault-imp-over" role="alert">${icon("warn", { size: 16 })}
+      <span>${escapeHtml(text)} ${to ? escapeHtml(`Chuyển những video này sang Kho ổ ${vImpLetter(to)} (còn ${vBytes(to.free.free)})?`) : "Không ổ nào của Kho còn đủ chỗ: bỏ bớt video, hoặc chọn định dạng nén cho nhỏ hơn."}</span>
+      ${to ? `<button type="button" class="btn small" data-vault="import-fix-drive" data-value="${escapeAttr(o.drive.id)}">${escapeHtml(`Lưu vào ${vImpLetter(to)}`)}</button>` : ""}
+    </div>`;
 }
 
 function renderVaultFolderDialog(m) {
@@ -4996,6 +5395,7 @@ function renderVaultCaptureSwitch(on, busy, cover, group = "", newName = "") {
       </div>
       <button type="button" class="switch ${value ? "is-on" : ""}" role="switch" aria-checked="${value}" aria-label="Lưu thẳng vào Kho riêng" data-action="toggle-capture-vault" ${busy || !ready ? "disabled" : ""}><span class="switch-knob"></span></button>
       ${value ? renderVaultCaptureFolder(group, newName, busy, st) : ""}
+      ${value ? renderVaultCaptureDrive(group, busy, st) : ""}
       ${value ? `
       <label class="capture-cover">
         <input type="checkbox" data-action="toggle-capture-cover" ${cover !== false ? "checked" : ""} ${busy ? "disabled" : ""}>
@@ -5023,6 +5423,100 @@ function renderVaultCaptureFolder(group, newName, busy, st) {
         ${value === V_NEW_GROUP ? `<input class="input" id="captureVaultNewName" data-capture-vault-newname placeholder="Tên thư mục mới" value="${escapeAttr(newName)}" maxlength="200" autocomplete="off" ${busy ? "disabled" : ""}>` : ""}
         ${st.locked ? `<span class="capture-folder-note">Kho đang khoá nên chưa hiện các thư mục có sẵn. Mở khoá Kho để chọn.</span>` : ""}
       </div>`;
+}
+
+// ---- "Tải video này?" › Lưu ở ổ (Kho trên nhiều ổ, bảng P) ----------------------------------------------------
+function capDriveUi() {
+  if (!vs.capDrive) vs.capDrive = { key: "", captureId: "", data: null, pick: "", open: false, seq: 0 };
+  return vs.capDrive;
+}
+
+/** Estimated size of the chosen quality (0 = the stream does not say). */
+function captureVaultNeed(capture) {
+  const variants = (capture && capture.variants) || [];
+  const v = variants.find((x) => variantKey(x) === state.capture.quality) || null;
+  if (!v) return 0;
+  const bw = Number(v.bandwidth) || 0;
+  const dur = typeof captureDuration === "function" ? captureDuration(capture) : Number(capture.durationSec) || 0;
+  return Math.round(Number(v.estBytes) || (bw && dur ? (bw * dur) / 8 : 0));
+}
+
+/** The drive the user picked for the capture on screen ("" = the app picks). */
+function captureVaultDrivePick() {
+  const u = capDriveUi();
+  const capture = state.capture.queue[0];
+  return capture && u.captureId === capture.captureId ? u.pick : "";
+}
+
+function loadCaptureDrive(capture, group, replace, need) {
+  const u = capDriveUi();
+  if (u.captureId !== capture.captureId) Object.assign(u, { captureId: capture.captureId, pick: "", open: false, data: null, key: "" });
+  const key = JSON.stringify([group, replace, Math.round(need / 1e7), u.pick]);
+  if (u.key === key) return;
+  u.key = key;
+  const seq = ++u.seq;
+  vaultApi.downloadDrive({ group, replace, need, pick: u.pick }).then((r) => {
+    if (seq !== u.seq) return;
+    u.data = r && r.ok && r.several ? r : null;
+    if (state.capture.queue[0] === capture) render();
+  }).catch(() => {});
+}
+
+/** "Lưu ở ổ": the drive the download is staged on and stored in, picked by the rules; "Đổi ổ" for this video only. */
+function renderVaultCaptureDrive(group, busy, st) {
+  if (((st && st.members) || []).length < 2) return "";
+  const capture = state.capture.queue[0];
+  if (!capture) return "";
+  const info = typeof captureDupInfo === "function" ? captureDupInfo(capture) : null;
+  const replace = info && info.replace && (info.m.kind === "vault" || info.m.kind === "download") ? { kind: info.m.kind, id: info.m.id } : null;
+  const need = captureVaultNeed(capture);
+  loadCaptureDrive(capture, group === V_NEW_GROUP ? "" : group, replace, need);
+  const u = capDriveUi();
+  const d = u.data;
+  if (!d) return `<div class="capture-drive"><div class="capture-drive-row"><span class="capture-drive-label">Lưu ở ổ</span><span class="muted up-small">Đang chọn ổ…</span></div></div>`;
+  const byId = new Map(d.drives.map((x) => [x.id, x]));
+  const chosen = byId.get(d.chosen.memberId);
+  const auto = d.auto;
+  const isAuto = !d.chosen.manual;
+  const name = (x) => `ổ ${x.letter}${x.primary ? " · Kho chính" : ""}`;
+  const free = chosen && chosen.free ? chosen.free.free : null;
+  const why = `${isAuto ? auto.why : "Bạn chọn"}${free != null ? ` · còn ${vBytes(free)}${need ? `, sau khi tải còn khoảng ${vBytes(Math.max(0, free - need))}` : ""}` : ""}`;
+  const warn = isAuto && auto.reason ? auto.reason : "";
+  const list = u.open ? d.drives.map((x) => {
+    const on = x.id === d.chosen.memberId;
+    const sub = x.failing ? "Đang báo sắp hỏng: không nhận video mới"
+      : !x.present ? "Không thấy ổ"
+        : !x.fits ? `Không đủ chỗ: còn ${vBytes(x.free.free)}, cần ${need ? `${vBytes(need)} + ` : ""}${vBytes(d.reserve)} chừa lại`
+          : `Còn ${x.free ? vBytes(x.free.free) : "?"}${x.id === auto.memberId ? " · app chọn" : ""}`;
+    return `<button type="button" class="capture-drive-opt ${on ? "is-on" : ""}" role="radio" aria-checked="${on}" data-action="capture-drive-pick" data-value="${escapeAttr(x.id)}" ${x.fits && !busy ? "" : "disabled"}><span class="up-radio" aria-hidden="true"></span><span class="capture-drive-opt-text"><strong>${escapeHtml(name(x))}</strong><span class="muted up-small">${escapeHtml(sub)}</span></span></button>`;
+  }).join("") : "";
+  return `
+    <div class="capture-drive">
+      <div class="capture-drive-row">
+        <span class="capture-drive-label">Lưu ở ổ</span>
+        <span class="capture-drive-main"><span class="capture-drive-name"><strong>${escapeHtml(chosen ? name(chosen) : "")}</strong>${isAuto ? `<span class="vault-tag">Tự chọn</span>` : ""}</span><span class="muted up-small">${escapeHtml(why)}</span></span>
+        <button type="button" class="btn small ghost" data-action="capture-drive-toggle" aria-expanded="${u.open}" ${busy ? "disabled" : ""}>${u.open ? "Xong" : "Đổi ổ"}</button>
+      </div>
+      ${u.open ? `<div class="capture-drive-list" role="radiogroup" aria-label="Lưu ở ổ">${list}</div>${isAuto ? "" : `<button type="button" class="text-link up-small capture-drive-reset" data-action="capture-drive-pick" data-value="">Để app tự chọn lại</button>`}` : ""}
+      ${warn ? `<span class="capture-drive-warn up-small">${icon("warn", { size: 14 })}<span>${escapeHtml(warn)}</span></span>` : ""}
+    </div>`;
+}
+
+function captureDriveAction(action, value) {
+  const u = capDriveUi();
+  if (action === "capture-drive-toggle") u.open = !u.open;
+  else if (action === "capture-drive-pick") {
+    u.pick = value;
+    if (!value) u.open = false;
+  }
+  render();
+}
+
+/** "Tải xuống" › log: where a download into a Kho on several drives is stored (details only, never on the card). */
+function vaultDownloadDriveLine(item) {
+  const drive = item && item.toVault && item.toVault.drive;
+  if (!drive || !drive.letter) return "";
+  return `Lưu ở ổ ${drive.letter} · vào thư mục ${item.toVault.group || "Video lẻ"}${drive.note ? ` · ${drive.note}` : ""}`;
 }
 
 /** Status of a "Tải xuống" row whose video goes to the vault: { text, cls, pending } or null. */

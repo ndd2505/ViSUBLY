@@ -130,18 +130,39 @@
 
   // ---- data: one shape for library videos and vault items ---------------------------------------------
   function libThumb(v) { return '/api/thumb/' + enc(TOKEN) + '/' + enc(v.id); }
+  // 1.8.0: positions of library videos are kept on the PC (shared with the PC player and ViSUBLY TV):
+  // v.resume = { position, duration, watched, updatedAt, device } from /api/videos.
   function libResume(v) {
     if (!SAVE_RESUME) return null;
-    try { return JSON.parse(ls('vs_r:' + v.relativePath) || 'null'); } catch (e) { return null; }
+    return v.resume || null;
+  }
+  // Positions this phone kept before 1.8.0 (Safari storage): sent to the PC once, then forgotten here.
+  var migrated = false;
+  function migrateLocalResume(list) {
+    if (migrated || !SAVE_RESUME) return;
+    migrated = true;
+    list.forEach(function (v) {
+      if (!v.relativePath || !v.sid) return;
+      var r = null;
+      try { r = JSON.parse(ls('vs_r:' + v.relativePath) || 'null'); } catch (e) { r = null; }
+      var w = ls('vs_w:' + v.relativePath) === '1';
+      if (!r && !w) return;
+      if (!v.resume) {
+        if (r && r.p > 0) postJson('/api/resume', { id: v.sid, position: r.p, duration: r.d || 0 });
+        else if (w) postJson('/api/resume', { id: v.sid, position: 0, duration: 0, watched: true });
+      }
+      ls('vs_r:' + v.relativePath, null);
+      ls('vs_w:' + v.relativePath, null);
+    });
   }
   function libEntry(v) {
     var r = libResume(v);
     var title = String(v.name || '').replace(/\.[^.]+$/, '');
     return {
       kind: 'lib', id: v.id, title: title, folder: v.folder || '', thumb: libThumb(v),
-      duration: (r && r.d) || 0, size: v.size, sub: Boolean(v.hasSubtitle),
+      duration: (r && r.duration) || v.duration || 0, size: v.size, sub: Boolean(v.hasSubtitle),
       meta: size(v.size) + (v.extension ? ' · ' + v.extension : ''),
-      resume: r && r.p > 0 ? r.p : 0, resumeAt: (r && r.t) || 0, watched: ls('vs_w:' + v.relativePath) === '1',
+      resume: r && r.position > 0 ? r.position : 0, resumeAt: (r && Date.parse(r.updatedAt || '')) || 0, watched: Boolean(r && r.watched),
       added: Date.parse(v.modifiedAt || '') || 0, raw: v
     };
   }
@@ -691,12 +712,15 @@
   function endGuard(dur) { return Math.min(15, dur * 0.1); }
   var lastSave = 0;
   function rememberDuration(e, d) {
-    if (!SAVE_RESUME) return;
-    var r = libResume(e.raw) || {};
-    r.d = Math.round(d);
-    if (!r.p) r.p = 0;
-    r.t = r.t || 0;
-    ls('vs_r:' + e.raw.relativePath, JSON.stringify(r));
+    e.raw.duration = Math.round(d); // shown in the lists until the PC knows it
+  }
+  function libSave(e, pos, dur, watched) {
+    var at = new Date().toISOString();
+    postJson('/api/resume', { id: e.raw.sid || e.id, position: pos, duration: Math.round(dur || 0), watched: Boolean(watched) });
+    var before = e.raw.resume;
+    // "Xem tiếp" without waiting for the PC (it applies the same rules: start and end are not kept).
+    e.raw.resume = watched ? { position: 0, duration: Math.round(dur || 0), watched: true, updatedAt: at }
+      : { position: pos, duration: Math.round(dur || 0), watched: Boolean(before && before.watched), updatedAt: at };
   }
   function saveProgress(force) {
     if (!S.now || !video.currentSrc) return;
@@ -712,8 +736,8 @@
     var pos = cur >= 10 && !nearEnd ? Math.round(cur) : null;
     if (e.kind === 'lib') {
       if (!SAVE_RESUME) return;
-      if (pos) ls('vs_r:' + e.raw.relativePath, JSON.stringify({ p: pos, d: Math.round(dur), t: now }));
-      else if (nearEnd) ls('vs_r:' + e.raw.relativePath, null);
+      if (pos) libSave(e, pos, dur, false);
+      else if (nearEnd) libSave(e, 0, dur, true);
     } else if (pos || nearEnd) {
       postJson('/api/vault/resume', { id: e.id, position: pos });
       e.raw.resume = pos ? { position: pos } : null; // "Xem tiếp" without waiting for the PC
@@ -722,8 +746,7 @@
   function markWatched(e) {
     if (e.kind === 'lib') {
       if (!SAVE_RESUME) return;
-      ls('vs_r:' + e.raw.relativePath, null);
-      ls('vs_w:' + e.raw.relativePath, '1');
+      libSave(e, 0, isFinite(video.duration) ? video.duration : 0, true);
     } else {
       postJson('/api/vault/resume', { id: e.id, position: null, watched: true });
       e.raw.watched = true;
@@ -954,9 +977,10 @@
       return r.ok ? r.json() : null;
     }).catch(function () { return null; });
   }
+  var resumeTimer = 0;
   function fetchVideos() {
     return fetchJson('/api/videos').then(function (list) {
-      if (list) { S.videos = Array.isArray(list) ? list : []; S.videosLoaded = true; }
+      if (list) { S.videos = Array.isArray(list) ? list : []; S.videosLoaded = true; migrateLocalResume(S.videos); }
       else S.videosError = true;
       var r = parseRoute();
       if (r.name === 'home' || r.name === 'folders') {
@@ -1030,6 +1054,13 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === 'folder_changed') fetchVideos();
       else if (msg.type === 'vault_changed') fetchVault();
+      else if (msg.type === 'resume_changed') {
+        // Watched on the PC or the TV: refresh the positions (not for this phone's own saves while playing).
+        var playing = S.now && S.now.kind === 'lib' ? findEntry('lib', S.now.id) : null;
+        if (playing && msg.data && playing.raw.sid === msg.data.id) return;
+        clearTimeout(resumeTimer);
+        resumeTimer = setTimeout(fetchVideos, 1500);
+      }
       else if (msg.type === 'prefs_changed') { SAVE_RESUME = !(msg.data && msg.data.saveResume === false); fetchVideos(); }
     };
     ws.onclose = function (ev) {

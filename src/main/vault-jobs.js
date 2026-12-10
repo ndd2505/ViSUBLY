@@ -174,6 +174,9 @@ class VaultJobs extends EventEmitter {
       freeSpace: store.freeSpace,
       onMoveCommitted: async () => {},
       onMoveDriveDone: () => {}, // a move between drives ended (removeAfter: drop that drive when it is empty)
+      // A library video entered the import queue (queued = true), or its import was cancelled / failed (false):
+      // "Xem tiếp" leaves it out while it is waiting or in the Kho (watch-state.js hide/unhide).
+      onImportState: () => {},
       reserveBytes: DEFAULT_RESERVE,
       forceCopy: false,
       hooks: {},
@@ -335,6 +338,7 @@ class VaultJobs extends EventEmitter {
         ...(file.origin ? { origin: String(file.origin) } : {})
       }));
     }
+    for (const job of jobs) this._importState(job, true);
     return this._add(jobs);
   }
 
@@ -565,6 +569,7 @@ class VaultJobs extends EventEmitter {
     const job = this.jobs.find((j) => j.id === id);
     if (!job || !(job.status === "error" || job.status === "cancelled")) return false;
     Object.assign(job, { status: "queued", userPaused: false, error: null, warning: null, result: null, bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, finishedAt: null, encode: null });
+    this._importState(job, true);
     this._emit(true);
     this._pump();
     return true;
@@ -669,6 +674,7 @@ class VaultJobs extends EventEmitter {
 
   /** Quit: stop everything; resolves once the running job has cleaned up (or after timeoutMs). */
   async stopAll(timeoutMs = 5000) {
+    this.stopping = true; // the queue is kept for the next start: its videos stay out of "Xem tiếp"
     for (const job of this.jobs) {
       if (!ACTIVE.has(job.status)) continue;
       if (this._runOf(job)) {
@@ -896,9 +902,17 @@ class VaultJobs extends EventEmitter {
     this._pump();
   }
 
+  /** Library videos only: downloads come from a staging copy in the Kho, never from "Xem tiếp". */
+  _importState(job, queued) {
+    if (job.type !== "import" || !job.source || !job.source.path || (job.options && job.options.discardSource)) return;
+    if (!queued && this.stopping) return;
+    try { this.o.onImportState(job.source.path, queued); } catch { /* "Xem tiếp" is not worth failing an import */ }
+  }
+
   _finish(job, status) {
     job.status = status;
     job.finishedAt = this.o.now();
+    if (status !== "done") this._importState(job, false);
     job.speed = 0;
     job.etaSec = null;
     if (status === "done") {

@@ -118,6 +118,16 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     },
     onPowerState: subscribe("airplay:power-state")
   },
+  // Shared "Xem tiếp" of library videos (watch-state.js): the PC player, the iPhone Remote and the TV write here.
+  watch: {
+    list: (limit) => ipcRenderer.invoke("watch:list", limit),
+    get: (filePath) => ipcRenderer.invoke("watch:get", filePath),
+    save: (entry) => ipcRenderer.invoke("watch:save", entry),
+    remove: (filePath) => ipcRenderer.invoke("watch:remove", filePath),
+    clear: () => ipcRenderer.invoke("watch:clear"),
+    importOld: (entries) => ipcRenderer.invoke("watch:importOld", entries),
+    onChanged: subscribe("watch:changed")
+  },
   download: downloadApi,
   settings: settingsApi,
   video: {

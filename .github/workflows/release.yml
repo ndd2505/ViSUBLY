@@ -66,6 +66,7 @@ jobs:
           # vendor/ffmpeg is built later (package:win:ci): these run their pure tests here, real encodes/streams locally.
           node scripts/test-vault-encode.js
           node scripts/test-vault-remote.js
+          node scripts/test-tv-api.js
           node scripts/test-recorder.js
           node scripts/test-audio-tools.js
           python engine/downloader/test_fastdl.py

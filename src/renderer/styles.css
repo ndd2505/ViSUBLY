@@ -1843,6 +1843,42 @@ img {
   font-size: 12px;
 }
 
+/* TV pairing: the code shown on the TV, digit by digit (Remote · iPhone và TV). */
+.pair-code {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+}
+
+.pair-code span {
+  width: 52px;
+  height: 64px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 30px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.setting-row > .dev-icon {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.setting-row > .dev-icon + .setting-text {
+  flex: 1;
+}
+
 .pin-code {
   padding: 16px 24px;
   border-radius: 14px;

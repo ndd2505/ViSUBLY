@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Vi tile sitting in the lower half of the gold egg (TvNav / TvFind on the design canvas). The splash's 3D egg
+     lands on this picture, so keep the two in step. Art box: x 3.8..60.2, y 2.8..64 of 64. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <group android:translateX="9.6" android:scaleX="0.175" android:scaleY="0.175">
+        <path android:fillColor="#1A1620" android:pathData="M68,16 H188 A52,52 0 0 1 240,68 V188 A52,52 0 0 1 188,240 H68 A52,52 0 0 1 16,188 V68 A52,52 0 0 1 68,16 Z" />
+        <group android:translateY="-4">
+            <path android:fillColor="#FFFFFF" android:strokeColor="#FFFFFF" android:strokeWidth="8" android:strokeLineJoin="round"
+                android:pathData="M54,54 L84,54 L102,108 L120,54 L150,54 L118,150 L86,150 Z" />
+            <path android:fillColor="#FFFFFF" android:pathData="M179,94 H191 A9,9 0 0 1 200,103 V145 A9,9 0 0 1 191,154 H179 A9,9 0 0 1 170,145 V103 A9,9 0 0 1 179,94 Z" />
+            <path android:fillColor="#F5C842" android:strokeColor="#F5C842" android:strokeWidth="4" android:strokeLineJoin="round"
+                android:pathData="M185,44 L190.58,56.31 L204.02,57.82 L194.04,66.94 L196.76,80.18 L185,73.5 L173.24,80.18 L175.96,66.94 L165.98,57.82 L179.42,56.31 Z" />
+            <path android:fillColor="#D7FF61" android:pathData="M66,176 H190 A10,10 0 0 1 200,186 A10,10 0 0 1 190,196 H66 A10,10 0 0 1 56,186 A10,10 0 0 1 66,176 Z" />
+        </group>
+    </group>
+    <path android:pathData="M3.8,39.4 L15.1,34 L20.7,40.6 L26.9,34.6 L33.1,41.2 L39.3,34.6 L45.5,40.6 L51.1,35.2 L60.2,38.8 L60.2,40 C60.2,54 47.6,64 32,64 C16.4,64 3.8,54 3.8,40 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="23" android:centerY="40" android:gradientRadius="42">
+                <item android:offset="0" android:color="#F3D58E" />
+                <item android:offset="0.42" android:color="#E2B04A" />
+                <item android:offset="1" android:color="#8F6B25" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

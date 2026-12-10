@@ -22,6 +22,9 @@ const DEVICE_IDLE_MS = 3 * 24 * 60 * 60 * 1000;
 const SITE_ORIGIN = 'https://visubly.duytheegg.xyz';
 // Version of the website's site mode this PC supports (/api/remote-bundle); 0 or missing = frame the PC's address.
 const SITE_MODE = 1;
+// Version of the TV app's API (tv-api.js); also in the Bonjour TXT record ("api") so a TV can tell a PC that is
+// too old ("cần bản 1.8") before pairing.
+const { TV_API } = require('./tv-api');
 const LAN_SUFFIX = 'lan.visubly.duytheegg.xyz';
 const MAX_DEVICES = 20;
 const PAIRING_TTL_MS = 2 * 60 * 1000;
@@ -73,6 +76,11 @@ function h264OutputOptions(name) {
         case 'h264_amf': return ['-c:v h264_amf', '-quality speed', '-rc cqp', '-qp_i 22', '-qp_p 24', '-profile:v high'];
         default: return ['-c:v libx264', '-preset veryfast', '-crf 23'];
     }
+}
+
+const VIDEO_TYPES = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.ts': 'video/mp2t', '.m2ts': 'video/mp2t', '.avi': 'video/x-msvideo', '.wmv': 'video/x-ms-wmv', '.flv': 'video/x-flv' };
+function videoContentType(filePath) {
+    return VIDEO_TYPES[path.extname(String(filePath)).toLowerCase()] || 'video/mp4';
 }
 
 class AirplayServer extends EventEmitter {
@@ -134,17 +142,39 @@ class AirplayServer extends EventEmitter {
                 if (this.tls) this.startHttps();
                 const info = await this.getServerInfo();
                 
-                // Publish Bonjour service for Native App discovery
-                this.bonjourService = this.bonjour.publish({ 
-                    name: 'ViSUBLY Desktop - ' + os.hostname(), 
-                    type: 'visubly', 
-                    port: this.port 
-                });
+                this.publishBonjour();
 
                 this.emitActivityChanged('AirPlay server started');
                 resolve(info);
             });
         });
+    }
+
+    /** What the TV finds on the network: api = TV_API, id = HTTPS name (<id>.lan.visubly.duytheegg.xyz), hp = its port. */
+    bonjourTxt() {
+        const txt = { api: String(TV_API), v: String(this.appVersion || '') };
+        if (this.tls && this.tls.host) {
+            txt.id = this.tls.host.split('.')[0];
+            txt.hp = String(this.httpsPort);
+        }
+        return txt;
+    }
+
+    publishBonjour() {
+        if (this.bonjourService) {
+            try { this.bonjourService.stop(); } catch {}
+            this.bonjourService = null;
+        }
+        if (!this.server.listening || this.stopping) return;
+        const txt = this.bonjourTxt();
+        this.bonjourTxtKey = JSON.stringify(txt);
+        try {
+            // VISUBLY_REMOTE_NAME: a second copy (tests next to the installed app) must not take the same Bonjour name.
+            const name = process.env.VISUBLY_REMOTE_NAME || 'ViSUBLY Desktop - ' + os.hostname();
+            this.bonjourService = this.bonjour.publish({ name, type: 'visubly', port: this.port, txt, probe: false });
+        } catch (error) {
+            console.error('Bonjour publish failed', error);
+        }
     }
 
     stop() {
@@ -153,6 +183,7 @@ class AirplayServer extends EventEmitter {
             this.bonjourService.stop();
             this.bonjourService = null;
         }
+        if (this.tv && this.tv.streamer) this.tv.streamer.stopAll();
         if (this.server.listening) {
             this.wss.clients.forEach(client => client.terminate());
             this.server.close();
@@ -178,6 +209,7 @@ class AirplayServer extends EventEmitter {
         if (!tls || !tls.cert || !tls.key || !tls.host) {
             this.tls = null;
             this.stopHttps();
+            if (this.server.listening && JSON.stringify(this.bonjourTxt()) !== this.bonjourTxtKey) this.publishBonjour();
             return;
         }
         const changed = !this.tls || this.tls.cert !== tls.cert;
@@ -186,6 +218,7 @@ class AirplayServer extends EventEmitter {
             try { this.httpsServer.setSecureContext({ cert: tls.cert, key: tls.key }); } catch (error) { this.httpsError = error.message; }
         }
         if (!this.httpsServer && this.server.listening) this.startHttps();
+        if (this.server.listening && JSON.stringify(this.bonjourTxt()) !== this.bonjourTxtKey) this.publishBonjour();
     }
 
     startHttps() {
@@ -227,9 +260,10 @@ class AirplayServer extends EventEmitter {
     }
 
     // ---------- trusted devices ----------
-    configure({ dataDir, iconPath } = {}) {
+    configure({ dataDir, iconPath, appVersion } = {}) {
         if (dataDir) this.dataDir = dataDir;
         if (iconPath) this.iconPath = iconPath;
+        if (appVersion) this.appVersion = appVersion;
         this.loadDevices();
     }
 
@@ -250,6 +284,7 @@ class AirplayServer extends EventEmitter {
     }
 
     isIdle(device, now = Date.now()) {
+        if (device.kind === 'tv') return false; // a TV stays paired until removed by hand (TV decision 1, 10/12)
         return now - (device.lastSeen || device.createdAt || 0) > DEVICE_IDLE_MS;
     }
 
@@ -279,7 +314,9 @@ class AirplayServer extends EventEmitter {
 
     publicDevice(d) {
         const last = d.lastSeen || d.createdAt || 0;
-        return { id: d.id, name: d.name, via: d.via, createdAt: d.createdAt, lastSeen: d.lastSeen, expiresAt: last + DEVICE_IDLE_MS };
+        const tv = d.kind === 'tv';
+        const online = [...this.wss.clients].some((c) => c.deviceId === d.id && c.readyState === WebSocket.OPEN);
+        return { id: d.id, name: d.name, via: d.via, kind: tv ? 'tv' : 'phone', model: d.model || '', address: d.lastIp || '', online, createdAt: d.createdAt, lastSeen: d.lastSeen, expiresAt: tv ? null : last + DEVICE_IDLE_MS };
     }
 
     listDevices() {
@@ -290,13 +327,22 @@ class AirplayServer extends EventEmitter {
         return this.devices.some((d) => !this.isIdle(d));
     }
 
-    issueDevice(name, via) {
+    issueDevice(name, via, extra = {}) {
         const token = randomHex(DEVICE_TOKEN_BYTES);
         const now = Date.now();
-        const device = { id: randomHex(6), name: cleanDeviceName(name), tokenHash: sha256(token), via, createdAt: now, lastSeen: now };
+        const tv = extra.kind === 'tv';
+        const device = { id: randomHex(6), name: cleanDeviceName(name, tv ? 'TV' : 'iPhone'), tokenHash: sha256(token), via, createdAt: now, lastSeen: now };
+        if (tv) {
+            device.kind = 'tv';
+            device.model = cleanDeviceName(extra.model, '').slice(0, 60);
+            // The Kho stays out of reach of a TV unless the admin command turns it on for that TV (TV2). Until then a
+            // TV gets the same 404 as an unknown address from every /api/vault route, and no vault event.
+            device.vaultAllowed = false;
+        }
         this.devices.push(device);
         if (this.devices.length > MAX_DEVICES) {
-            this.devices.sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
+            // TVs are kept first: they never expire and pairing one again needs someone at the TV.
+            this.devices.sort((a, b) => (b.kind === 'tv') - (a.kind === 'tv') || (b.lastSeen || 0) - (a.lastSeen || 0));
             this.devices.length = MAX_DEVICES;
         }
         this.saveDevices();
@@ -313,6 +359,19 @@ class AirplayServer extends EventEmitter {
             return null;
         }
         return device;
+    }
+
+    /** Last address a device used (shown for TVs in Settings). Saved only when it changes. */
+    noteAddress(device, ip) {
+        const address = String(ip || '').replace(/^::ffff:/, '');
+        if (!address || device.lastIp === address) return;
+        device.lastIp = address;
+        this.saveDevices();
+    }
+
+    /** True when this device may see the Kho: phones yes, TVs only when the admin command allowed it. */
+    vaultAllowedFor(device) {
+        return Boolean(device) && (device.kind !== 'tv' || device.vaultAllowed === true);
     }
 
     touchDevice(device) {
@@ -375,7 +434,8 @@ class AirplayServer extends EventEmitter {
     }
 
     requestToken(req) {
-        return (req.params && req.params.token) || req.query.token || this.cookieToken(req) || '';
+        const bearer = /^Bearer\s+([0-9a-f]{64})$/i.exec(String(req.headers.authorization || ''));
+        return (req.params && req.params.token) || req.query.token || (bearer && bearer[1]) || this.cookieToken(req) || '';
     }
 
     // ---------- approve-on-PC pairing ----------
@@ -424,7 +484,29 @@ class AirplayServer extends EventEmitter {
 
     setFolder(folderData) {
         this.currentFolder = folderData;
+        if (this.tv && this.tv.libraryIndex) this.tv.libraryIndex.setFolder(folderData);
+        // The phone page reloads its list on this; the path is the PC's, so only phones get it (TVs: library_changed).
         this.broadcastEvent('folder_changed', { path: folderData.path });
+        this.broadcastEvent('library_changed', {});
+    }
+
+    /** A video of the open folder by stable id (TV, 1.8.0), renderer id (folder-video-N) or file name (old pages). */
+    findVideo(key) {
+        const index = this.tv && this.tv.libraryIndex;
+        if (index) {
+            const item = index.find(key);
+            return item ? item.video : null;
+        }
+        return this.currentFolder?.videos.find((v) => v.id === key || v.name === key) || null;
+    }
+
+    /** TV app services (main.js): library index, watch state, streamer, seek pictures. Registers /api/library, /api/tv/*. */
+    setTvServices(services) {
+        this.tv = services;
+        if (this.currentFolder && services.libraryIndex) services.libraryIndex.setFolder(this.currentFolder);
+        require('./tv-api').register(this, services);
+        if (services.watchState) services.watchState.on('changed', ({ id }) => this.broadcastEvent('resume_changed', { id: id || '' }));
+        if (services.libraryIndex) services.libraryIndex.on('probed', ({ id }) => this.broadcastEvent('library_probed', { id }));
     }
 
     async getServerInfo() {
@@ -468,8 +550,10 @@ class AirplayServer extends EventEmitter {
 
     broadcastEvent(type, data) {
         const payload = JSON.stringify({ type, data });
+        // A TV that may not see the Kho gets no vault event, and no PC path (folder_changed).
+        const tvSkips = (client) => client.deviceKind === 'tv' && ((type.startsWith('vault') && !client.vaultOk) || type === 'folder_changed');
         this.wss.clients.forEach(client => {
-            if (client.readyState === WebSocket.OPEN) {
+            if (client.readyState === WebSocket.OPEN && !tvSkips(client)) {
                 client.send(payload);
             }
         });
@@ -570,7 +654,18 @@ class AirplayServer extends EventEmitter {
             this.prunePairings();
             if (this.pendingPairings.size >= 3) return res.status(429).json({ success: false, error: 'Too many pending requests' });
             const requestId = randomHex(16);
-            const deviceName = cleanDeviceName(req.body && req.body.deviceName, deviceNameFromUserAgent(req.headers['user-agent']));
+            const body = req.body || {};
+            if (body.kind === 'tv') {
+                // ViSUBLY TV: it shows this code and the PC dialog shows the same one, so the right TV gets approved.
+                // Not the legacy PIN below: that one approves a pairing by itself when typed (verify-pairing).
+                const deviceName = cleanDeviceName(body.deviceName, 'TV');
+                const code = String(crypto.randomInt(1000, 10000));
+                const model = cleanDeviceName(body.model, '').slice(0, 60);
+                this.pendingPairings.set(requestId, { deviceName, kind: 'tv', model, code, status: 'pending', expiresAt: Date.now() + PAIRING_TTL_MS });
+                this.emit('pairing_requested', { requestId, deviceName, kind: 'tv', model, code });
+                return res.json({ success: true, requestId, code, expiresIn: Math.round(PAIRING_TTL_MS / 1000), api: TV_API });
+            }
+            const deviceName = cleanDeviceName(body.deviceName, deviceNameFromUserAgent(req.headers['user-agent']));
             // Legacy 4-digit PIN for older native/Expo clients; it is only shown on the PC, never returned here.
             const pin = String(crypto.randomInt(1000, 10000));
             this.pendingPairings.set(requestId, { deviceName, pin, status: 'pending', expiresAt: Date.now() + PAIRING_TTL_MS });
@@ -587,8 +682,8 @@ class AirplayServer extends EventEmitter {
             if (pairing.status === 'pending') return res.json({ status: 'pending' });
             this.pendingPairings.delete(requestId);
             if (pairing.status !== 'approved') return res.json({ status: 'denied' });
-            const { token, device } = this.issueDevice(pairing.deviceName, 'approve');
-            this.setDeviceCookie(res, token);
+            const { token, device } = this.issueDevice(pairing.deviceName, 'approve', { kind: pairing.kind, model: pairing.model });
+            if (pairing.kind !== 'tv') this.setDeviceCookie(res, token);
             this.emit('pairing_success', device);
             res.json({ status: 'approved', token });
         });
@@ -669,17 +764,32 @@ class AirplayServer extends EventEmitter {
         const requireToken = (req, res, next) => {
             const auth = this.authorize(this.requestToken(req));
             if (!auth) return res.status(401).json({ error: 'Unauthorized' });
+            if (auth.device) this.noteAddress(auth.device, req.socket.remoteAddress);
             req.remoteAuth = auth;
             next();
         };
+        this.requireToken = requireToken;
+        // Kho routes: a TV the admin command did not allow gets the same answer as an address that does not exist.
+        const requireVault = (req, res, next) => requireToken(req, res, () => {
+            if (req.remoteAuth.device && !this.vaultAllowedFor(req.remoteAuth.device)) return next('route');
+            next();
+        });
 
         // --- Video List API ---
         this.app.get('/api/videos', requireToken, (req, res) => {
-            res.json(this.currentFolder?.videos || []);
+            // No path on the PC (1.8.0): the phone page never used it. sid = stable id, resume = shared position.
+            const index = this.tv && this.tv.libraryIndex;
+            const watch = this.tv && this.tv.watchState;
+            res.json((this.currentFolder?.videos || []).map(({ path: filePath, url, subtitlePath, subtitleUrl, ...rest }) => {
+                if (!index) return rest;
+                const sid = index.find(rest.id)?.id || '';
+                const r = sid && watch ? watch.get(sid) : null;
+                return { ...rest, sid, resume: r ? { position: r.position, duration: r.duration, watched: r.watched, updatedAt: r.updatedAt, device: r.device } : null };
+            }));
         });
 
         // --- Kho riêng (vault): only while it is open on the PC; media URLs carry a key that changes on lock ---
-        this.app.get('/api/vault', requireToken, async (req, res) => {
+        this.app.get('/api/vault', requireVault, async (req, res) => {
             res.setHeader('Cache-Control', 'no-store');
             if (!req.remoteAuth.device) return res.status(401).json({ error: 'Unauthorized' });
             if (!this.vaultRemote) return res.json({ available: false, items: [] });
@@ -690,7 +800,7 @@ class AirplayServer extends EventEmitter {
             }
         });
         // Position from the phone's player; watched=true when it reached the end.
-        this.app.post('/api/vault/resume', requireToken, async (req, res) => {
+        this.app.post('/api/vault/resume', requireVault, async (req, res) => {
             if (!req.remoteAuth.device || !this.vaultRemote) return res.status(401).json({ ok: false });
             const body = req.body || {};
             try {
@@ -701,14 +811,14 @@ class AirplayServer extends EventEmitter {
             }
         });
         // "Khoá" on the phone: locks the vault on the PC too (it has a PIN; nothing else can be done from here).
-        this.app.post('/api/vault/lock', requireToken, (req, res) => {
+        this.app.post('/api/vault/lock', requireVault, (req, res) => {
             if (!req.remoteAuth.device || !this.vaultRemote) return res.status(401).json({ ok: false });
             const r = this.vaultRemote.lock();
             res.status(r.ok ? 200 : 409).json(r);
         });
         // PIN typed on the phone (1.6.1). Only over HTTPS: on plain http the PIN would cross the Wi-Fi readable.
         // Wrong tries share the PC's wait (vault-ipc withPin); a few per minute per address on top.
-        this.app.post('/api/vault/unlock', requireToken, async (req, res) => {
+        this.app.post('/api/vault/unlock', requireVault, async (req, res) => {
             res.setHeader('Cache-Control', 'no-store');
             if (!req.remoteAuth.device || !this.vaultRemote || typeof this.vaultRemote.unlock !== 'function') return res.status(401).json({ ok: false });
             if (!req.socket.encrypted) return res.status(403).json({ ok: false, code: 'https-only' });
@@ -733,7 +843,7 @@ class AirplayServer extends EventEmitter {
                 return res.status(401).end();
             }
             const videoId = decodeURIComponent(req.params.id);
-            const video = this.currentFolder?.videos.find(v => v.id === videoId || v.name === videoId);
+            const video = this.findVideo(videoId);
             
             if (!video || !fs.existsSync(video.path)) {
                 return res.status(404).end();
@@ -741,21 +851,30 @@ class AirplayServer extends EventEmitter {
 
             const crypto = require('crypto');
             const fileHash = crypto.createHash('md5').update(video.path).digest('hex');
-            const thumbPath = path.join(os.tmpdir(), `visubly_thumb_${fileHash}.jpg`);
+            // ?size=large: 960 px for the TV's big picture at the top of Home; cards use the 320 px one.
+            const large = req.query.size === 'large';
+            const thumbName = `visubly_thumb_${fileHash}${large ? '_l' : ''}.jpg`;
+            const thumbPath = path.join(os.tmpdir(), thumbName);
 
             const send = () => {
                 res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' });
                 fs.createReadStream(thumbPath).pipe(res);
             };
             if (fs.existsSync(thumbPath)) return send();
-            this.makeThumb(video.path, thumbPath, `visubly_thumb_${fileHash}.jpg`)
-                .then((ok) => { if (res.writableEnded) return; if (ok) send(); else res.status(500).end(); });
+            // A cloud placeholder (iCloud / OneDrive not downloaded) has no picture: reading it would download the
+            // whole file. The phone and the TV show their plain card instead.
+            const isCloud = this.tv && this.tv.libraryIndex ? this.tv.libraryIndex.isCloud(video.path) : Promise.resolve(false);
+            Promise.resolve(isCloud).catch(() => true).then((cloud) => {
+                if (cloud) return res.status(404).end();
+                return this.makeThumb(video.path, thumbPath, thumbName, large ? '960x?' : '320x?')
+                    .then((ok) => { if (res.writableEnded) return; if (ok) send(); else res.status(500).end(); });
+            });
         });
 
         // --- Video Stream API (với Express, hỗ trợ Range) ---
         this.app.get('/api/video/:id', requireToken, (req, res) => {
             const videoId = decodeURIComponent(req.params.id);
-            const video = this.currentFolder?.videos.find(v => v.id === videoId || v.name === videoId);
+            const video = this.findVideo(videoId);
             
             if (!video || !fs.existsSync(video.path)) {
                 return res.status(404).end();
@@ -777,13 +896,14 @@ class AirplayServer extends EventEmitter {
                     'Content-Range': `bytes ${start}-${end}/${fileSize}`,
                     'Accept-Ranges': 'bytes',
                     'Content-Length': chunksize,
-                    'Content-Type': 'video/mp4',
+                    'Content-Type': videoContentType(video.path),
                 });
                 file.pipe(res);
             } else {
                 res.writeHead(200, {
                     'Content-Length': fileSize,
-                    'Content-Type': 'video/mp4',
+                    'Accept-Ranges': 'bytes',
+                    'Content-Type': videoContentType(video.path),
                 });
                 fs.createReadStream(video.path).pipe(res);
             }
@@ -793,7 +913,7 @@ class AirplayServer extends EventEmitter {
         this.app.get('/api/hls/:token/:id/playlist.m3u8', async (req, res) => {
             if (!this.authorize(req.params.token)) return res.status(403).send('Forbidden');
             const videoId = decodeURIComponent(req.params.id);
-            const video = this.currentFolder?.videos.find(v => v.id === videoId || v.name === videoId);
+            const video = this.findVideo(videoId);
             
             if (!video || !fs.existsSync(video.path)) {
                 return res.status(404).end();
@@ -889,17 +1009,21 @@ class AirplayServer extends EventEmitter {
 
     setupWebSockets() {
         this.wss.on('connection', (ws, req) => {
-            // Same trust rules as the HTTP API: a paired device token (query or cookie).
+            // Same trust rules as the HTTP API: a paired device token (query, Bearer header for the TV app, or cookie).
             let token = '';
             try { token = new URL(req.url, 'http://localhost').searchParams.get('token') || ''; } catch { token = ''; }
-            const auth = this.authorize(token) || this.authorize(this.cookieToken(req));
+            const bearer = /^Bearer\s+([0-9a-f]{64})$/i.exec(String(req.headers.authorization || ''));
+            const auth = this.authorize(token) || (bearer && this.authorize(bearer[1])) || this.authorize(this.cookieToken(req));
             if (!auth || !auth.device) {
                 ws.close(4401, 'unauthorized');
                 return;
             }
             ws.deviceId = auth.device.id;
+            ws.deviceKind = auth.device.kind === 'tv' ? 'tv' : 'phone';
+            ws.vaultOk = this.vaultAllowedFor(auth.device);
             ws.send(JSON.stringify({ type: 'connected' }));
             this.emitActivityChanged('Remote client connected');
+            this.emit('devices_changed', this.listDevices());
             
             ws.on('message', (message) => {
                 try {
@@ -907,7 +1031,10 @@ class AirplayServer extends EventEmitter {
                     // Có thể xử lý các command từ remote gửi lên (ví dụ: play, pause) ở đây
                 } catch (e) { }
             });
-            ws.on('close', () => this.emitActivityChanged('Remote client disconnected'));
+            ws.on('close', () => {
+                this.emitActivityChanged('Remote client disconnected');
+                this.emit('devices_changed', this.listDevices());
+            });
             ws.on('error', () => this.emitActivityChanged('Remote client errored'));
         });
     }
@@ -917,10 +1044,10 @@ class AirplayServer extends EventEmitter {
      * ffmpeg thumbnail with at most 2 running at once and one job per file: the folder screens ask for many
      * thumbnails together. Resolves true when thumbPath exists.
      */
-    makeThumb(videoPath, thumbPath, fileName) {
+    makeThumb(videoPath, thumbPath, fileName, size = '320x?') {
         if (!this.thumbJobs) { this.thumbJobs = new Map(); this.thumbQueue = []; this.thumbActive = 0; }
         if (this.thumbJobs.has(thumbPath)) return this.thumbJobs.get(thumbPath);
-        const job = new Promise((resolve) => this.thumbQueue.push({ videoPath, thumbPath, fileName, resolve }));
+        const job = new Promise((resolve) => this.thumbQueue.push({ videoPath, thumbPath, fileName, size, resolve }));
         this.thumbJobs.set(thumbPath, job);
         job.finally(() => this.thumbJobs.delete(thumbPath));
         this.pumpThumbs();
@@ -934,7 +1061,7 @@ class AirplayServer extends EventEmitter {
             const done = () => { this.thumbActive -= 1; t.resolve(fs.existsSync(t.thumbPath)); this.pumpThumbs(); };
             try {
                 ffmpeg(t.videoPath)
-                    .screenshots({ timestamps: ['5%'], folder: os.tmpdir(), filename: t.fileName, size: '320x?' })
+                    .screenshots({ timestamps: ['5%'], folder: os.tmpdir(), filename: t.fileName, size: t.size || '320x?' })
                     .on('end', done)
                     .on('error', done);
             } catch {

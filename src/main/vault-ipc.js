@@ -303,6 +303,7 @@ function setupVault(ctx) {
   const jobs = new VaultJobs({
     getVault: () => (status === "ready" ? vault : null),
     onMoveDriveDone: (job) => afterMoveDrive(job),
+    onImportState: (file, queued) => { if (ctx.onImportState) ctx.onImportState(file, queued); },
     onCheckDone: (job) => saveCheckResult(carryKept(job.result)),
     onRepairDone: (job) => markCheck((r) => {
       for (const d of r.drives || []) for (const p of [...(d.partial || []), ...(d.missing || [])]) if (p.id === job.itemId) p.done = "repaired";

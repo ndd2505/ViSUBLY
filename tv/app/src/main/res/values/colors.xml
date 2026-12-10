@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ViSUBLY colours (master design canvas, page 9 · TV). Lime is for data only, never for focus. -->
+<resources>
+    <color name="ground">#0E0C12</color>
+    <color name="surface">#1A1620</color>
+    <color name="raised">#241F2C</color>
+    <color name="raised_hi">#2C2636</color>
+    <color name="line">#2F2939</color>
+    <color name="ink">#F4F1EA</color>
+    <color name="muted">#A9A1B3</color>
+    <color name="lime">#D7FF61</color>
+    <color name="ok">#7FE0C0</color>
+    <color name="warn">#F5C842</color>
+    <color name="lock">#FF5277</color>
+    <color name="danger">#FF7A6B</color>
+</resources>

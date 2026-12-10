@@ -17,6 +17,11 @@ const { isVaultFolderSync } = require("./vault-store");
 const dups = require("./download-dups");
 const { lowerPriority } = require("./proc-priority");
 const { createSeekPreviewStore } = require("./seek-preview");
+const { decodeSubtitleBuffer } = require("./subtitle-text");
+const { createWatchState } = require("./watch-state");
+const { LibraryIndex, libraryId } = require("./library-index");
+const { TvStreamer } = require("./tv-stream");
+const { TvPreviewStore } = require("./tv-preview");
 const { createAfterAll, powerCommand } = require("./after-all");
 
 // Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
@@ -218,7 +223,7 @@ if (!gotSingleInstanceLock) {
   queueOpenFiles(extractOpenPaths(process.argv, process.cwd()));
   // Trusted phones are stored next to the other user data; the PNG icon is served to the phone page.
   // Home Screen icon of the iPhone Remote: the egg logo on a dark square (iOS shows transparency as black).
-airplayServer.configure({ dataDir: runtimePaths.userData, iconPath: path.join(projectRoot, "build", "apple-touch-icon.png") });
+airplayServer.configure({ dataDir: runtimePaths.userData, iconPath: path.join(projectRoot, "build", "apple-touch-icon.png"), appVersion: app.getVersion() });
   const legacy = migrateLegacyQueue();
   settings = loadSettings(legacy);
   applySettingsToQueue();
@@ -511,6 +516,37 @@ ipcMain.handle("video:reportStutter", async (_event, info = {}) => {
 const seekPreview = createSeekPreviewStore({ dir: path.join(runtimePaths.cache, "seek-preview"), log: logMain });
 ipcMain.handle("video:seekPreviewOpen", (_event, filePath) => seekPreview.open(String(filePath || "")));
 ipcMain.handle("video:seekPreviewSave", (_event, filePath, data) => seekPreview.save(String(filePath || ""), data));
+
+// --- ViSUBLY TV (TV1) + shared "Xem tiếp" ---
+// Positions of library videos live here, shared by the PC player, the iPhone Remote and the TV (watch-state.js).
+const watchState = createWatchState({ file: path.join(runtimePaths.userData, "watch-state.json"), log: logMain });
+const libraryIndex = new LibraryIndex({
+  probeFile: path.join(runtimePaths.userData, "library-probe.json"),
+  subsDir: path.join(runtimePaths.cache, "tv-subs"),
+  ffprobePath: resolveFfprobePath(),
+  ffmpegPath,
+  isCloud: (filePath) => seekPreview.isCloudPlaceholder(filePath),
+  log: logMain
+});
+airplayServer.setTvServices({
+  libraryIndex,
+  watchState,
+  streamer: new TvStreamer({ ffmpegPath, ffprobePath: resolveFfprobePath(), encoders: () => require("./vault-encode").detectEncoders(ffmpegPath), log: logMain }),
+  previews: new TvPreviewStore({ dir: path.join(runtimePaths.cache, "tv-preview"), ffmpegPath, seekPreview, log: logMain }),
+  appVersion: app.getVersion()
+});
+const watchEntry = (e) => e && { path: e.path, name: e.name, position: e.position, duration: e.duration, watched: e.watched, updatedAt: e.updatedAt, device: e.device };
+ipcMain.handle("watch:list", (_event, limit) => watchState.inProgress(Math.max(1, Math.min(50, Number(limit) || 10))).map(watchEntry));
+ipcMain.handle("watch:get", (_event, filePath) => watchEntry(watchState.get(libraryId(String(filePath || "")))));
+ipcMain.handle("watch:save", (_event, entry = {}) => {
+  if (!entry.path || settings.saveResume === false) return null;
+  return watchEntry(watchState.save({ id: libraryId(entry.path), path: entry.path, name: entry.name, position: entry.position, duration: entry.duration, watched: entry.watched === true, device: "PC" }));
+});
+ipcMain.handle("watch:remove", (_event, filePath) => watchState.remove(libraryId(String(filePath || ""))));
+ipcMain.handle("watch:clear", () => watchState.clear());
+// One-off move of the old renderer list (localStorage, 3 entries) into the shared store.
+ipcMain.handle("watch:importOld", (_event, entries) => watchState.importEntries(entries, libraryId));
+watchState.on("changed", () => sendToRenderer("watch:changed", {}));
 ipcMain.handle("app:relaunch", () => {
   app.relaunch();
   app.quit();
@@ -567,6 +603,8 @@ const vaultApi = gotSingleInstanceLock
       notificationIcon: notificationIconPath,
       otherProgressActive: () => Boolean(upscale && upscale.isBusy()),
       onJobsActivity: () => { if (afterAll) afterAll.check(); },
+      // A library video waiting for or in the Kho leaves "Xem tiếp" on every device (watch-state.js hide).
+      onImportState: (file, queued) => { if (queued) watchState.hide(libraryId(file)); else watchState.unhide(libraryId(file)); },
       // Downloads on their way into the vault: locking keeps the keys until they are in (screens-only lock).
       pendingVaultDownloads: () => downloadQueue.items.filter((item) => item.toVault && downloadBusyStatuses.has(item.status)).map((item) => item.id),
       onDownloadImport: (downloadId, info) => onVaultDownloadUpdate(downloadId, info),
@@ -680,6 +718,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  watchState.flush();
   setVolumeKeys(false);
   if (afterAll) afterAll.dispose();
   setGpuLoadWatch(false);
@@ -2755,29 +2794,6 @@ function guessSourceType(source) {
     // Fall through to HLS.
   }
   return "m3u8";
-}
-
-// Subtitle files come in many encodings; Vietnamese ones are often UTF-16 or Windows-1258.
-function decodeSubtitleBuffer(buffer) {
-  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer || []);
-  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-    return new TextDecoder("utf-8").decode(bytes.subarray(3));
-  }
-  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
-  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    // Not valid UTF-8: try legacy Windows code pages.
-  }
-  for (const label of ["windows-1258", "windows-1252"]) {
-    try {
-      return new TextDecoder(label).decode(bytes);
-    } catch {
-      // Label not supported by this ICU build; try the next one.
-    }
-  }
-  return Buffer.from(bytes).toString("latin1");
 }
 
 function addDownloadItem(raw) {

@@ -177,10 +177,13 @@ function writeVideo(dir, name, bytes) {
     const big = writeVideo(src, "big.mp4", bigBytes);
     const before = (await vault.listItems()).length;
     let cancelId = null;
-    const jobsCancel = makeJobs(() => vault, { forceCopy: true, hooks: { afterCopy: async () => jobsCancel.cancel(cancelId) } });
+    const importStates = [];
+    const jobsCancel = makeJobs(() => vault, { forceCopy: true, hooks: { afterCopy: async () => jobsCancel.cancel(cancelId) }, onImportState: (file, queued) => importStates.push([file, queued]) });
     [cancelId] = jobsCancel.enqueueImport([{ path: big }], { deleteOriginal: true });
+    check("queued: Xem tiếp told to leave it out", importStates.length === 1 && importStates[0][0] === big && importStates[0][1] === true);
     await idle(jobsCancel);
     check("cancel -> cancelled, nothing added, original kept", jobsCancel.list()[0].status === "cancelled" && (await vault.listItems()).length === before && fs.existsSync(big));
+    check("cancelled: Xem tiếp may show it again", importStates.length === 2 && importStates[1][1] === false);
     check("cancel leaves no staging", !fs.existsSync(path.join(vaultDir, ".tmp")) || fs.readdirSync(path.join(vaultDir, ".tmp")).length === 0);
 
     // pause / resume

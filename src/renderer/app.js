@@ -205,6 +205,7 @@ let dialogFocusedFor = "";
 let dialogReturnFocus = "";
 
 const iconPaths = {
+  tv: '<rect x="3" y="4.5" width="18" height="12.5" rx="2"/><path d="M8 20.5h8M12 17v3.5"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   download: '<path d="M12 4v11M7 10l5 5 5-5M4 20h16"/>',
   library: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -1296,8 +1297,8 @@ function settingsGroupList() {
   const remote = state.remote;
   const devices = Array.isArray(remote.devices) ? remote.devices.length : 0;
   groups.push({
-    key: "remote", cluster: "Tải và kết nối", title: "Remote iPhone",
-    summary: `${s.remoteAutoStart !== false ? "Tự bật khi mở ViSUBLY" : "Bật tay"} · ${devices ? `${devices} thiết bị đã ghép nối` : "chưa ghép nối thiết bị nào"}`,
+    key: "remote", cluster: "Tải và kết nối", title: "Remote · iPhone và TV",
+    summary: `${s.remoteAutoStart !== false ? "Tự bật khi mở ViSUBLY" : "Bật tay"} · ${devices ? `${devices} thiết bị đã ghép nối${remote.devices.some((d) => d.kind === "tv") ? ", có TV" : ""}` : "chưa ghép nối thiết bị nào"}`,
     pill: remote.running ? `<span class="sg-pill is-ok"><span class="sg-dot"></span>Đang bật</span>` : "",
     body: () => renderRemoteSettings()
   });
@@ -1534,20 +1535,27 @@ function renderRemoteSettings() {
   const remote = state.remote;
   const autoStart = state.settings?.remoteAutoStart !== false;
   const devices = Array.isArray(remote.devices) ? remote.devices : [];
-  const deviceRows = devices.map((device) => `
+  const deviceRows = devices.map((device) => {
+    const tv = device.kind === "tv";
+    const hint = tv
+      ? ["ViSUBLY TV", device.model, device.address, "không tự gỡ"].filter(Boolean).join(" · ")
+      : `Lần cuối: ${formatShortDate(device.lastSeen) || "—"}${device.expiresAt ? ` · tự gỡ ${formatShortDate(device.expiresAt)} nếu không dùng` : ""}`;
+    return `
     <div class="setting-row">
+      <span class="dev-icon" aria-hidden="true">${icon(tv ? "tv" : "phone", { size: 18, stroke: 2 })}</span>
       <div class="setting-text">
-        <span class="setting-label">${escapeHtml(device.name || "Thiết bị")}</span>
-        <span class="setting-hint">Lần cuối: ${escapeHtml(formatShortDate(device.lastSeen) || "—")}${device.expiresAt ? ` · tự gỡ ${escapeHtml(formatShortDate(device.expiresAt))} nếu không dùng` : ""}</span>
+        <span class="setting-label">${escapeHtml(device.name || "Thiết bị")}${device.online ? ` <span class="sg-pill is-ok"><span class="sg-dot"></span>Đang kết nối</span>` : ""}</span>
+        <span class="setting-hint">${escapeHtml(hint)}</span>
       </div>
       <button type="button" class="btn secondary" data-action="remote-revoke" data-id="${escapeAttr(device.id)}">Gỡ</button>
     </div>
-  `).join("");
+  `;
+  }).join("");
   return `
     <div class="setting-row">
       <div class="setting-text">
-        <span class="setting-label">Remote iPhone</span>
-        <span class="setting-hint">${remote.running ? "Đang bật · điện thoại đã ghép nối tự kết nối qua Wi-Fi." : "Xem video trên điện thoại qua Wi-Fi. Ghép nối một lần bằng QR hoặc bấm Cho phép."}</span>
+        <span class="setting-label">Remote</span>
+        <span class="setting-hint">${remote.running ? "Đang bật · iPhone và TV đã ghép nối tự kết nối qua mạng nhà." : "Xem video trên iPhone và TV qua mạng nhà. Ghép nối một lần: iPhone quét mã QR, TV bấm Cho phép trên máy này."}</span>
       </div>
       <button type="button" class="btn secondary" data-action="start-remote">${remote.running ? "Hiện mã QR" : "Bật Remote"}</button>
     </div>
@@ -1555,11 +1563,18 @@ function renderRemoteSettings() {
     <div class="setting-row">
       <div class="setting-text">
         <span class="setting-label">Tự bật khi mở ViSUBLY</span>
-        <span class="setting-hint">Khi đã có thiết bị ghép nối, điện thoại vào được mà không cần bật tay.</span>
+        <span class="setting-hint">Khi đã có thiết bị ghép nối, iPhone và TV vào được mà không cần bật tay.</span>
       </div>
       <button type="button" class="switch ${autoStart ? "is-on" : ""}" role="switch" aria-checked="${autoStart}" aria-label="Tự bật Remote khi mở ViSUBLY" data-action="toggle-remote-autostart"><span class="switch-knob"></span></button>
     </div>
-    ${devices.length ? `<div class="sg-sub">Thiết bị đã ghép nối (${devices.length}) · vào lại trong 3 ngày không cần quét mã</div>${deviceRows}
+    ${remote.running && remote.lanIp ? `<div class="setting-row">
+      <div class="setting-text">
+        <span class="setting-label">Địa chỉ để nhập tay trên TV</span>
+        <span class="setting-hint">Khi ViSUBLY TV không tự thấy máy này: chọn Nhập địa chỉ IP trên TV rồi gõ số này.</span>
+      </div>
+      <strong class="mono-text">${escapeHtml(remote.lanIp)}</strong>
+    </div>` : ""}
+    ${devices.length ? `<div class="sg-sub">Thiết bị đã ghép nối (${devices.length}) · iPhone tự gỡ sau 3 ngày không dùng, TV không tự gỡ</div>${deviceRows}
       <div class="sg-tail">${btn("Gỡ tất cả", "remote-revoke-all", "ghost danger-text sg-flush")}</div>`
       : `<div class="setting-row"><span class="setting-hint">Chưa có thiết bị nào được ghép nối.</span></div>`}
   `;
@@ -1641,6 +1656,7 @@ async function refreshRemoteState() {
     const [devices, info] = await Promise.all([desktop.airplay.listDevices(), desktop.airplay.info()]);
     state.remote.devices = Array.isArray(devices) ? devices : [];
     state.remote.running = Boolean(info?.running);
+    state.remote.lanIp = (Array.isArray(info?.addresses) ? info.addresses.find((a) => a && !a.virtual) : null)?.address || "";
   } catch {
     // Remote is optional; keep the last known state.
   }
@@ -1748,6 +1764,25 @@ function renderIntro() {
 
 function renderRemoteModal() {
   if (state.capture.queue.length) return "";
+  if (state.remote.pairingActive && state.remote.pairingKind === "tv") {
+    const device = state.remote.pairingDevice || "Một TV";
+    const model = state.remote.pairingModel && state.remote.pairingModel !== device ? ` (${escapeHtml(state.remote.pairingModel)})` : "";
+    return `
+      <div class="dialog-overlay">
+        <section class="dialog is-narrow is-center" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+          <span class="dialog-icon">${icon("tv", { size: 26, stroke: 2 })}</span>
+          <h2 id="pairTitle" class="dialog-title">Cho phép TV kết nối?</h2>
+          <p class="dialog-text"><strong>${escapeHtml(device)}</strong>${model} muốn xem video trên máy tính này. Kiểm tra mã đang hiện trên TV giống mã dưới đây rồi bấm Cho phép.</p>
+          <div class="pair-code" aria-label="Mã ghép nối ${escapeAttr(state.remote.pairingCode.split("").join(" "))}">${state.remote.pairingCode.split("").map((d) => `<span>${escapeHtml(d)}</span>`).join("")}</div>
+          <div class="dialog-actions is-center">
+            ${btn("Từ chối", "remote-deny", "secondary")}
+            ${btn("Cho phép", "remote-allow", "primary")}
+          </div>
+          <p class="dialog-note">Chỉ cần cho phép một lần. TV không tự gỡ; muốn gỡ thì vào Cài đặt › Remote · iPhone và TV.</p>
+        </section>
+      </div>
+    `;
+  }
   if (state.remote.pairingActive) {
     const device = state.remote.pairingDevice || "Một thiết bị";
     return `
@@ -3882,7 +3917,7 @@ function renderPlayerSettings() {
   const count = state.recent.length;
   return `
     <div class="setting-row">
-      <div class="setting-text"><span class="setting-label">Lưu vị trí xem tiếp</span><span class="setting-hint">Nhớ chỗ đang xem của ${maxRecentEntries} video gần nhất để mở lại đúng chỗ, trên máy này và Remote iPhone. Video trong Kho riêng luôn được nhớ.</span></div>
+      <div class="setting-text"><span class="setting-label">Lưu vị trí xem tiếp</span><span class="setting-hint">Nhớ chỗ đang xem để mở lại đúng chỗ, dùng chung cho máy này, Remote iPhone và TV. Trang chủ hiện ${maxRecentEntries} video gần nhất. Video trong Kho riêng luôn được nhớ.</span></div>
       <button type="button" class="switch ${on ? "is-on" : ""}" role="switch" aria-checked="${on}" aria-label="Lưu vị trí xem tiếp" data-action="toggle-save-resume"><span class="switch-knob"></span></button>
     </div>
     ${count ? `<div class="sg-tail"><button type="button" class="btn secondary" data-action="clear-recent">Xoá lịch sử xem tiếp (${count} video)</button></div>` : ""}`;
@@ -3890,6 +3925,7 @@ function renderPlayerSettings() {
 
 function clearRecentHistory() {
   try { window.localStorage.removeItem(recentKey); } catch { /* storage unavailable */ }
+  desktop.watch?.clear?.().catch(() => {});
   state.recent = [];
   showToast("Đã xoá lịch sử xem tiếp");
   render({ preserveScroll: true });
@@ -3913,8 +3949,26 @@ function saveRecentEntries(list) {
   }
 }
 
+let recentImported = false;
 async function refreshRecent() {
-  const entries = loadRecentEntries();
+  // 1.8.0: positions live on the PC (watch-state.js), shared with the iPhone Remote and the TV. The old local
+  // list moves there once.
+  let entries = [];
+  if (desktop.watch?.list) {
+    try {
+      const old = loadRecentEntries();
+      if (old.length && !recentImported) {
+        recentImported = true;
+        await desktop.watch.importOld(old);
+        try { window.localStorage.removeItem(recentKey); } catch { /* storage unavailable */ }
+      }
+      entries = (await desktop.watch.list(maxRecentEntries * 3)) || [];
+    } catch {
+      entries = [];
+    }
+  } else {
+    entries = loadRecentEntries();
+  }
   let exists = {};
   if (entries.length) {
     try {
@@ -3923,7 +3977,7 @@ async function refreshRecent() {
       exists = {};
     }
   }
-  const next = entries.filter((entry) => exists[entry.path] === true);
+  const next = entries.filter((entry) => exists[entry.path] === true).slice(0, maxRecentEntries);
   const changed = JSON.stringify(next) !== JSON.stringify(state.recent);
   state.recent = next;
   if (changed && state.screen === "home") render();
@@ -3947,8 +4001,16 @@ function rememberPlayback(video) {
     duration,
     updatedAt: new Date().toISOString()
   };
-  const list = [entry, ...loadRecentEntries().filter((item) => !sameLocalPath(item.path, entry.path))];
-  saveRecentEntries(list);
+  if (desktop.watch?.save) {
+    desktop.watch.save(entry).then((kept) => {
+      // Not kept (waiting for or in the Kho, or still in the first seconds): out of the list here too.
+      if (kept || !state.recent.some((item) => sameLocalPath(item.path, entry.path))) return;
+      state.recent = state.recent.filter((item) => !sameLocalPath(item.path, entry.path));
+      if (state.screen === "home") render();
+    }).catch(() => {});
+  } else {
+    saveRecentEntries([entry, ...loadRecentEntries().filter((item) => !sameLocalPath(item.path, entry.path))]);
+  }
   lastRecentSaveAt = Date.now();
   state.recent = [entry, ...state.recent.filter((item) => !sameLocalPath(item.path, entry.path))].slice(0, maxRecentEntries);
 }
@@ -5218,6 +5280,16 @@ async function loadVideoPath(pathValue, options = {}) {
     state.player.videoUrl = localPathToFileUrl(pathValue);
   }
 
+  if (desktop.watch?.get && state.settings?.saveResume !== false) {
+    try {
+      const saved = await desktop.watch.get(pathValue);
+      if (sourceToken !== state.player.sourceToken) return sourceToken;
+      if (saved && saved.position > 5 && !state.player.resumeAt) state.player.resumeAt = saved.position;
+    } catch {
+      // No shared position: start from the beginning.
+    }
+  }
+
   if (options.subtitlePath && await loadSubtitlePath(options.subtitlePath, sourceToken)) return sourceToken;
 
   try {
@@ -5511,6 +5583,10 @@ function escapeAttr(value) {
 }
 
 function initAirPlayPairingBridge() {
+  // The shared "Xem tiếp" changed (the TV or the iPhone saved a position): refresh Home.
+  desktop.watch?.onChanged?.(() => {
+    if (state.screen === "home") refreshRecent();
+  });
   if (desktop.airplay?.onPairingRequested) {
     desktop.airplay.onPairingRequested((request) => {
       // New servers send { requestId, deviceName, pin }; a bare string is the old PIN-only event.
@@ -5518,6 +5594,9 @@ function initAirPlayPairingBridge() {
       state.remote.pairingRequestId = String(payload.requestId || "");
       state.remote.pairingDevice = String(payload.deviceName || "");
       state.remote.pairingPin = payload.pin ? String(payload.pin) : null;
+      state.remote.pairingKind = payload.kind === "tv" ? "tv" : "phone";
+      state.remote.pairingCode = payload.code ? String(payload.code) : "";
+      state.remote.pairingModel = payload.model ? String(payload.model) : "";
       state.remote.pairingActive = true;
       state.remote.qrUrl = null;
       state.remote.loading = false;

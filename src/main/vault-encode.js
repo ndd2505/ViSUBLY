@@ -7,6 +7,7 @@
 //                      quality value (= smallest file) that still reaches the target; predicts the final size
 //   encode()           the full encode: { stream (fMP4 bytes), wait(), kill() } with progress callbacks
 //   extractTextSubtitles()  embedded text subtitle tracks -> SRT buffers
+//   convertTextSubtitle()   an ASS / SSA subtitle file -> SRT
 //
 // Output: fragmented MP4 (frag_keyframe+empty_moov+default_base_moof, 2 s GOP), "hvc1" tag for HEVC
 // (needed by Safari / iPhone), AV1 always 10-bit. The muxer appends an 'mfra' index: vault-hls.js turns it into
@@ -653,6 +654,19 @@ async function extractTextSubtitles({ ffmpegPath, src, probe, baseName, signal =
   return out;
 }
 
+/**
+ * An ASS / SSA subtitle file (its text already decoded, so any legacy code page is fixed) -> SRT bytes, or null.
+ * The vault player and the iPhone only read SRT / WebVTT; styles and positions are dropped, the words stay.
+ */
+async function convertTextSubtitle({ ffmpegPath, text, format = "ass", signal = null }) {
+  const input = Buffer.from(String(text || ""), "utf8");
+  if (!input.length) return null;
+  const r = await run(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-f", format === "ssa" ? "ass" : format, "-i", "pipe:0", "-c:s", "srt", "-f", "srt", "pipe:1"], {
+    input, collect: true, signal, timeoutMs: 60000, maxBytes: 20 * 1024 * 1024
+  }).catch(() => null);
+  return r && r.code === 0 && r.stdout && r.stdout.length >= 10 ? r.stdout : null;
+}
+
 // ---- codec strings (Safari / MSE) ------------------------------------------------------------------------
 
 /** RFC 6381 codec string for canPlayType(); levels are approximated from the resolution. */
@@ -698,6 +712,7 @@ module.exports = {
   analyze,
   encode,
   extractTextSubtitles,
+  convertTextSubtitle,
   estimateSourceVideoBytes,
   codecString,
   run,

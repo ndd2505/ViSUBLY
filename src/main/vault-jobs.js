@@ -28,7 +28,7 @@ const EMIT_INTERVAL_MS = 200;
 const SPACE_CHECK_BYTES = 256 * MiB;
 const MAX_SUBTITLE_BYTES = 20 * MiB;
 const MAX_FINISHED = 200;
-const SUBTITLE_EXTS = new Set([".srt", ".vtt"]);
+const SUBTITLE_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa"]); // ASS / SSA are stored as SRT
 const ACTIVE = new Set(["queued", "running", "paused", "waiting-unlock"]);
 const FINISHED = new Set(["done", "error", "cancelled"]);
 const KEY_TYPES = new Set(["import", "export", "encrypt-all", "decrypt-all", "check", "repair"]);
@@ -1143,7 +1143,16 @@ class VaultJobs extends EventEmitter {
         } catch {
           continue;
         }
-        await addSubtitle(buffer, path.basename(subPath), path.extname(subPath).toLowerCase(), subPath);
+        const subExt = path.extname(subPath).toLowerCase();
+        if (subExt === ".ass" || subExt === ".ssa") {
+          // The players read SRT / WebVTT only: the words are kept, styles and positions dropped.
+          const srt = this.o.encoder && this.o.encoder.convertSubtitle
+            ? await this.o.encoder.convertSubtitle({ buffer, format: subExt.slice(1), signal: job.ctl.abort.signal }).catch(() => null)
+            : null;
+          if (srt) await addSubtitle(srt, `${path.basename(subPath, subExt)}.srt`, ".srt", subPath);
+          continue;
+        }
+        await addSubtitle(buffer, path.basename(subPath), subExt, subPath);
       }
       // Text subtitles inside the file (MKV / MP4): the player only shows separate tracks, so keep them as SRT.
       if (this.o.encoder && probe && Array.isArray(probe.subtitles) && probe.subtitles.length) {

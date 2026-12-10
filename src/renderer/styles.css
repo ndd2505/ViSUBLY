@@ -1509,7 +1509,8 @@ img {
 
 /* Re-rendered while already open (render() adds is-steady): no entrance animation again. */
 .dialog-overlay.is-steady,
-.dialog-overlay.is-steady .dialog {
+.dialog-overlay.is-steady .dialog,
+[data-steady].is-steady {
   animation: none;
 }
 
@@ -4589,6 +4590,44 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .vault-tag { padding: 1px 7px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 .vault-tag.is-warn { background: var(--warn); color: #14111a; font-weight: 600; }
 .vault-tag.is-danger { background: rgba(255, 99, 99, 0.14); color: var(--danger); }
+/* Subtitles going in with a video (transfer dialog): one chip each with ×, "+ Phụ đề", "Phụ đề chưa gắn". */
+.vault-imp-sub { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding-right: 2px; color: var(--text); }
+.vault-imp-sub svg { flex: none; color: var(--muted); }
+.vault-imp-subname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+.vault-imp-subx { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex: none; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; }
+.vault-imp-subx:hover, .vault-imp-subx:focus-visible { background: var(--line); color: var(--text); outline: none; }
+.vault-imp-subadd { display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px; border: 1px dashed var(--line); border-radius: 999px; background: transparent; color: var(--muted); font-size: 11.5px; line-height: 1.6; cursor: pointer; }
+.vault-imp-subadd:hover, .vault-imp-subadd:focus-visible { border-color: var(--accent); color: var(--text); outline: none; }
+.vault-import-row.is-sub-target { background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--accent); border-radius: 10px; }
+.vault-imp-unmatched { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 12px; }
+.vault-imp-uhead { display: flex; flex-direction: column; gap: 2px; font-size: 13.5px; }
+.vault-imp-urow { display: flex; align-items: center; gap: 8px; }
+.vault-imp-uname { flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.vault-imp-uname span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-imp-uname svg { flex: none; color: var(--muted); }
+.vault-imp-urow select { flex: 0 1 260px; min-width: 0; height: 32px; }
+/* "Phụ đề…" of a video in the Kho. */
+.vault-subs-dialog { width: min(560px, calc(100vw - 48px)); }
+.vault-subs { display: flex; flex-direction: column; gap: 10px; border-radius: 14px; }
+.vault-subs-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.vault-subs-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 12px; }
+.vault-subs-name { flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; }
+.vault-subs-name > span:not(.vault-tag) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-subs-name svg { flex: none; color: var(--muted); }
+.vault-subs-empty { margin: 0; }
+.vault-subs-drop { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 18px 12px; border: 1.5px dashed var(--line); border-radius: 14px; color: var(--muted); text-align: center; font-size: 13.5px; }
+/* A dialog that takes dropped files / pictures: lit while something is dragged over it (vault.js markVaultDrop);
+   the app's big drop hint stays away from it. */
+.vault-takes-drop { transition: box-shadow 0.12s ease; }
+.vault-takes-drop.is-drop-over { box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent); }
+.vault-subs.is-drop-over .vault-subs-drop { border-color: var(--accent); color: var(--text); }
+body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
+.vault-card.is-drop-card { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+/* Player › Thông tin / Lời thoại: which subtitle is shown. */
+.pv-sub-pick { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 16px 12px; font-size: 13.5px; }
+.pv-sub-pick > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-sub-pick select { flex: 0 1 220px; min-width: 0; height: 32px; }
+.pv-side-body.is-cues > .pv-sub-pick { padding-top: 12px; }
 .vault-formats.is-stack { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .vault-formats.is-stack .vault-format { padding: 10px 12px; gap: 3px; }
 .vault-format-est { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }

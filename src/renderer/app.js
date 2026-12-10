@@ -192,6 +192,7 @@ let playerFolderCenteredPath = "";
 let reuseMainPlayerVideo = false;
 let lastRenderedScreen = "";
 let lastRenderedModalKey = "";
+let lastRenderedOverlays = ""; // the dialogs' HTML as last drawn (render() keeps them when it comes out the same)
 let folderThumbActive = 0;
 let folderThumbQueue = [];
 const maxFolderThumbLoads = 1;
@@ -329,27 +330,35 @@ function render(options = {}) {
   // The same dialog is still open (e.g. download progress re-renders the screen behind it):
   // don't replay its entrance animation, or it flashes on every tick.
   const sameDialog = dialogOpen && modalKey() === lastRenderedModalKey;
-  let html = "";
+  let head = "";
+  let overlays = "";
+  let tail = "";
   try {
-    html = `
-    <div class="shell">
+    head = `
       ${renderTitlebar()}
       <div class="app ${state.sidebarCollapsed ? "is-side-collapsed" : ""}" ${dialogOpen ? "inert" : ""}>
         ${renderSidebar()}
         <main class="main">${renderScreen()}</main>
-      </div>
+      </div>`;
+    overlays = `
       ${renderCaptureDialog()}
       ${renderRemoteModal()}
       ${typeof renderUpscaleModals === "function" ? renderUpscaleModals() : ""}
-      ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}
+      ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}`;
+    tail = `
       ${renderAfterAllBanner()}
-      ${state.intro ? renderIntro() : ""}
-    </div>
-  `;
+      ${state.intro ? renderIntro() : ""}`;
   } finally {
     reuseMainPlayerVideo = false;
   }
-  root.innerHTML = html;
+  const steady = steadyKeys(root);
+  // The same dialog, drawn exactly as before (a background tick: a vault move, download progress): it stays the
+  // same DOM and only the screen behind it is redrawn, so an open <select> list in it does not close, typing
+  // (Vietnamese IME) is not cut and nothing in it flashes.
+  const keptOverlays = sameDialog && overlays === lastRenderedOverlays && replaceAroundOverlays(head, tail);
+  if (!keptOverlays) root.innerHTML = `<div class="shell">${head}<!--overlays-->${overlays}<!--/overlays-->${tail}</div>`;
+  lastRenderedOverlays = overlays;
+  markSteady(root, steady);
   if (sameDialog) root.querySelectorAll(".dialog-overlay").forEach((el) => el.classList.add("is-steady"));
   if (keptVideo) root.querySelector("[data-main-video-slot]")?.replaceWith(keptVideo);
   lastRenderedScreen = state.screen;
@@ -359,6 +368,45 @@ function render(options = {}) {
   if (scrollSnapshot.length) restoreScrollSnapshot(scrollSnapshot, { immediate: sameScreen });
   restoreFocus(focusSnapshot);
   if (typeof vaultAfterRender === "function") vaultAfterRender();
+}
+
+/** Redraws everything in the shell but the dialogs (between the <!--overlays--> markers), which stay untouched.
+ *  False when the last render did not leave the markers (then the caller redraws the whole shell). */
+function replaceAroundOverlays(head, tail) {
+  const shell = root.firstElementChild;
+  if (!shell || !shell.classList.contains("shell")) return false;
+  let start = null;
+  let end = null;
+  for (const node of shell.childNodes) {
+    if (node.nodeType !== Node.COMMENT_NODE) continue;
+    if (node.data === "overlays") start = node;
+    else if (node.data === "/overlays") end = node;
+  }
+  if (!start || !end || start.compareDocumentPosition(end) !== Node.DOCUMENT_POSITION_FOLLOWING) return false;
+  const fragment = (html) => {
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    return t.content;
+  };
+  while (shell.firstChild && shell.firstChild !== start) shell.firstChild.remove();
+  while (end.nextSibling) end.nextSibling.remove();
+  start.before(fragment(head));
+  end.after(fragment(tail));
+  return true;
+}
+
+// Pop-ups drawn in place with an entrance animation carry data-steady="<key>" (a vault ⋯ menu, the selection bar).
+// A re-render that finds the same one already on screen marks it is-steady, so the animation does not play again:
+// it flashed on every tick while a vault move or a download was running.
+function steadyKeys(container) {
+  return new Set([...container.querySelectorAll("[data-steady]")].map((el) => el.dataset.steady));
+}
+
+function markSteady(container, before) {
+  if (!before.size) return;
+  container.querySelectorAll("[data-steady]").forEach((el) => {
+    if (before.has(el.dataset.steady)) el.classList.add("is-steady");
+  });
 }
 
 // Full re-renders replace every node, so remember which control had focus (and the caret).
@@ -1893,7 +1941,7 @@ function renderPlayerSide(m, side) {
         <div class="player-folder-list pv-list" data-player-folder-list="sidebar">${renderPlayerFolderListItems(m.folderIndex)}</div>`;
     }
   } else if (side.active === "cues") {
-    body = `${renderPlayerCues(m)}${side.vaultSide ? `<div class="pv-style-inline"><div class="eyebrow">KIỂU PHỤ ĐỀ</div>${renderPlayerStyleControls(p)}</div>` : ""}`;
+    body = `${side.vaultSide && typeof vaultCuesSubPick === "function" ? vaultCuesSubPick() : ""}${renderPlayerCues(m)}${side.vaultSide ? `<div class="pv-style-inline"><div class="eyebrow">KIỂU PHỤ ĐỀ</div>${renderPlayerStyleControls(p)}</div>` : ""}`;
   } else if (side.active === "style") {
     body = `<div class="pv-style">${renderPlayerStyleControls(p)}</div>`;
   } else if (side.active === "info" && side.vaultSide) {
@@ -4428,7 +4476,8 @@ function initDropBridge() {
     clearTimeout(dropHideTimer);
     dropDepth = 0;
     setDropActive(false);
-    if (!dragHasFiles(event)) return;
+    // Taken by the vault in the capture phase (a dialog that takes files or pictures, a card): nothing more here.
+    if (event.visublyHandled || !dragHasFiles(event)) return;
     // Paths must be read synchronously, before the DataTransfer is cleared.
     const paths = Array.from(event.dataTransfer.files || [])
       .map((file) => (typeof desktop.getPathForFile === "function" ? desktop.getPathForFile(file) : file.path) || "")

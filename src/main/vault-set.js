@@ -1087,6 +1087,10 @@ class VaultSet {
     return this._of(id).vault.readSubtitle(id, index);
   }
 
+  async setSubtitles(id, list) {
+    return this._of(id).vault.setSubtitles(id, list);
+  }
+
   async updateMeta(id, patch) {
     return this._of(id).vault.updateMeta(id, patch);
   }

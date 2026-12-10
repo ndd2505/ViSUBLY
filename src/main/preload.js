@@ -164,6 +164,9 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     setCover: (id, jpeg) => ipcRenderer.invoke("vault:setCover", { id, jpeg }),
     pickCoverImage: () => ipcRenderer.invoke("vault:pickCoverImage"),
     clipboardImage: () => ipcRenderer.invoke("vault:clipboardImage"),
+    // An image dragged onto "Đổi ảnh bìa": a file from Explorer (path) or a picture from a web page (http(s) URL).
+    readCoverImage: (filePath) => ipcRenderer.invoke("vault:readCoverImage", { path: filePath }),
+    fetchCoverImage: (url) => ipcRenderer.invoke("vault:fetchCoverImage", { url }),
     prioritizeJob: (id, now = false) => ipcRenderer.invoke("vault:prioritizeJob", { id, now }),
     reload: () => ipcRenderer.invoke("vault:reload"),
     selectFolder: () => ipcRenderer.invoke("vault:selectFolder"),
@@ -212,6 +215,10 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     createFolder: (name, details = {}) => ipcRenderer.invoke("vault:createFolder", { name, ...details }),
     deleteFolder: (name) => ipcRenderer.invoke("vault:deleteFolder", { name }),
     readSubtitle: (id, index) => ipcRenderer.invoke("vault:readSubtitle", { id, index }),
+    pickSubtitles: () => ipcRenderer.invoke("vault:pickSubtitles"),
+    inspectSubtitles: (paths) => ipcRenderer.invoke("vault:inspectSubtitles", { paths }),
+    // keep: indexes of the current subtitles in the new order (the first plays by default); add: subtitle file paths.
+    setSubtitles: (id, keep, add = []) => ipcRenderer.invoke("vault:setSubtitles", { id, keep, add }),
     jobs: () => ipcRenderer.invoke("vault:jobs"),
     cancelJob: (id) => ipcRenderer.invoke("vault:cancelJob", { id }),
     retryJob: (id) => ipcRenderer.invoke("vault:retryJob", { id }),

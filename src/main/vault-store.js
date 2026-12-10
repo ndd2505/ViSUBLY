@@ -51,6 +51,9 @@ const LOCK_HEARTBEAT_MS = 60 * 1000;
 const ITEM_ID_RE = /^[0-9a-f]{32}$/;
 const MAX_THUMB_BYTES = 2 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 24 * 1024 * 1024;
+const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024; // one subtitle file (vault-jobs.js takes the same at import)
+const MAX_SUBTITLES = 12; // subtitle tracks kept per video
+const SUBTITLE_EXTS = new Set([".srt", ".vtt"]); // stored as given; ASS / SSA are turned into SRT first (vault-encode.js)
 // Entries Windows puts in drive roots: a folder holding only these counts as empty.
 const IGNORABLE_ENTRIES = new Set(["system volume information", "$recycle.bin", "desktop.ini", "thumbs.db", ".ds_store", "recycler"]);
 const VIDEO_MIME = {
@@ -774,6 +777,67 @@ class Vault {
     const sub = (meta.subtitles || [])[Number(index)];
     if (!sub) throw vaultError("no-subtitle", "Không có phụ đề này.");
     return { buffer: await this.readItemBlob(meta, sub.file, `sub:${id}:${Number(index)}`), name: sub.name, ext: sub.ext };
+  }
+
+  /**
+   * Replaces the subtitle list of an item ("Phụ đề…" on a video already in the vault). list, in the new order:
+   * { keep: <old index> } or { buffer, name, ext } for a new one. The encryption binds each file to its place in
+   * the list (aad sub:<id>:<index>), so a kept subtitle that changes place is written again. New files never
+   * overwrite one the old list still uses: the meta is the switch, and old files go only after it is written.
+   */
+  async setSubtitles(id, list) {
+    if (!Array.isArray(list)) throw vaultError("bad-subtitle", "Danh sách phụ đề không hợp lệ.");
+    if (list.length > MAX_SUBTITLES) throw vaultError("too-many", `Mỗi video giữ tối đa ${MAX_SUBTITLES} phụ đề.`);
+    const meta = await this.readMeta(id);
+    const dir = this.itemDir(id);
+    const fileKey = this.fileKeyOf(meta);
+    const old = meta.subtitles || [];
+    const stem = path.basename(meta.video || "video", meta.ext || "");
+    const oldFiles = new Set(old.map((sub) => sub.file));
+    const next = [];
+    const written = [];
+    try {
+      for (const [index, entry] of list.entries()) {
+        if (entry && Number.isInteger(entry.keep)) {
+          const sub = old[entry.keep];
+          if (!sub) throw vaultError("no-subtitle", "Không có phụ đề này.");
+          if (entry.keep === index) {
+            next.push({ file: sub.file, name: sub.name, ext: sub.ext });
+            continue;
+          }
+          const buffer = await this.readItemBlob(meta, sub.file, `sub:${id}:${entry.keep}`);
+          next.push({ buffer, name: sub.name, ext: sub.ext });
+          continue;
+        }
+        const ext = String((entry && entry.ext) || "").toLowerCase();
+        const buffer = entry && entry.buffer;
+        if (!SUBTITLE_EXTS.has(ext) || !Buffer.isBuffer(buffer) || !buffer.length) throw vaultError("bad-subtitle", "File phụ đề không hợp lệ.");
+        if (buffer.length > MAX_SUBTITLE_BYTES) throw vaultError("too-large", "File phụ đề quá lớn (tối đa 20 MB).");
+        const name = String(entry.name || `${stem}${ext}`).normalize("NFC").replace(/[\u0000-\u001f]/g, "").slice(0, 200);
+        next.push({ buffer, name, ext });
+      }
+      const taken = new Set(next.filter((sub) => !sub.buffer).map((sub) => sub.file));
+      for (const [index, sub] of next.entries()) {
+        if (!sub.buffer) continue;
+        let file = meta.encrypted ? `sub-${index}.vsb` : index === 0 ? `${stem}${sub.ext}` : `${stem}.${index + 1}${sub.ext}`;
+        if (oldFiles.has(file) || taken.has(file)) {
+          const tag = crypto.randomBytes(3).toString("hex");
+          file = meta.encrypted ? `sub-${index}-${tag}.vsb` : `${stem}.${index + 1}-${tag}${sub.ext}`;
+        }
+        await this.writeItemBlob(dir, file, sub.buffer, { fileKey, aad: `sub:${id}:${index}` });
+        written.push(file);
+        taken.add(file);
+        next[index] = { file, name: sub.name, ext: sub.ext };
+      }
+      const updated = { ...meta, subtitles: next };
+      await this.writeMeta(updated);
+      const keep = new Set(next.map((sub) => sub.file));
+      for (const file of oldFiles) if (!keep.has(file)) await fsp.unlink(path.join(dir, file)).catch(() => {});
+      return Vault.publicItem(updated);
+    } catch (error) {
+      for (const file of written) await fsp.unlink(path.join(dir, file)).catch(() => {});
+      throw error;
+    }
   }
 
   // -- folders ------------------------------------------------------------------------------------------

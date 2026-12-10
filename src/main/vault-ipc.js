@@ -18,6 +18,7 @@ const { VaultJobs, quickFingerprint, formatBytes, DEFAULT_RESERVE } = require(".
 const { VaultSession, AUTO_LOCK_CHOICES } = require("./vault-session");
 const { DeviceStore, AttemptLimiter } = require("./vault-device");
 const encoding = require("./vault-encode");
+const coverFetch = require("./cover-fetch");
 const hls = require("./vault-hls");
 const { VaultRemote, parseRange } = require("./vault-remote");
 const { hideVaultFolder } = require("./vault-hide");
@@ -30,6 +31,7 @@ const SCHEME = "visubly-vault";
 // corsEnabled + Access-Control-Allow-Origin: the cover picker draws vault frames onto a canvas (crossOrigin video).
 const SCHEME_PRIVILEGES = { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true };
 const MAX_COVER_SOURCE = 30 * 1024 * 1024;
+const COVER_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"]);
 const MAX_FOLDER_COVER = 400 * 1024; // the renderer sends a 640 px JPEG
 
 /** Records worth keeping: folders that still hold a video, and the ones made empty on purpose. */
@@ -56,7 +58,8 @@ function publicFolders(folders, items) {
   return out;
 }
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts", ".mts", ".m2ts"]);
-const SUBTITLE_EXTS = new Set([".srt", ".vtt"]);
+const SUBTITLE_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa"]); // ASS / SSA become SRT when stored
+const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
 const FORMATS = ["keep", "av1", "hevc"];
 const QUALITIES = ["visual", "compact"];
 const MAX_IMPORT_FILES = 500;
@@ -335,6 +338,7 @@ function setupVault(ctx) {
       analyze: (opts) => encoding.analyze({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       encode: (opts) => encoding.encode({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       extractSubtitles: (opts) => encoding.extractTextSubtitles({ ...opts, ffmpegPath: ctx.ffmpegPath }),
+      convertSubtitle: ({ buffer, format, signal }) => encoding.convertTextSubtitle({ ffmpegPath: ctx.ffmpegPath, text: decodeSub(buffer), format, signal }),
       embedCover: (opts) => encoding.embedCover({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       makePreview: (opts) => encoding.makePreview({ ...opts, ffmpegPath: ctx.ffmpegPath })
     } : null
@@ -906,6 +910,42 @@ function setupVault(ctx) {
 
   // ---- import helpers ---------------------------------------------------------------------------------
 
+  function decodeSub(buffer) {
+    return ctx.decodeSubtitle ? ctx.decodeSubtitle(buffer) : buffer.toString("utf8");
+  }
+
+  /** Dropped / picked paths -> the subtitle files among them: { files: [{ path, name, size }], skipped }. */
+  async function inspectSubtitles(paths) {
+    const files = [];
+    let skipped = 0;
+    for (const raw of Array.isArray(paths) ? paths : []) {
+      const p = typeof raw === "string" && path.isAbsolute(raw) ? path.resolve(raw) : "";
+      const stat = p && SUBTITLE_EXTS.has(path.extname(p).toLowerCase()) ? await fs.promises.stat(p).catch(() => null) : null;
+      if (!stat || !stat.isFile() || !stat.size || stat.size > MAX_SUBTITLE_BYTES) {
+        skipped += 1;
+        continue;
+      }
+      if (!files.some((f) => store.samePath(f.path, p))) files.push({ path: p, name: path.basename(p), size: stat.size });
+    }
+    return { files, skipped };
+  }
+
+  /** A subtitle file -> { buffer, name, ext } to store; ASS / SSA are turned into SRT (the players read SRT / VTT). */
+  async function readSubtitleSource(raw) {
+    const p = typeof raw === "string" && path.isAbsolute(raw) ? path.resolve(raw) : "";
+    const ext = path.extname(p).toLowerCase();
+    const name = path.basename(p);
+    if (!p || !SUBTITLE_EXTS.has(ext)) throw vaultError("bad-subtitle", "Chỉ nhận phụ đề SRT, VTT, ASS hoặc SSA.");
+    const stat = await fs.promises.stat(p).catch(() => null);
+    if (!stat || !stat.isFile()) throw vaultError("not-found", `Không thấy file ${name}.`);
+    if (stat.size > MAX_SUBTITLE_BYTES) throw vaultError("too-large", `${name} quá lớn (tối đa 20 MB).`);
+    const buffer = await fs.promises.readFile(p);
+    if (ext === ".srt" || ext === ".vtt") return { buffer, name, ext };
+    const srt = ctx.ffmpegPath ? await encoding.convertTextSubtitle({ ffmpegPath: ctx.ffmpegPath, text: decodeSub(buffer), format: ext.slice(1) }) : null;
+    if (!srt) throw vaultError("bad-subtitle", `Không đọc được phụ đề ${name}.`);
+    return { buffer: srt, name: `${path.basename(p, ext)}.srt`, ext: ".srt" };
+  }
+
   function subtitleMatches(videoPath, subPath) {
     const videoStem = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
     const subStem = path.basename(subPath, path.extname(subPath)).toLowerCase();
@@ -971,13 +1011,15 @@ function setupVault(ctx) {
       unique.length = MAX_IMPORT_FILES;
       truncated = true;
     }
-    let unmatchedSubs = 0;
+    // Subtitles whose name matches no video: with a single video they are its own; otherwise the dialog lists them
+    // under "Phụ đề chưa gắn" to be given to a video by hand (they used to be left out).
+    const unmatched = [];
     for (const sub of droppedSubs) {
-      const owner = unique.find((c) => subtitleMatches(c.path, sub));
+      const owner = unique.find((c) => subtitleMatches(c.path, sub)) || (unique.length === 1 ? unique[0] : null);
       if (owner) {
         if (!owner.subtitles.some((s) => store.samePath(s, sub))) owner.subtitles.push(sub);
-      } else {
-        unmatchedSubs += 1;
+      } else if (!unmatched.some((s) => store.samePath(s, sub))) {
+        unmatched.push(sub);
       }
     }
     const existing = new Map();
@@ -1041,7 +1083,8 @@ function setupVault(ctx) {
     return {
       files,
       skipped,
-      unmatchedSubtitles: unmatchedSubs,
+      unmatchedSubtitles: unmatched.length,
+      unmatched: unmatched.map((p) => ({ path: p, name: path.basename(p) })),
       truncated,
       encrypted,
       free: await freeFor(v.dir),
@@ -2379,6 +2422,23 @@ function setupVault(ctx) {
     if (!image || image.isEmpty()) return { empty: true };
     return { bytes: new Uint8Array(image.toPNG()) };
   });
+  // A picture dropped on "Đổi ảnh bìa": a file from Explorer, or one dragged from a web page (downloaded in memory
+  // only: no copy is left on disk, cover-fetch.js). The page turns either into the JPEG it stores.
+  handle("vault:readCoverImage", async ({ path: file }) => {
+    requireOpen();
+    const p = typeof file === "string" && path.isAbsolute(file) ? path.resolve(file) : "";
+    if (!p || !COVER_EXTS.has(path.extname(p).toLowerCase())) throw vaultError("not-image", "Chỉ nhận ảnh JPG, PNG, WebP, GIF, BMP hoặc AVIF.");
+    const stat = await fs.promises.stat(p).catch(() => null);
+    if (!stat || !stat.isFile()) throw vaultError("not-found", "Không thấy file ảnh này.");
+    if (stat.size > MAX_COVER_SOURCE) throw vaultError("too-large", "Ảnh quá lớn (tối đa 30 MB).");
+    return { bytes: new Uint8Array(await fs.promises.readFile(p)), name: path.basename(p) };
+  });
+  handle("vault:fetchCoverImage", async ({ url }) => {
+    requireOpen();
+    session.touch();
+    const got = await coverFetch.fetchCoverPicture(String(url || ""));
+    return { bytes: new Uint8Array(got.bytes), host: got.host };
+  });
   // watched: true when playback reached the end ("Đã xem" counts, "Phát tiếp" picks the next episode).
   handle("vault:setResume", async ({ id, position, watched }) => {
     const seconds = Number(position);
@@ -2477,7 +2537,29 @@ function setupVault(ctx) {
   });
   handle("vault:readSubtitle", async ({ id, index = 0 }) => {
     const { buffer, name, ext } = await requireOpen().readSubtitle(id, index);
-    return { text: ctx.decodeSubtitle ? ctx.decodeSubtitle(buffer) : buffer.toString("utf8"), name, ext };
+    return { text: decodeSub(buffer), name, ext };
+  });
+  // Subtitles of a video already in the vault ("Phụ đề…" in its menu, or a subtitle file dropped on its card), and
+  // the "+ Phụ đề" button of a row in the transfer dialog (pick only: the files go in with the video).
+  handle("vault:pickSubtitles", async () => {
+    const result = await dialog.showOpenDialog(ctx.getMainWindow(), {
+      title: "Chọn phụ đề",
+      properties: ["openFile", "multiSelections"],
+      filters: [{ name: "Phụ đề (SRT, VTT, ASS)", extensions: [...SUBTITLE_EXTS].map((e) => e.slice(1)) }]
+    });
+    if (result.canceled || !result.filePaths.length) return { canceled: true, files: [] };
+    return inspectSubtitles(result.filePaths);
+  });
+  handle("vault:inspectSubtitles", async ({ paths = [] } = {}) => inspectSubtitles(paths));
+  // keep: indexes of the current list, in the new order (the first one plays by default); add: subtitle files.
+  handle("vault:setSubtitles", async ({ id, keep = [], add = [] }) => {
+    const v = requireOpen();
+    session.touch();
+    const list = (Array.isArray(keep) ? keep : []).filter((i) => Number.isInteger(i) && i >= 0).map((index) => ({ keep: index }));
+    for (const p of Array.isArray(add) ? add : []) list.push(await readSubtitleSource(p));
+    const item = await v.setSubtitles(id, list);
+    remote.sync();
+    return { item };
   });
 
   handle("vault:jobs", async () => ({ jobs: jobs.list() }));

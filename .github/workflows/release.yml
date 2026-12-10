@@ -61,6 +61,8 @@ jobs:
           node scripts/test-vault-store.js
           node scripts/test-vault-session.js
           node scripts/test-vault-phone-unlock.js
+          node scripts/test-vault-subtitles.js
+          node scripts/test-cover-fetch.js
           # vendor/ffmpeg is built later (package:win:ci): these run their pure tests here, real encodes/streams locally.
           node scripts/test-vault-encode.js
           node scripts/test-vault-remote.js

@@ -1,3 +1,18 @@
+## What's new in 1.7.1
+
+- **Subtitles in the Kho.** Subtitles stay separate tracks (nothing is burnt into the picture), up to 12 per video.
+  - The import dialog shows each video's subtitles. Drop an SRT, VTT or ASS file on a video's row, or use **+ Phụ đề**. Subtitles whose names match no video wait under **Phụ đề chưa gắn** so you can pick the video, instead of being left out.
+  - Dropping more videos on the open import dialog adds them to the list instead of starting over.
+  - For videos already in the Kho: **Thêm phụ đề…** in the ⋯ menu, or **Phụ đề…** in the player, adds, reorders (**Đặt mặc định**) and removes subtitles. Dropping a subtitle file on a video card also adds it.
+  - ASS/SSA subtitles are converted to SRT (the text is kept, the styling is not).
+  - The player turns on the first subtitle. With two or more, pick one in **Thông tin** or **Lời thoại**.
+- **Drag a picture in as the cover.** **Đổi ảnh bìa** and a folder's own picture take images dragged from Explorer, Google Images or any web page.
+  - Web pictures are downloaded in memory and stored only in the Kho (encrypted when it has a PIN). No copy is left in the download folder.
+  - Dropping a picture on a video card opens **Đổi ảnh bìa** with it selected.
+  - When a site refuses the download, the app says so and suggests **Sao chép hình ảnh** → **Dán ảnh**.
+- **Fixes**
+  - Menus, the selection bar and open lists in the Kho no longer flicker while videos move between drives. The hover preview and the progress spinners keep running too.
+
 ## What's new in 1.7.0
 
 - **Kho riêng on several drives.** Add a Kho on another internal drive in **Cài đặt → Kho riêng → Kho trên từng ổ**. In the app it is still one Kho with one PIN.

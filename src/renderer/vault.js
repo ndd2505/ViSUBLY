@@ -40,6 +40,7 @@ state.vault = {
   modal: null
 };
 const vs = state.vault;
+const V_SPIN_MS = 900; // one turn of .vault-mv-spin (styles.css)
 const vaultThumbCache = new Map(); // thumb URL -> <img> (survives re-renders, dropped on lock)
 let vaultWaitTimer = null;
 let vaultResumeSaved = { id: "", at: 0 };
@@ -391,8 +392,9 @@ if (vaultApi) {
     if (state.screen === "vault") scheduleVaultStuckRows();
     syncVaultMonitor();
     if (document.querySelector("[data-vault-thumb]:empty")) hydrateVaultThumbs();
-    // A re-render replaced the card under the mouse: drop its preview video too.
-    if (vaultPreview && !vaultPreview.thumb.isConnected) stopVaultPreview();
+    syncVaultSpinners();
+    // A re-render replaced the card under the mouse: the preview moves into the new card (or stops).
+    if (vaultPreview && !vaultPreview.thumb.isConnected) reattachVaultPreview();
   }).observe(root, { childList: true, subtree: true });
 
   // Auto-lock never fires while a vault video plays.
@@ -582,17 +584,61 @@ async function vaultPlay(id) {
   });
   vaultResumeSaved = { id: item.id, at: 0 };
   setScreen("player");
-  if (item.subtitles && item.subtitles.length) {
-    const r = await vaultApi.readSubtitle(item.id, 0).catch(() => null);
-    if (token !== state.player.sourceToken || !r || !r.ok) return;
-    const cues = parseSrt(r.text);
-    if (cues.length) {
-      state.player.cues = cues;
-      state.player.srtPath = r.name || "Phụ đề";
-      state.player.activeCueIndex = -1;
-      if (state.screen === "player") render();
-    }
+  if (item.subtitles && item.subtitles.length && token === state.player.sourceToken) await loadVaultPlayerSubtitle(item.id, 0);
+}
+
+/** Shows subtitle `index` of the vault video in the player (the first one, "Mặc định", when a video opens). */
+async function loadVaultPlayerSubtitle(id, index) {
+  const token = state.player.sourceToken;
+  const r = await vaultApi.readSubtitle(id, index).catch(() => null);
+  const v = state.player.vault;
+  if (token !== state.player.sourceToken || !v || v.id !== id || !r || !r.ok) return false;
+  const cues = parseSrt(r.text);
+  if (!cues.length) {
+    state.player.subtitleNotice = `Không đọc được câu phụ đề nào từ ${r.name || "phụ đề này"}.`;
+    if (state.screen === "player") render();
+    return false;
   }
+  state.player.cues = cues;
+  state.player.srtPath = r.name || "Phụ đề";
+  state.player.activeCueIndex = -1;
+  state.player.subtitleNotice = "";
+  v.subIndex = Number(index) || 0;
+  if (state.screen === "player") render();
+  return true;
+}
+
+/** The subtitles of the video playing changed ("Phụ đề…"): keep the one shown if it is still there, else the first. */
+function vaultPlayerSubsChanged(id, subtitles) {
+  const v = state.player.vault;
+  if (!v || v.id !== id || v.staging) return;
+  const list = subtitles || [];
+  if (!list.length) {
+    Object.assign(state.player, { srtPath: "", cues: [], activeCueIndex: -1 });
+    v.subIndex = 0;
+    if (state.screen === "player") render();
+    return;
+  }
+  const same = list.findIndex((s) => s.name === state.player.srtPath);
+  loadVaultPlayerSubtitle(id, same >= 0 ? same : 0);
+}
+
+/** Player › Lời thoại: the subtitle list on top, only when the vault video has more than one. */
+function vaultCuesSubPick() {
+  const v = state.player.vault;
+  const item = v && !v.staging ? findVaultItem(v.id) : null;
+  return item && (item.subtitles || []).length > 1 ? renderVaultPlayerSubPick(item) : "";
+}
+
+/** Player › Thông tin: which subtitle of the vault video is shown (a list when it has more than one). */
+function renderVaultPlayerSubPick(item) {
+  const subs = (item && item.subtitles) || [];
+  const v = state.player.vault;
+  const cur = v && v.id === item.id ? Number(v.subIndex) || 0 : 0;
+  const body = subs.length > 1
+    ? `<select class="input" data-vault-player-sub aria-label="Phụ đề đang hiện">${subs.map((s, i) => `<option value="${i}" ${i === cur ? "selected" : ""}>${escapeHtml(s.name)}</option>`).join("")}</select>`
+    : `<span>${subs.length ? escapeHtml(subs[0].name) : "Chưa có. Bấm Phụ đề… để thêm."}</span>`;
+  return `<div class="pv-sub-pick"><span class="muted">Phụ đề</span>${body}</div>`;
 }
 
 function vaultSaveResume(id, position, duration) {
@@ -949,7 +995,9 @@ function vaultPlayerSide() {
   ].filter(Boolean);
   const infoHtml = `
     <dl class="pv-info">${info.map(([k, v]) => `<div><dt class="muted">${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("")}</dl>
+    ${renderVaultPlayerSubPick(item)}
     <div class="pv-info-actions">
+      <button type="button" class="btn outline small" data-vault="subs" data-id="${escapeAttr(item.id)}">${icon("captions", { size: 15 })}<span>Phụ đề…</span></button>
       <button type="button" class="btn outline small" data-vault="rename" data-id="${escapeAttr(item.id)}">${icon("edit", { size: 15 })}<span>Đổi tên</span></button>
       <button type="button" class="btn outline small" data-vault="export" data-id="${escapeAttr(item.id)}">${icon("out", { size: 15 })}<span>Lấy ra khỏi Kho</span></button>
     </div>`;
@@ -1066,6 +1114,26 @@ function vaultPreviewThumb(node) {
   return node && node.closest ? node.closest('.vault-thumb[data-vault="play"]') : null;
 }
 
+let vaultPointer = null; // last mouse position over the app: { x, y }
+
+/** The card under the mouse was redrawn (each step of a move or an import redraws the screen): its preview goes
+ *  into the new card and keeps playing, instead of falling back to the cover every few seconds. It stops when the
+ *  video is gone or the new card is no longer under the mouse (the grid moved). */
+function reattachVaultPreview() {
+  const p = vaultPreview;
+  const fresh = state.screen === "vault" && !vs.modal
+    ? [...document.querySelectorAll('.vault-thumb[data-vault="play"]')].find((el) => el.dataset.id === p.id)
+    : null;
+  const under = fresh && vaultPointer ? document.elementFromPoint(vaultPointer.x, vaultPointer.y) : null;
+  if (!fresh || !under || !fresh.contains(under)) return stopVaultPreview();
+  p.thumb = fresh;
+  if (!p.video) return undefined; // still in the hover delay: the timer starts it in the new card
+  fresh.insertBefore(p.video, fresh.querySelector(".vault-badges"));
+  if (p.video.readyState >= 2) fresh.classList.add("is-previewing");
+  if (p.video.paused) p.video.play().catch(() => {});
+  return undefined;
+}
+
 function stopVaultPreview() {
   const p = vaultPreview;
   if (!p) return;
@@ -1134,10 +1202,13 @@ if (vaultApi) {
     if (!item || item.broken || (!item.previewUrl && (!item.mediaUrl || !vaultCanPlay(item.format)))) return;
     const p = { id: item.id, thumb, video: null, stepTimer: null, timer: null };
     p.timer = setTimeout(() => {
-      if (vaultPreview === p && thumb.isConnected && !vs.modal) startVaultPreview(p, item);
+      if (vaultPreview === p && p.thumb.isConnected && !vs.modal) startVaultPreview(p, item);
     }, V_PREVIEW_DELAY_MS);
     vaultPreview = p;
   });
+  root.addEventListener("mousemove", (event) => {
+    vaultPointer = { x: event.clientX, y: event.clientY };
+  }, { passive: true });
   root.addEventListener("mouseout", (event) => {
     if (!vaultPreview) return;
     const from = vaultPreviewThumb(event.target);
@@ -1280,16 +1351,70 @@ async function addVaultCoverSource(kind) {
     m.error = "Bộ nhớ tạm không có ảnh. Hãy sao chép một ảnh rồi bấm Dán ảnh.";
     return render();
   }
-  try {
-    const shot = await vaultImageJpeg(r.bytes);
-    const key = `${kind}-${Date.now()}`;
-    m.candidates.unshift({ key, label: kind === "file" ? (r.name || "Ảnh từ máy") : "Ảnh đã dán", ...shot });
-    m.selected = key;
-  } catch {
-    m.error = "Không đọc được ảnh này. Hãy thử ảnh JPG hoặc PNG khác.";
-  }
+  await useVaultCoverBytes(m, r.bytes, kind === "file" ? (r.name || "Ảnh từ máy") : "Ảnh đã dán");
   if (vs.modal === m) render();
   return undefined;
+}
+
+/** Picture bytes from any source into the open dialog: a new, selected choice in "Đổi ảnh bìa", or the folder
+ *  picture in "Sửa thư mục". The page turns it into the JPEG that is stored (nothing is written to disk here). */
+async function useVaultCoverBytes(m, bytes, label) {
+  try {
+    const shot = await vaultImageJpeg(bytes);
+    if (vs.modal !== m) return false;
+    if (m.type === "cover") {
+      const key = `img-${Date.now()}`;
+      m.candidates.unshift({ key, label, ...shot });
+      m.selected = key;
+    } else {
+      m.image = shot.url;
+      m.jpeg = shot.jpeg;
+      m.mode = "image";
+    }
+    m.error = "";
+    return true;
+  } catch {
+    if (vs.modal === m) m.error = "Không đọc được ảnh này. Hãy thử ảnh JPG, PNG hoặc WebP khác.";
+    return false;
+  }
+}
+
+/** A picture dropped on "Đổi ảnh bìa" / "Sửa thư mục" (or on a card): a file from Explorer, or a picture dragged
+ *  from a web page, which the app downloads (main process, in memory only: the cover is then stored in the Kho,
+ *  encrypted when the Kho has a lock, and no plain copy is left in Downloads). */
+async function dropVaultCoverImage({ paths = [], web = [] }) {
+  const m = vs.modal;
+  if (!m || !(m.type === "cover" || m.type === "folder-edit") || m.busy || m.fetching) return;
+  m.error = "";
+  m.fetching = true;
+  render();
+  let ok = false;
+  let failure = "";
+  const file = paths.find((p) => V_IMAGE_RE.test(p));
+  if (file) {
+    const r = await vaultApi.readCoverImage(file).catch(() => null);
+    if (vs.modal !== m) return;
+    if (r && r.ok) ok = await useVaultCoverBytes(m, r.bytes, r.name || "Ảnh thả vào");
+    else failure = vError(r, "Không đọc được ảnh này.");
+  } else if (paths.length && !web.length) {
+    failure = "Chỉ nhận ảnh JPG, PNG, WebP, GIF, BMP hoặc AVIF.";
+  }
+  for (const src of ok ? [] : web) {
+    if (src.startsWith("data:")) {
+      const bytes = vDataUrlBytes(src);
+      if (bytes && (await useVaultCoverBytes(m, bytes, "Ảnh kéo từ trang web"))) ok = true;
+    } else {
+      const r = await vaultApi.fetchCoverImage(src).catch(() => null);
+      if (vs.modal !== m) return;
+      if (r && r.ok) ok = await useVaultCoverBytes(m, r.bytes, r.host ? `Ảnh từ ${r.host}` : "Ảnh từ trang web");
+      else if (!failure) failure = (r && r.error && r.error.message) || "";
+    }
+    if (ok || vs.modal !== m) break;
+  }
+  if (vs.modal !== m) return;
+  m.fetching = false;
+  if (!ok) m.error = failure || m.error || "Không lấy được ảnh này. Trang web có thể chặn tải ảnh: chuột phải vào ảnh, chọn Sao chép hình ảnh, rồi bấm Dán ảnh.";
+  render();
 }
 
 async function saveVaultCover() {
@@ -1369,20 +1494,106 @@ function renderVaultCoverDialog(m) {
     </button>`).join("");
   const waiting = m.loading ? Math.max(0, m.slots - m.candidates.filter((c) => /^(now|f\d)$/.test(c.key)).length) : 0;
   const placeholders = Array.from({ length: waiting }, () => `<div class="vault-cover-opt is-loading"><span class="spinner"></span></div>`).join("");
+  const fetching = m.fetching ? `<div class="vault-cover-opt is-loading"><span class="spinner"></span></div>` : "";
   return vDialog(`
     ${vDialogHead("Đổi ảnh bìa", escapeHtml(m.title), !m.busy)}
-    <div class="vault-cover-grid">${tiles}${placeholders}</div>
+    <div class="vault-cover-grid">${fetching}${tiles}${placeholders}</div>
     <div class="vault-cover-sources">
       <button type="button" class="btn small secondary" data-vault="cover-file" ${m.busy ? "disabled" : ""}>${icon("folder", { size: 15 })}<span>Chọn ảnh từ máy…</span></button>
       <button type="button" class="btn small secondary" data-vault="cover-paste" ${m.busy ? "disabled" : ""}>${icon("copy", { size: 15 })}<span>Dán ảnh</span></button>
-      <span class="muted up-small">Ảnh được lưu trong Kho${vs.st && vs.st.hasLock ? " và mã hoá như video" : ""}.</span>
+      <span class="muted up-small">${m.fetching ? "Đang tải ảnh về…" : "Hoặc kéo thả ảnh từ máy, Google hay trang web khác vào đây."} Ảnh được lưu trong Kho${vs.st && vs.st.hasLock ? " và mã hoá như video" : ""}.</span>
     </div>
     ${m.error ? `<div class="inline-error">${escapeHtml(m.error)}</div>` : ""}
     <div class="up-dialog-actions">
       <button type="button" class="btn ghost" data-vault="modal-close" ${m.busy ? "disabled" : ""}>Huỷ</button>
       <button type="button" class="btn primary" data-vault="cover-save" ${!m.selected || m.busy ? "disabled" : ""}>${m.busy ? "Đang lưu…" : "Lưu ảnh bìa"}</button>
     </div>
-  `, { cls: "vault-cover-dialog" });
+  `, { cls: "vault-cover-dialog vault-takes-drop" });
+}
+
+// ---- subtitles of a video in the Kho ("Phụ đề…" in its menu or in the player) ---------------------------------
+// Each change is saved at once. A subtitle file dropped on the dialog, or on the video's card, is added too.
+
+function openVaultSubs(id) {
+  const item = findVaultItem(id);
+  if (!item || item.broken || !vaultApi) return;
+  stopVaultPreview();
+  vs.modal = { type: "subs", id, title: item.title, busy: false, error: "", confirm: -1 };
+  render();
+}
+
+function renderVaultSubsDialog(m) {
+  const item = findVaultItem(m.id);
+  const subs = (item && item.subtitles) || [];
+  const dis = m.busy ? "disabled" : "";
+  const rows = subs.map((s, i) => `
+    <li class="vault-subs-row">
+      <span class="vault-subs-name">${icon("captions", { size: 16 })}<span title="${escapeAttr(s.name)}">${escapeHtml(s.name)}</span>${i === 0 && subs.length > 1 ? `<span class="vault-tag">Mặc định</span>` : ""}</span>
+      ${i > 0 ? `<button type="button" class="btn small ghost" data-vault="subs-first" data-value="${i}" ${dis}>Đặt mặc định</button>` : ""}
+      <button type="button" class="btn small ${m.confirm === i ? "danger" : "ghost"}" data-vault="subs-remove" data-value="${i}" aria-label="Xoá phụ đề ${escapeAttr(s.name)}" ${dis}>${m.confirm === i ? "Xoá hẳn?" : icon("trash", { size: 15 })}</button>
+    </li>`).join("");
+  const full = subs.length >= V_MAX_SUBS;
+  return vDialog(`
+    ${vDialogHead("Phụ đề", escapeHtml(m.title), !m.busy)}
+    <div class="vault-subs vault-takes-drop">
+      ${subs.length ? `<ol class="vault-subs-list">${rows}</ol>` : `<p class="muted vault-subs-empty">Video này chưa có phụ đề.</p>`}
+      <div class="vault-subs-drop">
+        ${icon("captions", { size: 22 })}
+        <span>${full ? `Đã đủ ${V_MAX_SUBS} phụ đề cho video này.` : "Kéo thả file SRT, VTT hoặc ASS vào đây"}</span>
+        <button type="button" class="btn small secondary" data-vault="subs-add" ${dis || (full ? "disabled" : "")}>${m.busy ? "Đang lưu…" : "Chọn file phụ đề…"}</button>
+      </div>
+    </div>
+    <p class="muted up-small">Phụ đề đầu danh sách tự bật khi mở video. ASS/SSA được đổi sang SRT: giữ lời, bỏ kiểu chữ${vs.st && vs.st.hasLock ? ". Phụ đề được mã hoá như video" : ""}.</p>
+    ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
+    <div class="up-dialog-actions">
+      <button type="button" class="btn primary" data-vault="modal-close" ${dis}>Xong</button>
+    </div>
+  `, { cls: "vault-subs-dialog" });
+}
+
+/** keep: indexes of the current subtitles in the new order; add: subtitle file paths. Saved at once. */
+async function changeVaultItemSubs(id, keep, add, okText) {
+  const dialog = vs.modal && vs.modal.type === "subs" && vs.modal.id === id ? vs.modal : null;
+  if (dialog) {
+    if (dialog.busy) return false;
+    dialog.busy = true;
+    dialog.error = "";
+    render();
+  }
+  const r = await vaultApi.setSubtitles(id, keep, add).catch((error) => ({ ok: false, error: { message: error.message } }));
+  if (dialog) dialog.busy = false;
+  if (!r || !r.ok) {
+    const text = vError(r, "Không lưu được phụ đề.");
+    if (dialog && vs.modal === dialog) {
+      dialog.error = text;
+      render();
+    } else {
+      showToast(text);
+    }
+    return false;
+  }
+  const item = findVaultItem(id);
+  const subtitles = (r.item && r.item.subtitles) || [];
+  if (item) item.subtitles = subtitles;
+  vaultPlayerSubsChanged(id, subtitles);
+  if (okText) showToast(okText);
+  render();
+  loadVaultItems();
+  return true;
+}
+
+/** Subtitle files picked in, or dropped on, "Phụ đề…", or dropped on the video's card. */
+function addVaultItemSubs(id, paths) {
+  const item = findVaultItem(id);
+  const add = (paths || []).filter((p) => V_SUB_RE.test(p));
+  if (!item || !add.length) return Promise.resolve(false);
+  const have = (item.subtitles || []).length;
+  if (have + add.length > V_MAX_SUBS) {
+    showToast(`Mỗi video giữ tối đa ${V_MAX_SUBS} phụ đề; video này đang có ${have}.`);
+    return Promise.resolve(false);
+  }
+  const keep = (item.subtitles || []).map((_s, i) => i);
+  return changeVaultItemSubs(id, keep, add, `Đã gắn ${add.length} phụ đề cho “${item.title}”.`);
 }
 
 // ---- actions -----------------------------------------------------------------------------------------
@@ -1430,6 +1641,130 @@ async function openVaultImport(paths, options = {}) {
     m.rowDrive = {}; // file index -> drive id picked at the end of its row
     m.exclude = r.files.map((f, i) => (f.duplicateOf ? i : -1)).filter((i) => i >= 0);
   }
+  render();
+}
+
+// ---- subtitles in the transfer dialog ----------------------------------------------------------------------
+// A subtitle file belongs to one video. Picked with "+ Phụ đề", dropped on a row, or matched by name; one whose
+// name matches no video waits under "Phụ đề chưa gắn" for the user to pick its video (it used to be left out).
+
+const V_MAX_SUBS = 12; // subtitles per video (vault-store.js MAX_SUBTITLES)
+const V_SUB_RE = /\.(srt|vtt|ass|ssa)$/i;
+const V_IMAGE_RE = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
+
+const vSamePath = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+
+/** Same rule as vault-ipc.js subtitleMatches: "Phim.srt", "Phim.vi.srt", "Phim vi.srt", "Phim_vi.srt" go with "Phim.mp4". */
+function vSubMatches(videoPath, subPath) {
+  const stem = (p) => String(p || "").split(/[\\/]/).pop().replace(/\.[^.]+$/, "").toLowerCase();
+  const v = stem(videoPath);
+  const s = stem(subPath);
+  return s === v || s.startsWith(`${v}.`) || s.startsWith(`${v} `) || s.startsWith(`${v}_`);
+}
+
+/** Gives subtitle files to row i (moved off any other row and out of "chưa gắn"). Returns how many were added. */
+function vImpAddSubs(m, i, files) {
+  const f = m.prep && m.prep.files[i];
+  if (!f || f.error) return 0;
+  f.subtitles = f.subtitles || [];
+  let added = 0;
+  for (const s of files) {
+    if (f.subtitles.length >= V_MAX_SUBS) break;
+    if (f.subtitles.some((x) => vSamePath(x.path, s.path))) continue;
+    m.prep.files.forEach((o) => { if (o !== f && o.subtitles) o.subtitles = o.subtitles.filter((x) => !vSamePath(x.path, s.path)); });
+    f.subtitles.push({ path: s.path, name: s.name });
+    added += 1;
+  }
+  m.prep.unmatched = (m.prep.unmatched || []).filter((u) => !f.subtitles.some((x) => vSamePath(x.path, u.path)));
+  return added;
+}
+
+/** Subtitles without a video: to the video their name matches, or to the only video of the list. */
+function vImpPlaceSubs(m, files) {
+  const usable = m.prep.files.map((f, i) => ({ f, i })).filter(({ f }) => !f.error);
+  for (const s of files) {
+    const owner = usable.find(({ f }) => vSubMatches(f.path, s.path)) || (usable.length === 1 ? usable[0] : null);
+    if (owner) vImpAddSubs(m, owner.i, [s]);
+    else if (!(m.prep.unmatched || []).some((u) => vSamePath(u.path, s.path))) m.prep.unmatched = [...(m.prep.unmatched || []), { path: s.path, name: s.name }];
+  }
+}
+
+function renderVaultImportUnmatched(m) {
+  const list = (m.prep && m.prep.unmatched) || [];
+  if (!list.length) return "";
+  const videos = m.prep.files.map((f, i) => ({ f, i })).filter(({ f }) => !f.error);
+  return `
+    <div class="vault-imp-unmatched" role="group" aria-label="Phụ đề chưa gắn">
+      <div class="vault-imp-uhead"><strong>Phụ đề chưa gắn · ${list.length}</strong><span class="muted up-small">Tên không khớp video nào. Chọn video cho từng file, hoặc kéo file thả vào dòng video.</span></div>
+      ${list.map((u, k) => `
+        <div class="vault-imp-urow">
+          <span class="vault-imp-uname" title="${escapeAttr(u.path)}">${icon("captions", { size: 15 })}<span>${escapeHtml(u.name)}</span></span>
+          <select class="input" data-vault-subfor="${k}" aria-label="Gắn ${escapeAttr(u.name)} vào video">
+            <option value="" selected>Gắn vào video…</option>
+            ${videos.map(({ f, i }) => `<option value="${i}">${escapeHtml(f.name)}</option>`).join("")}
+          </select>
+          <button type="button" class="btn icon ghost small" data-vault="import-unmatched-remove" data-value="${k}" aria-label="Bỏ ${escapeAttr(u.name)}" title="Không chuyển file này">${icon("x", { size: 15 })}</button>
+        </div>`).join("")}
+    </div>`;
+}
+
+async function pickVaultImportSubs(i) {
+  const m = vs.modal;
+  if (!m || m.type !== "import" || !m.prep || m.busy) return;
+  const r = await vaultApi.pickSubtitles();
+  if (vs.modal !== m || !r || !r.ok || r.canceled) return;
+  const added = vImpAddSubs(m, i, r.files || []);
+  if (r.skipped) showToast(`Bỏ qua ${r.skipped} file không phải phụ đề hoặc lớn hơn 20 MB.`);
+  else if (!added && (r.files || []).length) showToast("Video này đã có các phụ đề đó.");
+  render();
+}
+
+/** Files dropped while the transfer dialog is open: subtitles go to the row under the mouse (or by name);
+ *  videos and folders join the list instead of starting the dialog over. */
+async function addToVaultImport(paths, row) {
+  const m = vs.modal;
+  if (!m || m.type !== "import" || !m.prep || m.busy) return;
+  const subs = paths.filter((p) => V_SUB_RE.test(p));
+  const others = paths.filter((p) => !V_SUB_RE.test(p));
+  if (subs.length) {
+    const r = await vaultApi.inspectSubtitles(subs).catch(() => null);
+    if (vs.modal !== m) return;
+    const files = (r && r.ok && r.files) || [];
+    const target = Number.isInteger(row) && row >= 0 ? m.prep.files[row] : null;
+    if (target && !target.error) {
+      const n = vImpAddSubs(m, row, files);
+      showToast(n ? `Đã gắn ${n} phụ đề cho ${target.name}.` : "Video này đã có các phụ đề đó.");
+    } else {
+      vImpPlaceSubs(m, files);
+    }
+    if (r && r.skipped) showToast(`Bỏ qua ${r.skipped} file phụ đề không đọc được hoặc lớn hơn 20 MB.`);
+    render();
+  }
+  if (!others.length) return;
+  m.merging = true;
+  render();
+  const r = await vaultApi.prepareImport(others).catch((error) => ({ ok: false, error: { message: error.message } }));
+  if (vs.modal !== m) return;
+  m.merging = false;
+  if (!r.ok) {
+    showToast(vError(r, "Không đọc được các file vừa thả."));
+    return render();
+  }
+  const seen = new Set(m.prep.files.map((f) => f.path.toLowerCase()));
+  const fresh = r.files.filter((f) => !seen.has(f.path.toLowerCase()));
+  const base = m.prep.files.length;
+  fresh.forEach((f, k) => {
+    f.i = base + k;
+    m.prep.files.push(f);
+    if (f.duplicateOf) m.exclude.push(base + k);
+  });
+  m.prep.skipped = (m.prep.skipped || 0) + (r.skipped || 0);
+  m.prep.truncated = Boolean(m.prep.truncated || r.truncated);
+  // Subtitles still waiting may match the new videos now.
+  const waiting = [...(m.prep.unmatched || []), ...(r.unmatched || [])];
+  m.prep.unmatched = [];
+  vImpPlaceSubs(m, waiting);
+  showToast(fresh.length ? `Đã thêm ${fresh.length} video vào danh sách.` : "Các video vừa thả đã có trong danh sách.");
   render();
 }
 
@@ -1636,6 +1971,35 @@ async function handleVaultAction(action, el) {
       return saveVaultCover();
     case "cover-now":
       return setVaultCoverFromPlayer();
+    case "subs":
+      return openVaultSubs(id);
+    case "subs-add": {
+      if (!m || m.type !== "subs" || m.busy) return undefined;
+      const r = await vaultApi.pickSubtitles();
+      if (vs.modal !== m || !r || !r.ok || r.canceled) return undefined;
+      if (r.skipped) showToast(`Bỏ qua ${r.skipped} file không phải phụ đề hoặc lớn hơn 20 MB.`);
+      return addVaultItemSubs(m.id, (r.files || []).map((f) => f.path));
+    }
+    case "subs-first": {
+      const item = m && m.type === "subs" ? findVaultItem(m.id) : null;
+      const k = Number(value);
+      if (!item || m.busy) return undefined;
+      const keep = [k, ...(item.subtitles || []).map((_s, i) => i).filter((i) => i !== k)];
+      return changeVaultItemSubs(m.id, keep, [], "Đã đổi phụ đề mặc định.");
+    }
+    case "subs-remove": {
+      const item = m && m.type === "subs" ? findVaultItem(m.id) : null;
+      const k = Number(value);
+      if (!item || m.busy) return undefined;
+      // Deleting from the Kho is for good: the first click asks, the second one deletes.
+      if (m.confirm !== k) {
+        m.confirm = k;
+        return render();
+      }
+      m.confirm = -1;
+      const keep = (item.subtitles || []).map((_s, i) => i).filter((i) => i !== k);
+      return changeVaultItemSubs(m.id, keep, [], "Đã xoá phụ đề.");
+    }
     case "drive-open":
       return openVaultDrivePanel();
     case "drive-pick": {
@@ -1717,6 +2081,17 @@ async function handleVaultAction(action, el) {
       return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
     case "import-all":
       if (m && m.type === "import" && m.prep) m.exclude = m.exclude.length ? [] : m.prep.files.map((f, i) => i);
+      return render();
+    case "import-sub-add":
+      return pickVaultImportSubs(Number(value));
+    case "import-sub-remove": {
+      const [i, k] = value.split(":").map(Number);
+      const f = m && m.type === "import" && m.prep ? m.prep.files[i] : null;
+      if (f && f.subtitles) f.subtitles = f.subtitles.filter((_x, n) => n !== k);
+      return render();
+    }
+    case "import-unmatched-remove":
+      if (m && m.type === "import" && m.prep) m.prep.unmatched = (m.prep.unmatched || []).filter((_u, n) => n !== Number(value));
       return render();
     case "import-fix-drive":
       // Every chosen video bound for the short drive goes to the drive with room instead.
@@ -2198,6 +2573,7 @@ if (vaultApi) {
     stopVaultPreview();
   });
   document.addEventListener("dragover", (event) => {
+    if (vaultDragOverTarget(event)) return;
     if (state.screen !== "vault") return;
     if (vaultDragHas(event, V_DRAG_TYPE)) {
       const section = vaultDropSection(event);
@@ -2247,12 +2623,181 @@ if (vaultApi) {
       }
       return;
     }
+    clearVaultDropMarks();
+    if (vaultTakeDrop(event)) {
+      event.preventDefault();
+      event.visublyHandled = true; // app.js only clears its overlay
+      return;
+    }
     if (section && vaultDragHas(event, "Files")) vs.dropInto = section.dataset.vaultDrop;
   }, true);
   document.addEventListener("dragend", () => {
     vaultDragIds = null;
     setVaultDropTarget(null);
+    clearVaultDropMarks();
   });
+}
+
+// ---- drops the vault takes itself: a dialog that takes files / pictures, a subtitle or picture on a card --------
+
+/** Paths of dropped files (read during the drop event: the DataTransfer is emptied afterwards). */
+function vDropPaths(dt) {
+  if (!dt || !Array.from(dt.types || []).includes("Files")) return [];
+  return Array.from(dt.files || [])
+    .map((file) => (typeof desktop.getPathForFile === "function" ? desktop.getPathForFile(file) : file.path) || "")
+    .filter(Boolean);
+}
+
+/** Pictures dragged from a web page (Chrome, Edge, Firefox): the <img> address first (the picture itself), then the
+ *  dragged link and plain text. Only http(s) and data:image addresses; the HTML is parsed inert (nothing loads). */
+function vaultDropImageSources(dt) {
+  if (!dt) return [];
+  const types = Array.from(dt.types || []);
+  if (types.includes(V_DRAG_TYPE)) return [];
+  const out = [];
+  if (types.includes("text/html")) {
+    try {
+      const doc = new DOMParser().parseFromString(dt.getData("text/html") || "", "text/html");
+      for (const img of doc.querySelectorAll("img")) {
+        // srcset: the widest picture offered
+        const set = String(img.getAttribute("srcset") || "").split(",").map((part) => part.trim().split(/\s+/)).filter((x) => x[0]);
+        set.sort((a, b) => (parseFloat(b[1]) || 0) - (parseFloat(a[1]) || 0));
+        if (set[0]) out.push(set[0][0]);
+        if (img.getAttribute("src")) out.push(img.getAttribute("src"));
+      }
+    } catch {}
+  }
+  if (types.includes("text/uri-list")) out.push(...String(dt.getData("text/uri-list") || "").split(/\r?\n/).filter((l) => l && !l.startsWith("#")));
+  if (types.includes("text/plain")) {
+    const text = String(dt.getData("text/plain") || "").trim();
+    if (/^https?:\/\/\S+$/i.test(text)) out.push(text);
+  }
+  const seen = new Set();
+  return out.map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s) || /^data:image\/(?!svg)/i.test(s)).filter((s) => !seen.has(s) && seen.add(s)).slice(0, 4);
+}
+
+function vDataUrlBytes(url) {
+  const m = /^data:image\/[a-z0-9.+-]+(;[^,]*)?,(.*)$/is.exec(url);
+  if (!m) return null;
+  try {
+    if (/;base64/i.test(m[1] || "")) {
+      const bin = atob(m[2]);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+    return new TextEncoder().encode(decodeURIComponent(m[2]));
+  } catch {
+    return null;
+  }
+}
+
+/** True when the drop is the vault's own: called in the capture phase, before app.js. */
+function vaultTakeDrop(event) {
+  const dt = event.dataTransfer;
+  if (!dt || !vaultApi) return false;
+  const m = vs.modal;
+  const paths = vDropPaths(dt);
+  const web = vaultDropImageSources(dt);
+  if (m && (m.type === "cover" || m.type === "folder-edit")) {
+    if (!paths.length && !web.length) return false;
+    dropVaultCoverImage({ paths, web }).catch((error) => showToast(error.message || String(error)));
+    return true;
+  }
+  if (m && m.type === "subs") {
+    if (!paths.length) return false;
+    const subs = paths.filter((p) => V_SUB_RE.test(p));
+    if (subs.length) addVaultItemSubs(m.id, subs);
+    else showToast("Chỉ nhận file phụ đề SRT, VTT, ASS hoặc SSA.");
+    return true;
+  }
+  if (m && m.type === "import") {
+    if (!paths.length) return false;
+    if (!m.prep || m.busy || m.merging) {
+      showToast("Đang đọc các file trước, hãy thả lại sau giây lát.");
+      return true;
+    }
+    const rowEl = event.target && event.target.closest ? event.target.closest("[data-vault-imp-row]") : null;
+    addToVaultImport(paths, rowEl ? Number(rowEl.dataset.vaultImpRow) : -1).catch((error) => showToast(error.message || String(error)));
+    return true;
+  }
+  if (m || state.screen !== "vault" || !vaultReady()) return false;
+  const card = event.target && event.target.closest ? event.target.closest("[data-vault-drag]") : null;
+  if (!card) return false;
+  const id = card.dataset.vaultDrag;
+  if (paths.length && paths.every((p) => V_SUB_RE.test(p))) {
+    addVaultItemSubs(id, paths);
+    return true;
+  }
+  if ((paths.length === 1 && V_IMAGE_RE.test(paths[0])) || (!paths.length && web.length)) {
+    openVaultCover(id);
+    dropVaultCoverImage({ paths, web }).catch((error) => showToast(error.message || String(error)));
+    return true;
+  }
+  return false;
+}
+
+let vaultDropMarkTimer = null;
+
+/** Lights the element that will take the drop; a still mouse gets dragover only every ~350 ms, so it clears itself. */
+function markVaultDrop(el, cls) {
+  document.querySelectorAll(".is-drop-over, .is-sub-target, .is-drop-card").forEach((x) => { if (x !== el) x.classList.remove("is-drop-over", "is-sub-target", "is-drop-card"); });
+  clearTimeout(vaultDropMarkTimer);
+  if (!el) return;
+  el.classList.add(cls);
+  vaultDropMarkTimer = setTimeout(() => markVaultDrop(null), 900);
+}
+
+function clearVaultDropMarks() {
+  markVaultDrop(null);
+}
+
+/** dragover on a target of vaultTakeDrop: accepts the drag (web pictures too, which app.js does not) and lights
+ *  the target. True = handled here. */
+function vaultDragOverTarget(event) {
+  if (!vaultApi || vaultDragHas(event, V_DRAG_TYPE)) return false;
+  const files = vaultDragHas(event, "Files");
+  const webish = vaultDragHas(event, "text/uri-list") || vaultDragHas(event, "text/html");
+  const m = vs.modal;
+  const accept = () => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+  const say = (text) => {
+    const el = document.querySelector("[data-drop-text]");
+    if (el) el.textContent = text;
+  };
+  if (m && (m.type === "cover" || m.type === "folder-edit" || m.type === "subs")) {
+    if (!files && !(webish && m.type !== "subs")) return true;
+    accept();
+    markVaultDrop(document.querySelector(".vault-takes-drop"), "is-drop-over");
+    return true;
+  }
+  if (m && m.type === "import") {
+    if (!files) return true;
+    const row = event.target && event.target.closest ? event.target.closest("[data-vault-imp-row]") : null;
+    markVaultDrop(row, "is-sub-target");
+    say(row ? `Thả phụ đề để gắn cho “${row.querySelector("strong")?.textContent || "video này"}”` : "Thả để thêm vào danh sách · thả phụ đề lên một dòng video để gắn cho video đó");
+    return true; // app.js accepts Files drags
+  }
+  if (m || state.screen !== "vault" || !vaultReady()) return false;
+  const card = event.target && event.target.closest ? event.target.closest("[data-vault-drag]") : null;
+  if (!card) {
+    markVaultDrop(null);
+    return false;
+  }
+  const item = findVaultItem(card.dataset.vaultDrag);
+  const kinds = Array.from(event.dataTransfer.items || []).map((x) => String(x.type || ""));
+  const images = files && kinds.length === 1 && kinds[0].startsWith("image/");
+  const videos = kinds.some((k) => k.startsWith("video/"));
+  if (!files && !webish) return false;
+  if (videos) return false; // videos dropped on a card go into its folder (vaultOnDrop)
+  accept();
+  markVaultDrop(card, "is-drop-card");
+  say(images || !files
+    ? `Thả ảnh để làm ảnh bìa cho “${item ? item.title : "video này"}”`
+    : `Thả phụ đề để gắn cho “${item ? item.title : "video này"}”`);
+  return true;
 }
 
 if (vaultApi) {
@@ -2293,6 +2838,10 @@ if (vaultApi) {
       render();
       return;
     }
+    if (t.matches("[data-vault-player-sub]") && state.player.vault) {
+      loadVaultPlayerSubtitle(state.player.vault.id, Number(t.value));
+      return undefined;
+    }
     if (t.matches("[data-vault-select]")) {
       const id = t.dataset.vaultSelect;
       vs.selected = t.checked ? [...new Set([...vs.selected, id])] : vs.selected.filter((x) => x !== id);
@@ -2309,6 +2858,15 @@ if (vaultApi) {
     }
     if (t.matches("[data-vault-rowdrive]") && m && m.type === "import" && m.prep) {
       vImpSetRowDrive(m, Number(t.dataset.vaultRowdrive), t.value);
+      return render();
+    }
+    if (t.matches("[data-vault-subfor]") && m && m.type === "import" && m.prep) {
+      const sub = (m.prep.unmatched || [])[Number(t.dataset.vaultSubfor)];
+      const row = Number(t.value);
+      if (sub && t.value !== "" && m.prep.files[row]) {
+        vImpAddSubs(m, row, [sub]);
+        showToast(`Đã gắn ${sub.name} cho ${m.prep.files[row].name}.`);
+      }
       return render();
     }
     if (t.matches("[data-vault-include]") && m && m.type === "import") {
@@ -2941,7 +3499,7 @@ function renderVaultSelectionBar() {
   const sel = vs.selected.length;
   if (!sel) return "";
   return `
-      <div class="vault-toolbar vault-selbar" role="toolbar" aria-label="Thao tác với ${sel} video đã chọn">
+      <div class="vault-toolbar vault-selbar" role="toolbar" aria-label="Thao tác với ${sel} video đã chọn" data-steady="vault-selbar">
         <span class="vault-selected">Đã chọn ${sel}${vMoveOk() ? (() => { const its = vs.selected.map(findVaultItem).filter(Boolean); const at = vLetters(its.map((i) => i.memberId)); return ` video · ${vBytes(its.reduce((a, i) => a + (i.size || 0), 0))}${at ? ` · ổ ${at}` : ""}`; })() : ""}</span>
         <button type="button" class="btn small" data-vault="move-selected">${icon("folderMove", { size: 15 })}<span>Chuyển thư mục</span></button>
         ${vMoveOk() ? `<button type="button" class="btn small primary" data-vault="mvd-selected">${icon("drive", { size: 15 })}<span>Chuyển sang ổ khác</span></button>` : ""}
@@ -3042,7 +3600,13 @@ function vaultNewFolderButton() {
 /** Re-renders only the list (menus, folders opening): the toolbar and the search box keep their state. */
 function patchVaultItems() {
   const box = document.querySelector("[data-vault-items]");
-  if (box) box.innerHTML = renderVaultItemsList();
+  if (!box) return;
+  const steady = steadyKeys(box);
+  // Keyboard focus in the list (an open ⋯ menu) comes back to the same control, as after a full render().
+  const focus = box.contains(document.activeElement) ? captureFocus() : null;
+  box.innerHTML = renderVaultItemsList();
+  markSteady(box, steady);
+  if (focus) restoreFocus(focus);
 }
 
 function focusVaultMenuButton(key) {
@@ -3056,7 +3620,7 @@ function renderVaultMenu(key, label, entries, { id = "", value = "" } = {}) {
   return `
     <div class="vault-menu-wrap">
       <button type="button" class="btn icon ghost small vault-menu-btn" data-vault="menu" data-menu="${escapeAttr(key)}" aria-haspopup="menu" aria-expanded="${open}" aria-label="${escapeAttr(label)}" title="Thao tác">${icon("more", { size: 18 })}</button>
-      ${open ? `<div class="vault-menu" role="menu" aria-label="${escapeAttr(label)}">${entries.map((e) => (e
+      ${open ? `<div class="vault-menu" role="menu" aria-label="${escapeAttr(label)}" data-steady="menu:${escapeAttr(key)}">${entries.map((e) => (e
         ? `<button type="button" class="vault-menu-item ${e[3] ? "is-danger" : ""}" role="menuitem" tabindex="-1" data-vault="${e[0]}" ${target}>${icon(e[1], { size: 16 })}<span>${e[2]}</span></button>`
         : `<div class="vault-menu-sep" role="separator"></div>`)).join("")}</div>` : ""}
     </div>`;
@@ -3253,6 +3817,7 @@ function renderVaultCard(item, { showGroup = false } = {}) {
           ${renderVaultMenu(`item:${item.id}`, `Thao tác với ${item.title}`, [
             ["rename", "edit", "Đổi tên"],
             ["cover", "image", "Đổi ảnh bìa"],
+            ["subs", "captions", (item.subtitles || []).length ? `Phụ đề (${item.subtitles.length})…` : "Thêm phụ đề…"],
             ["move", "folderMove", "Chuyển sang thư mục khác"],
             ...(vMoveOk() ? [["mvd-item", "drive", "Chuyển sang ổ khác…"]] : []),
             ["export", "out", "Lấy ra khỏi Kho"],
@@ -3741,7 +4306,7 @@ function renderVaultHealthBanners() {
       const eta = vaultJobEtaText(moving);
       return `
         <section class="vault-health is-moving" role="status" aria-label="Đang chuyển video khỏi ổ ${escapeAttr(letter)}">
-          <div class="vault-health-head"><span class="vault-mv-spin" aria-hidden="true"></span><strong>Đang chuyển ${moving.count} video từ ổ ${escapeHtml(letter)} sang ổ ${escapeHtml(to)}</strong></div>
+          <div class="vault-health-head">${vSpin()}<strong>Đang chuyển ${moving.count} video từ ổ ${escapeHtml(letter)} sang ổ ${escapeHtml(to)}</strong></div>
           <span class="vault-health-text">${Math.floor(moving.percent || 0)} %${eta ? ` · ${escapeHtml(eta)}` : ""} · chép → kiểm → mới xoá trên ${escapeHtml(letter)}</span>
           <span class="up-bar"><span data-mv-gbar="${escapeAttr(moving.id)}" style="width:${Math.min(100, moving.percent || 0).toFixed(1)}%"></span></span>
           <div class="vault-health-actions"><button type="button" class="btn small" data-screen="vault-jobs">Xem trong Tiến trình</button></div>
@@ -4356,9 +4921,25 @@ function renderVaultMovePill(name) {
   const mv = vMoveForGroup(name);
   if (!mv) return "";
   const to = vMoveTo(mv.job);
-  if (mv.active) return `<button type="button" class="vault-mv-pill" data-vault="mvd-open" data-id="${escapeAttr(mv.job.id)}" title="Mở lại hộp Chuyển sang ổ khác"><span class="vault-mv-spin" aria-hidden="true"></span>Đang chuyển sang ${escapeHtml(to)} · ${mv.done}/${mv.total}</button>`;
+  if (mv.active) return `<button type="button" class="vault-mv-pill" data-vault="mvd-open" data-id="${escapeAttr(mv.job.id)}" title="Mở lại hộp Chuyển sang ổ khác">${vSpin()}Đang chuyển sang ${escapeHtml(to)} · ${mv.done}/${mv.total}</button>`;
   if (mv.failed) return `<span class="vault-mv-pill is-warn">Đã chuyển ${mv.done}/${mv.total} · ${mv.failed} video vẫn ở ổ ${escapeHtml(vMoveFromLetters(mv.job))}</span>`;
   return `<span class="vault-mv-pill is-ok">Đã chuyển sang ${escapeHtml(to)}</span>`;
+}
+
+/** A move spinner. Each item step of a move redraws the screen; syncVaultSpinners() then sets the phase of the fresh
+ *  ones from the clock, so they keep turning smoothly instead of jumping back to the top. */
+function vSpin() {
+  return `<span class="vault-mv-spin" aria-hidden="true"></span>`;
+}
+
+function syncVaultSpinners() {
+  const fresh = document.querySelectorAll(".vault-mv-spin:not([data-spin])");
+  if (!fresh.length) return;
+  const delay = `-${Math.round(performance.now() % V_SPIN_MS)}ms`;
+  fresh.forEach((el) => {
+    el.dataset.spin = "1";
+    el.style.animationDelay = delay;
+  });
 }
 
 function renderVaultMoveBar(name) {
@@ -4370,7 +4951,7 @@ function renderVaultMoveBar(name) {
 function renderVaultMoveBadge(item) {
   const mv = vMoveStateOf(item.id);
   if (!mv) return "";
-  if (["copy", "verify", "delete"].includes(mv.it.st)) return `<span class="vault-badge is-moving"><span class="vault-mv-spin" aria-hidden="true"></span>Đang chuyển</span>`;
+  if (["copy", "verify", "delete"].includes(mv.it.st)) return `<span class="vault-badge is-moving">${vSpin()}Đang chuyển</span>`;
   if (mv.it.st === "error") return `<span class="vault-badge is-warn-badge">Đọc lỗi · vẫn ở ${escapeHtml(vItFrom(mv.it) || "ổ cũ")}</span>`;
   return "";
 }
@@ -4461,7 +5042,7 @@ function renderVaultMoveRun(j) {
   const toLetter = vMoveTo(j);
   const list = (j.items || []).map((it) => {
     const ico = it.st === "done" ? icon("check", { size: 15, stroke: 2.8 }) : it.st === "error" ? icon("warn", { size: 15 })
-      : ["copy", "verify", "delete"].includes(it.st) ? `<span class="vault-mv-spin" aria-hidden="true"></span>` : `<span class="vault-mv-dot" aria-hidden="true"></span>`;
+      : ["copy", "verify", "delete"].includes(it.st) ? `${vSpin()}` : `<span class="vault-mv-dot" aria-hidden="true"></span>`;
     return `<li class="vault-mv-it is-${it.st}"><span class="vault-mv-ico">${ico}</span><span class="vault-mv-name" title="${escapeAttr(it.title)}">${escapeHtml(it.title)}</span><span class="vault-mv-st up-small" data-mv-it="${escapeAttr(it.id)}">${escapeHtml(vMoveItemText(j, it))}</span></li>`;
   }).join("");
   return vDialog(`
@@ -4654,7 +5235,7 @@ function vaultMoveToast(kind, title, text, actions = []) {
     el.setAttribute("aria-live", "polite");
     document.body.appendChild(el);
   }
-  const ico = kind === "run" ? `<span class="vault-mv-spin" aria-hidden="true"></span>` : icon(kind === "ok" ? "check" : "warn", { size: 18, stroke: 2.4 });
+  const ico = kind === "run" ? `${vSpin()}` : icon(kind === "ok" ? "check" : "warn", { size: 18, stroke: 2.4 });
   const buttons = actions.map((a) => `<button type="button" class="btn small ${a.primary ? "primary" : ""}" data-vault="${a.action}" ${a.id ? `data-id="${escapeAttr(a.id)}"` : ""} ${a.value != null ? `data-value="${escapeAttr(a.value)}"` : ""}>${escapeHtml(a.label)}</button>`).join("");
   el.innerHTML = `
     <span class="vault-mv-toast-icon is-${kind}">${ico}</span>
@@ -5523,6 +6104,7 @@ function renderVaultModals() {
     case "add-to": return renderVaultAddToDialog(m);
     case "folder-edit": return renderVaultFolderEditDialog(m);
     case "cover": return renderVaultCoverDialog(m);
+    case "subs": return renderVaultSubsDialog(m);
     case "run-now": return renderVaultRunNowDialog(m);
     case "delete": return renderVaultDeleteDialog(m);
     case "export": return renderVaultExportDialog(m);
@@ -5796,19 +6378,25 @@ function renderVaultImportDialog(m) {
     const rDrive = drives && !f.error ? vImpDriveOf(m, f) : "";
     const diff = Boolean(rDrive && rDrive !== gDrive);
     const info = [vBytes(f.size), f.duration ? formatClock(f.duration) : "", vRes(f), vCodec({ format: "keep", videoCodec: f.videoCodec }), f.hdr ? "HDR" : ""].filter(Boolean).join(" · ");
+    // Subtitles going in with the video: one chip each (× takes it off), "+ Phụ đề" picks more; a subtitle file
+    // dropped on the row lands here too.
+    const subs = (f.subtitles || []).map((x, k) => `<span class="vault-tag vault-imp-sub" title="${escapeAttr(x.path)}">${icon("captions", { size: 13 })}<span class="vault-imp-subname">${escapeHtml(x.name)}</span><button type="button" class="vault-imp-subx" data-vault="import-sub-remove" data-value="${i}:${k}" aria-label="Bỏ phụ đề ${escapeAttr(x.name)}" title="Bỏ phụ đề này">${icon("x", { size: 12, stroke: 2.4 })}</button></span>`).join("");
+    const subAdd = !f.error && (f.subtitles || []).length < V_MAX_SUBS
+      ? `<button type="button" class="vault-imp-subadd" data-vault="import-sub-add" data-value="${i}" title="Chọn file phụ đề (SRT, VTT, ASS) cho video này, hoặc kéo thả file vào dòng này">${icon("plus", { size: 12, stroke: 2.4 })}Phụ đề</button>`
+      : "";
     const tags = [
-      f.subtitles && f.subtitles.length ? `<span class="vault-tag">${f.subtitles.length > 1 ? `${f.subtitles.length} phụ đề` : `phụ đề ${escapeHtml((String(f.subtitles[0].name || "").match(/\.[^.]+$/) || [""])[0].toLowerCase())}`}</span>` : "",
+      subs,
       f.embeddedSubtitles ? `<span class="vault-tag">phụ đề trong file</span>` : "",
       f.duplicateOf ? `<span class="vault-tag is-warn" title="${escapeAttr(f.duplicateOf)}">Đã có trong Kho</span>` : "",
       f.error ? `<span class="vault-tag is-danger">${escapeHtml(f.error.message)}</span>` : ""
     ].join("");
     return `
-      <label class="vault-import-row ${f.error ? "is-error" : ""} ${checked ? "" : "is-off"}">
+      <label class="vault-import-row ${f.error ? "is-error" : ""} ${checked ? "" : "is-off"}" ${f.error ? "" : `data-vault-imp-row="${i}"`}>
         <input type="checkbox" data-vault-include="${i}" ${checked ? "checked" : ""} ${f.error ? "disabled" : ""} aria-label="${escapeAttr(f.name)}">
         <span class="vault-import-text">
           <strong title="${escapeAttr(f.path)}">${escapeHtml(f.name)}</strong>
           <span class="muted up-small">${escapeHtml(info)}</span>
-          ${tags ? `<span class="vault-imp-tags">${tags}</span>` : ""}
+          ${tags || subAdd ? `<span class="vault-imp-tags">${tags}${subAdd}</span>` : ""}
         </span>
         ${rDrive ? `<select class="input vault-imp-drv is-row ${diff ? "is-diff" : "is-quiet"}" data-vault-rowdrive="${i}" aria-label="Ổ lưu ${escapeAttr(f.name)}">${vImpDriveOptions(m, rDrive)}</select>` : ""}
       </label>`;
@@ -5850,7 +6438,6 @@ function renderVaultImportDialog(m) {
 
   const notes = [
     p.skipped ? `Bỏ qua ${p.skipped} file không phải video.` : "",
-    p.unmatchedSubtitles ? `${p.unmatchedSubtitles} file phụ đề không khớp video nào nên không được chuyển.` : "",
     p.truncated ? "Chỉ lấy 500 video đầu tiên." : ""
   ].filter(Boolean);
   const folderCount = sources.filter((s) => s.folder).length;
@@ -5873,6 +6460,8 @@ function renderVaultImportDialog(m) {
           <button type="button" class="btn small ghost" data-vault="import-all">${m.exclude.length ? "Chọn tất cả" : "Bỏ chọn tất cả"}</button>
         </div>
         <div class="vault-imp-list">${groups || `<div class="vault-imp-empty muted">Không có video nào khớp bộ lọc.</div>`}</div>
+        ${renderVaultImportUnmatched(m)}
+        ${m.merging ? `<div class="muted up-small">Đang đọc các file vừa thả…</div>` : ""}
         ${notes.length ? `<div class="muted up-small">${notes.map(escapeHtml).join(" ")}</div>` : ""}
       </div>
       <div class="vault-imp-right">
@@ -6347,7 +6936,7 @@ function renderVaultFolderEditDialog(m) {
     </div>
     <label class="vault-field"><span>Tên thư mục</span><input class="input" id="vaultFolderName" data-vault-field="name" value="${escapeAttr(m.name)}" maxlength="200" autocomplete="off" ${dis}></label>
     <label class="vault-field"><span class="vault-field-row"><span>Mô tả</span><span data-vfe-count>${String(m.desc || "").length}/120</span></span><textarea class="input vault-fe-desc" id="vaultFolderDesc" data-vault-field="desc" rows="2" maxlength="120" ${dis}>${escapeHtml(m.desc || "")}</textarea></label>
-    <div class="vault-field">
+    <div class="vault-field vault-takes-drop">
       <span id="vaultFeCoverLabel">Ảnh bìa thư mục</span>
       <div class="segmented is-wide" role="group" aria-labelledby="vaultFeCoverLabel">${modes.map(([k, label]) => vSeg("folder-edit-mode", k, label, m.mode === k, m.busy || (k === "item" && !tiles.length))).join("")}</div>
       ${m.mode === "auto" ? `<span class="muted up-small">Ghép ảnh bìa của 4 video đầu thư mục, tự đổi khi thêm video.</span>` : ""}
@@ -6355,7 +6944,7 @@ function renderVaultFolderEditDialog(m) {
       ${m.mode === "image" ? `<div class="vault-fe-file">
         <button type="button" class="btn small" data-vault="folder-edit-file" ${dis}>${icon("image", { size: 15 })}<span>Chọn ảnh từ máy</span></button>
         <button type="button" class="btn small" data-vault="folder-edit-paste" ${dis}><span>Dán ảnh · Ctrl+V</span></button>
-        <span class="muted up-small">${m.image ? "Đã có ảnh. " : ""}JPG, PNG, WebP${vs.st && vs.st.hasLock ? " · được mã hoá như video" : ""}.</span>
+        <span class="muted up-small">${m.fetching ? "Đang tải ảnh về… " : m.image ? "Đã có ảnh. " : ""}JPG, PNG, WebP; hoặc kéo thả ảnh từ máy, Google hay trang web khác vào đây${vs.st && vs.st.hasLock ? " · được mã hoá như video" : ""}.</span>
       </div>` : ""}
     </div>
     ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
@@ -6381,13 +6970,7 @@ async function addVaultFolderImage(kind) {
     m.error = "Bộ nhớ tạm không có ảnh. Hãy sao chép một ảnh rồi bấm Dán ảnh.";
     return render();
   }
-  try {
-    const shot = await vaultImageJpeg(r.bytes);
-    m.image = shot.url;
-    m.jpeg = shot.jpeg;
-  } catch {
-    m.error = "Không đọc được ảnh này. Hãy thử ảnh JPG hoặc PNG khác.";
-  }
+  await useVaultCoverBytes(m, r.bytes, "");
   if (vs.modal === m) render();
   return undefined;
 }

@@ -61,6 +61,7 @@ const checks = [
   ["vault folder always hidden", (vaultIpc.includes("hideVaultFolder(opened.dir") || vaultIpc.includes("for (const entry of opened.present()) hideVaultFolder(entry.dir")) && fs.existsSync(path.join(root, "src/main/vault-hide.js"))],
   ["vault hover preview + cover picture", vaultJs.includes("function startVaultPreview(") && vaultJs.includes("function renderVaultCoverDialog(") && preload.includes("vault:setCover") && vaultIpc.includes("corsEnabled: true") && /img-src[^;]*blob:/.test(html)],
   ["vault queue: push to top / run now", preload.includes("vault:prioritizeJob") && vaultIpc.includes("jobs.prioritize(") && vaultJs.includes('data-vault="job-top"') && vaultJs.includes('data-vault="job-now"')],
+  ["vault subtitles + cover drops (1.7.1)", preload.includes("vault:setSubtitles") && vaultIpc.includes("vault:fetchCoverImage") && fs.existsSync(path.join(root, "src/main/cover-fetch.js")) && vaultJs.includes("function vaultTakeDrop(") && js.includes("function replaceAroundOverlays(")],
   ["renderer functions declared once", rendererScripts.length >= 3 && twice.length === 0],
   ["no demo leftovers", !/flaggedSegments|sampleCurl|renderApprove|startDownloadSimulation|visubly-app-logo-concept/.test(js)]
 ];

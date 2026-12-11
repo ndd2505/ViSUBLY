@@ -9,10 +9,13 @@
   HTTP Range, when the server supports it.
 
 Failures are retried with fewer connections (servers that limit connections answer 429/403),
-then one by one.
+then one by one. Pieces the server answers 404/410 for on every try are gone from the server
+(deleted from the CDN): download_all gets everything else and then raises MissingPieces, so the
+caller decides whether the video can do without them.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -30,10 +33,21 @@ SPEED_TIME = 20  # ... for this long = stalled transfer, curl gives up on it
 THROTTLE_CODES = ("429", "403", "503")
 THROTTLE_ABORT = 3  # that many throttled answers in one pass -> retry with fewer connections
 IDLE_ABORT = 45  # seconds with no new bytes and no finished transfer -> stop curl (never hang)
+MISSING_CODES = ("404", "410")  # the server no longer has the file
 
 
 class FastPathUnsupported(Exception):
     """The playlist needs something the local path can't do (live, SAMPLE-AES/DRM keys...)."""
+
+
+class MissingPieces(Exception):
+    """Every other piece is on disk, but the server answered 404/410 for these on every try (curl
+    passes and fetch_one): they were deleted from the server, it is not a network hiccup."""
+
+    def __init__(self, missing: list[int], total: int) -> None:
+        super().__init__(f"the server no longer has {len(missing)} of {total} parts (HTTP 404)")
+        self.missing = sorted(missing)
+        self.total = total
 
 
 def find_curl() -> str | None:
@@ -64,11 +78,13 @@ def curl_parallel(
     on_progress: Callable[[int, int, float], None] | None = None,
     work_dir: Path,
     on_ok: Callable[[int], None] | None = None,
+    codes: dict[int, str] | None = None,
 ) -> set[int]:
     """Downloads jobs (url, output path, optional byte range "a-b") with one curl --parallel.
 
     Returns the indexes that failed. on_progress(done, total, bytes_per_sec) is called about
-    twice a second while curl runs.
+    twice a second while curl runs. codes, when given, receives the HTTP status curl reported for
+    each failed index ("000" = no answer).
     """
     curl = find_curl()
     if not curl:
@@ -124,6 +140,8 @@ def curl_parallel(
                         on_ok(index)
                 else:
                     failed.add(index)
+                    if codes is not None:
+                        codes[index] = parts[1]
                     if parts[1] in THROTTLE_CODES:
                         throttled[0] += 1
 
@@ -181,9 +199,13 @@ def download_all(
 ) -> None:
     """curl_parallel + back-off: retry failures with half the connections, then a single
     connection, then fetch_one (must raise on HTTP errors) one by one.
-    on_retry(failed_count, total, next_connections) is called before each retry pass.
+    on_retry(failed_count, total, next_connections, gone_count) is called before each retry pass;
+    gone_count = how many of the failures were 404/410 answers.
     ledger (Visubly): a file listing the pieces already complete; a run that was stopped (app closed,
-    drive full, moved to another drive) skips them next time instead of starting over."""
+    drive full, moved to another drive, a failed run kept for Thử lại) skips them next time instead
+    of starting over.
+    Raises MissingPieces when the only pieces left are ones the server answered 404/410 for on every
+    try (fetch_one's exception carries the status as .http_status); everything else is on disk then."""
     total = len(jobs)
     key = lambda i: f"{jobs[i][1].name}|{jobs[i][2] or ''}"
     done_keys: set[str] = set()
@@ -209,29 +231,48 @@ def download_all(
 
     try:
         plan = [workers, max(2, workers // 2), 1]
+        codes: dict[int, str] = {}  # job index -> HTTP status of its last failed curl answer
+        gone = lambda i: codes.get(i) in MISSING_CODES  # noqa: E731
         for attempt, conns in enumerate(plan):
             if attempt and on_retry:
-                on_retry(len(pending), total, conns)
+                on_retry(len(pending), total, conns, sum(1 for i in pending if gone(i)))
             subset = [jobs[i] for i in pending]
 
             def progress(done: int, _total: int, rate: float, base=total - len(pending)) -> None:
                 if on_progress:
                     on_progress(base + done, total, rate)
 
+            pass_codes: dict[int, str] = {}
             failed_local = curl_parallel(subset, header_lines, conns, on_progress=progress, work_dir=work_dir,
-                                         on_ok=(lambda local, order=list(pending): record(order[local])))
+                                         on_ok=(lambda local, order=list(pending): record(order[local])),
+                                         codes=pass_codes)
+            # Only this pass's answer counts: a piece killed before it answered is not "gone".
+            for local in failed_local:
+                codes[pending[local]] = pass_codes.get(local, "")
             pending = [pending[i] for i in sorted(failed_local)]
             if not pending:
                 return
             time.sleep(1.5 * (attempt + 1))
         if fetch_one is None:
+            if all(gone(i) for i in pending):
+                raise MissingPieces(pending, total)
             raise RuntimeError(f"{len(pending)} of {total} downloads failed")
+        missing: list[int] = []
         for count, index in enumerate(pending, start=1):
             url, out, rng = jobs[index]
-            out.write_bytes(fetch_one(url, rng))
+            try:
+                data = fetch_one(url, rng)
+            except Exception as exc:
+                if gone(index) and str(getattr(exc, "http_status", "")) in MISSING_CODES:
+                    missing.append(index)  # 404 for curl and for fetch_one: deleted on the server
+                    continue
+                raise
+            out.write_bytes(data)
             record(index)
             if on_progress:
-                on_progress(total - len(pending) + count, total, 0.0)
+                on_progress(total - len(pending) + count - len(missing), total, 0.0)
+        if missing:
+            raise MissingPieces(missing, total)
     finally:
         if book is not None:
             book.close()
@@ -294,6 +335,45 @@ def localize_playlist(playlist_url: str, playlist_text: str, folder: Path) -> tu
     local = folder / "local.m3u8"
     local.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
     return local, jobs
+
+
+SEGMENT_TAGS = ("#EXTINF", "#EXT-X-BYTERANGE", "#EXT-X-PROGRAM-DATE-TIME")
+
+
+def drop_segments(playlist: Path, names: set[str]) -> list[tuple[float, float]]:
+    """Visubly: removes the media segments stored in the local files `names` from a playlist made by
+    localize_playlist (with their own #EXTINF / #EXT-X-BYTERANGE lines; tags that apply onward such
+    as discontinuities stay). The rest keeps its timestamps, so the video has a gap there.
+    Returns (start, duration) in seconds of each removed segment. A missing key or init map can't
+    be dropped: ValueError."""
+    out: list[str] = []
+    held: list[tuple[str, bool]] = []  # lines before the next URI: (line, belongs to that segment)
+    removed: list[tuple[float, float]] = []
+    position = 0.0
+    for line in playlist.read_text(encoding="utf-8").splitlines():
+        if line.startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY", "#EXT-X-MAP")):
+            match = URI_ATTR.search(line)
+            if match and match.group(1) in names:
+                raise ValueError(f"{match.group(1)} is a key or an init map")
+        if line.startswith("#") or not line:
+            held.append((line, line.startswith(SEGMENT_TAGS)))
+            continue
+        duration = 0.0
+        for tag, _ in held:
+            if tag.startswith("#EXTINF:"):
+                with contextlib.suppress(ValueError):
+                    duration = float(tag[8:].split(",", 1)[0])
+        if line in names:
+            removed.append((position, duration))
+            out.extend(tag for tag, own in held if not own)
+        else:
+            out.extend(tag for tag, _ in held)
+            out.append(line)
+        held = []
+        position += duration
+    out.extend(tag for tag, _ in held)
+    playlist.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return removed
 
 
 # ---------- direct files: multi-range ----------

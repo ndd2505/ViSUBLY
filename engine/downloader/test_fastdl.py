@@ -191,5 +191,149 @@ class Ledger(unittest.TestCase):
     def test_without_ledger_unchanged(self) -> None:
         self.assertIn("ledger", fastdl.download_all.__code__.co_varnames)
 
+
+class GoneOnServer(unittest.TestCase):
+    """Visubly: segments the server deleted (404 on every try) end in MissingPieces once everything
+    else is on disk; a passing 404 or another error does not."""
+
+    def setUp(self) -> None:
+        import http.server
+        import threading
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.hits: dict[str, int] = {}
+        self.gone: set[str] = set()      # always 404
+        self.flaky: set[str] = set()     # 404 on the first request only
+        self.broken: set[str] = set()    # always 500
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                test.hits[self.path] = test.hits.get(self.path, 0) + 1
+                if self.path in test.gone or (self.path in test.flaky and test.hits[self.path] == 1):
+                    code = 404
+                elif self.path in test.broken:
+                    code = 500
+                else:
+                    code = 200
+                body = b'{"code":"NoSuchKey"}' if code != 200 else (self.path * 40).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        # skip the back-off sleeps between passes
+        self.real_sleep = fastdl.time.sleep
+        fastdl.time.sleep = lambda _s: None
+
+    def tearDown(self) -> None:
+        fastdl.time.sleep = self.real_sleep
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def jobs(self, n: int):
+        return [(f"{self.base}/seg{i}.png", self.dir / f"segment_{i:06d}.ts", None) for i in range(n)]
+
+    def fetch_one(self, url: str, _rng):
+        import urllib.error
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            error = RuntimeError(f"download failed: {exc}")
+            error.http_status = exc.code
+            raise error
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_gone_segments_raise_after_the_rest_is_saved(self) -> None:
+        self.gone = {"/seg3.png", "/seg7.png"}
+        ledger = self.dir / "done.list"
+        retries = []
+        jobs = self.jobs(10)
+        with self.assertRaises(fastdl.MissingPieces) as caught:
+            fastdl.download_all(jobs, [], 4, work_dir=self.dir, fetch_one=self.fetch_one, ledger=ledger,
+                                on_retry=lambda failed, total, conns, gone: retries.append((failed, total, conns, gone)))
+        self.assertEqual(caught.exception.missing, [3, 7])
+        self.assertEqual(caught.exception.total, 10)
+        self.assertEqual(retries, [(2, 10, 2, 2), (2, 10, 1, 2)])
+        for i in range(10):
+            self.assertEqual(jobs[i][1].exists(), i not in (3, 7), i)  # curl --fail wrote no error page
+        self.assertEqual(sorted(ledger.read_text(encoding="utf-8").split()),
+                         sorted(f"segment_{i:06d}.ts|" for i in range(10) if i not in (3, 7)))
+        self.assertEqual(self.hits["/seg3.png"], 4)  # 3 curl passes + this test's single fetch_one try
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_passing_404_is_retried_and_saved(self) -> None:
+        self.flaky = {"/seg2.png"}
+        jobs = self.jobs(6)
+        fastdl.download_all(jobs, [], 3, work_dir=self.dir, fetch_one=self.fetch_one)
+        self.assertEqual(jobs[2][1].read_bytes(), ("/seg2.png" * 40).encode())
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_other_errors_still_fail(self) -> None:
+        self.gone = {"/seg1.png"}
+        self.broken = {"/seg4.png"}
+        with self.assertRaises(RuntimeError) as caught:
+            fastdl.download_all(self.jobs(6), [], 3, work_dir=self.dir, fetch_one=self.fetch_one)
+        self.assertNotIsInstance(caught.exception, fastdl.MissingPieces)
+        self.assertIn("500", str(caught.exception))
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_without_fetch_one(self) -> None:
+        self.gone = {"/seg0.png"}
+        with self.assertRaises(fastdl.MissingPieces) as caught:
+            fastdl.download_all(self.jobs(3), [], 2, work_dir=self.dir)
+        self.assertEqual(caught.exception.missing, [0])
+
+
+class DropSegments(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_drops_segments_keeps_onward_tags_and_reports_times(self) -> None:
+        local, jobs = fastdl.localize_playlist(BASE, (
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="k.key",IV=0x01\n'
+            "#EXTINF:10.0,\ns0.ts\n"
+            "#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-12-11T10:00:00Z\n#EXTINF:9.5,\ns1.ts\n"
+            "#EXTINF:10.0,\n#EXT-X-BYTERANGE:100@0\nshared.ts\n"
+            "#EXTINF:10.0,\n#EXT-X-BYTERANGE:100@100\nshared.ts\n"
+            "#EXTINF:8,\ns4.ts\n#EXT-X-ENDLIST\n"
+        ), self.dir)
+        name = {u.rsplit("/", 1)[1].split("?")[0]: p.name for u, p, _ in jobs}
+        gaps = fastdl.drop_segments(local, {name["s1.ts"], name["shared.ts"]})
+        self.assertEqual(gaps, [(10.0, 9.5), (19.5, 10.0), (29.5, 10.0)])
+        lines = local.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([l for l in lines if not l.startswith("#")], [name["s0.ts"], name["s4.ts"]])
+        self.assertEqual(lines.count("#EXTINF:10.0,"), 1)
+        self.assertNotIn("#EXTINF:9.5,", lines)
+        self.assertFalse(any(l.startswith(("#EXT-X-BYTERANGE", "#EXT-X-PROGRAM-DATE-TIME")) for l in lines))
+        self.assertIn("#EXT-X-DISCONTINUITY", lines)  # applies onward: stays
+        self.assertIn("#EXT-X-ENDLIST", lines)
+        self.assertTrue(any(l.startswith("#EXT-X-KEY") for l in lines))
+        # s4 still comes right after its own #EXTINF
+        self.assertEqual(lines[lines.index(name["s4.ts"]) - 1], "#EXTINF:8,")
+
+    def test_missing_key_or_map_cannot_be_dropped(self) -> None:
+        local, jobs = fastdl.localize_playlist(BASE, (
+            '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\na.m4s\n#EXT-X-ENDLIST\n'
+        ), self.dir)
+        with self.assertRaises(ValueError):
+            fastdl.drop_segments(local, {jobs[0][1].name})
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

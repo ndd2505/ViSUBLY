@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime as _dt
+import hashlib
 import io
 import json
 import re
@@ -542,6 +543,9 @@ def run_local_segment_fallback_events(
         workers=workers,
     )
     started = time.time()
+    missing: set[int] = set()
+    gaps: list[tuple[float, float]] = []
+    downloaded = False
     try:
         segment_paths = [temp_dir / f"segment_{index:06d}.ts" for index in range(len(segments))]
         header_lines = list(item["headers"])
@@ -549,18 +553,32 @@ def run_local_segment_fallback_events(
         if fastdl.find_curl():
             # Visubly: one curl --parallel (connections reused) instead of a curl process per segment.
             jobs = [(str(segment["url"]), segment_paths[index], None) for index, segment in enumerate(segments)]
-            fastdl.download_all(
-                jobs, header_lines, workers, work_dir=temp_dir,
-                fetch_one=strict_fetch(header_lines),
-                on_progress=segment_progress(emitter, item, started),
-            on_retry=retry_notice(emitter, item),
-                ledger=temp_dir / LEDGER_NAME,
-            )
-            for path in segment_paths:
+            reuse_work_dir(temp_dir, jobs)
+            try:
+                fastdl.download_all(
+                    jobs, header_lines, workers, work_dir=temp_dir,
+                    fetch_one=strict_fetch(header_lines),
+                    on_progress=segment_progress(emitter, item, started),
+                    on_retry=retry_notice(emitter, item),
+                    ledger=temp_dir / LEDGER_NAME,
+                )
+            except fastdl.MissingPieces as exc:
+                check_missing(exc.missing, exc.total)
+                missing = set(exc.missing)
+            for index, path in enumerate(segment_paths):
+                if index in missing:
+                    continue
                 data = path.read_bytes()
                 unwrapped = core.strip_segment_wrapper(data)
                 if unwrapped != data:
                     path.write_bytes(unwrapped)
+            if missing:
+                starts, position = {}, 0.0
+                for index, segment in enumerate(segments):
+                    starts[index] = position
+                    position += float(segment.get("duration") or 0.0)
+                gaps = [(starts[i], float(segments[i].get("duration") or 0.0)) for i in sorted(missing)]
+                report_missing(emitter, item, gaps, len(segments))
         else:
             def download_segment(index: int, segment: dict[str, Any]) -> int:
                 data = core.fetch_bytes_with_retry(
@@ -589,10 +607,12 @@ def run_local_segment_fallback_events(
                     completed_segments += 1
                     report(completed_segments, len(segments), 0.0)
 
+        downloaded = True
         emitter.emit("phase", phase="combine_segments", status="started", item_id=item["id"])
         with combined_ts.open("wb") as combined:
-            for path in segment_paths:
-                combined.write(path.read_bytes())
+            for index, path in enumerate(segment_paths):
+                if index not in missing:  # a gone segment leaves a gap; the rest keeps its timestamps
+                    combined.write(path.read_bytes())
         emitter.emit("phase", phase="combine_segments", status="completed", item_id=item["id"])
 
         command = [
@@ -604,6 +624,7 @@ def run_local_segment_fallback_events(
             "pipe:1",
             "-nostats",
             "-y" if item["overwrite"] else "-n",
+            *gap_input_options(gaps),
             "-i",
             str(combined_ts),
             "-c",
@@ -623,13 +644,15 @@ def run_local_segment_fallback_events(
         emitter.emit("error", phase="download_segments", item_id=item["id"], message=str(exc))
         return 1
     finally:
-        try:
-            shutil.rmtree(temp_dir)
-        except OSError as exc:
-            emitter.emit("warning", phase="cleanup", item_id=item["id"], message=f"Temporary files kept at {temp_dir}: {exc}")
-        # Visubly copy: drop the shared temp root too once no other download is using it (rmdir only removes empty dirs).
-        with contextlib.suppress(OSError):
-            temp_root.rmdir()
+        # Visubly: a run that failed while downloading keeps its parts, Thử lại continues from them.
+        if downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
+            try:
+                shutil.rmtree(temp_dir)
+            except OSError as exc:
+                emitter.emit("warning", phase="cleanup", item_id=item["id"], message=f"Temporary files kept at {temp_dir}: {exc}")
+            # Visubly copy: drop the shared temp root too once no other download is using it (rmdir only removes empty dirs).
+            with contextlib.suppress(OSError):
+                temp_root.rmdir()
 
 
 LEDGER_NAME = "done.list"
@@ -646,9 +669,113 @@ def item_work_dir(temp_root: Path, prefix: str, item: dict[str, Any]) -> Path:
     return folder
 
 
+def keep_parts_for_retry(temp_dir: Path, emitter: EventEmitter, item: dict[str, Any]) -> bool:
+    """Visubly: after a failed download the parts stay (with their ledger) so Thử lại continues
+    instead of fetching gigabytes again. Without a ledger there is nothing worth keeping."""
+    try:
+        if not (temp_dir / LEDGER_NAME).stat().st_size:
+            return False
+    except OSError:
+        return False
+    emitter.emit("log", phase="cleanup", item_id=item["id"], message="Downloaded parts kept: the next try continues from them.")
+    return True
+
+
+def reuse_work_dir(temp_dir: Path, jobs: list[tuple[str, Path, str | None]], keep: tuple[str, ...] = ()) -> None:
+    """Visubly: parts kept from an earlier run (stopped or failed) are reused only when they come
+    from the same playlist / file; otherwise the folder starts empty (files named in keep, such as
+    the playlist just written, stay). Query strings are left out of the signature: signed CDN links
+    change on every fetch."""
+    signature = hashlib.sha1(
+        "\n".join(f"{urllib.parse.urlsplit(url).path}|{rng or ''}" for url, _, rng in jobs).encode("utf-8")
+    ).hexdigest()
+    marker = temp_dir / "jobs.sig"
+    try:
+        previous = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        previous = None  # new folder, or parts from a version that wrote no signature
+    if previous is not None and previous != signature:
+        for child in temp_dir.iterdir():
+            if child.name in keep:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    child.unlink()
+    marker.write_text(signature, encoding="utf-8")
+
+
+# Visubly: a few segments deleted from the server (404 on every try) don't sink a whole download:
+# the video is saved without them (a gap of their length, timestamps unchanged) and the item says
+# what is missing. More than this share and failing beats a video full of holes.
+MISSING_MAX_SHARE = 0.02
+MISSING_MAX_COUNT = 20
+
+
+class SourceIncomplete(Exception):
+    """Too many segments are gone from the server, or a key / init map is: no usable video."""
+
+
+def check_missing(missing: list[int], total: int) -> None:
+    count = len(missing)
+    if count > MISSING_MAX_COUNT or count > total * MISSING_MAX_SHARE:
+        raise SourceIncomplete(
+            f"Source incomplete: the server no longer has {count} of {total} segments (HTTP 404), "
+            "too many to save the video without them."
+        )
+
+
+def clock(seconds: float) -> str:
+    whole = int(seconds)
+    return f"{whole // 3600}:{whole // 60 % 60:02d}:{whole % 60:02d}"
+
+
+def report_missing(emitter: EventEmitter, item: dict[str, Any], gaps: list[tuple[float, float]], total: int) -> None:
+    """gaps: (start, duration) in seconds of each segment left out."""
+    seconds = sum(duration for _, duration in gaps)
+    starts = [start for start, _ in gaps]
+    emitter.emit(
+        "missing_segments",
+        item_id=item["id"],
+        count=len(gaps),
+        total=total,
+        seconds=round(seconds, 1),
+        at=[round(start, 1) for start in starts[:50]],
+    )
+    where = ", ".join(clock(start) for start in starts[:12]) + (", …" if len(starts) > 12 else "")
+    emitter.emit(
+        "warning",
+        phase="download_segments",
+        item_id=item["id"],
+        message=(
+            f"The server no longer has {len(gaps)}/{total} segments (HTTP 404 on every try); "
+            f"saved without them, {round(seconds)} s missing at {where}."
+        ),
+    )
+
+
+def gap_input_options(gaps: list[tuple[float, float]]) -> list[str]:
+    """ffmpeg input options for a stream with segments left out. ffmpeg treats a timestamp jump over
+    dts_delta_threshold (10 s) in MPEG-TS / HLS as a discontinuity and pulls what follows forward;
+    gaps of ~10 s segments sit right at that line, so some became jump cuts and some still frames.
+    Raising the threshold just above the longest gap keeps the original timeline everywhere
+    (subtitle files made for the full video stay in sync)."""
+    if not gaps:
+        return []
+    longest = run = 0.0
+    end = None
+    for start, duration in sorted(gaps):
+        run = run + duration if end is not None and abs(start - end) < 0.5 else duration
+        end = start + duration
+        longest = max(longest, run)
+    return ["-dts_delta_threshold", str(int(longest) + 10)]
+
+
 def strict_fetch(header_lines: list[str]):
     """Last-resort fetch for the parallel paths: urllib raises on HTTP 4xx/5xx (the curl call in
-    core.fetch_bytes has no --fail and would save an error page as if it were the segment)."""
+    core.fetch_bytes has no --fail and would save an error page as if it were the segment).
+    The error carries .http_status, so fastdl can tell a segment deleted on the server (404/410)."""
 
     def fetch(url: str, rng: str | None) -> bytes:
         lines = list(header_lines) + ([f"Range: bytes={rng}"] if rng else [])
@@ -658,22 +785,41 @@ def strict_fetch(header_lines: list[str]):
                 return core.fetch_bytes_with_urllib(url, lines)
             except Exception as exc:  # reported below
                 last = exc
+                if getattr(exc, "code", None) in (404, 410) and attempt >= 1:
+                    break  # asked twice (after three curl passes): it is gone, a third try won't help
                 time.sleep(1.0 * (attempt + 1))
-        raise RuntimeError(f"download failed: {last}")
+        error = RuntimeError(f"download failed: {last}")
+        error.http_status = getattr(last, "code", None)  # type: ignore[attr-defined]
+        raise error
 
     return fetch
 
 
 def retry_notice(emitter: EventEmitter, item: dict[str, Any]):
-    def notice(failed: int, total: int, connections: int) -> None:
-        emitter.emit(
-            "warning",
-            phase="download_segments",
-            item_id=item["id"],
-            message=f"{failed}/{total} parts failed (server may limit connections); retrying with {connections} connection(s).",
-        )
+    def notice(failed: int, total: int, connections: int, gone: int = 0) -> None:
+        if gone and gone == failed:
+            message = f"{failed}/{total} parts not found on the server (HTTP 404); trying again with {connections} connection(s)."
+        else:
+            message = f"{failed}/{total} parts failed (server may limit connections); retrying with {connections} connection(s)."
+        emitter.emit("warning", phase="download_segments", item_id=item["id"], message=message)
 
     return notice
+
+
+WORK_PREFIXES = ("hls_", "hlsfast_", "mp4fast_")
+
+
+def drop_work_dirs(item: dict[str, Any]) -> None:
+    """Visubly: once the video is saved, parts another path kept (a failed parallel attempt before
+    the ffmpeg fallback succeeded) are not needed any more."""
+    temp_root = Path(str(item["output"])).parent / ".extracting_video_tmp"
+    tag = re.sub(r"[^0-9A-Za-z-]", "", str(item.get("id") or ""))[:64]
+    if not tag:
+        return
+    for prefix in WORK_PREFIXES:
+        shutil.rmtree(temp_root / f"{prefix}{tag}", ignore_errors=True)
+    with contextlib.suppress(OSError):
+        temp_root.rmdir()
 
 
 def segment_progress(emitter: EventEmitter, item: dict[str, Any], started: float, *, by_bytes: bool = False):
@@ -719,31 +865,47 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
     temp_root = output.parent / ".extracting_video_tmp"
     temp_root.mkdir(parents=True, exist_ok=True)
     temp_dir = item_work_dir(temp_root, "hlsfast_", item)
+    downloaded = False
+    gaps: list[tuple[float, float]] = []
     try:
         local, jobs = fastdl.localize_playlist(playlist_url, text, temp_dir)
+        reuse_work_dir(temp_dir, jobs, keep=(local.name,))
         workers = core.normalize_workers(int(item["workers"]))
         emitter.emit("phase", phase="download_segments", status="started", item_id=item["id"], total_segments=len(jobs), workers=workers)
         started = time.time()
-        fastdl.download_all(
-            jobs, header_lines, workers, work_dir=temp_dir,
-            fetch_one=strict_fetch(header_lines),
-            on_progress=segment_progress(emitter, item, started),
-            on_retry=retry_notice(emitter, item),
-            ledger=temp_dir / LEDGER_NAME,
-        )
+        try:
+            fastdl.download_all(
+                jobs, header_lines, workers, work_dir=temp_dir,
+                fetch_one=strict_fetch(header_lines),
+                on_progress=segment_progress(emitter, item, started),
+                on_retry=retry_notice(emitter, item),
+                ledger=temp_dir / LEDGER_NAME,
+            )
+        except fastdl.MissingPieces as exc:
+            check_missing(exc.missing, exc.total)
+            try:
+                gaps = fastdl.drop_segments(local, {jobs[i][1].name for i in exc.missing})
+            except ValueError:
+                raise SourceIncomplete(
+                    "Source incomplete: the server no longer has a key or init map the video needs (HTTP 404)."
+                ) from exc
+            report_missing(emitter, item, gaps, len(jobs))
+        downloaded = True
         emitter.emit("phase", phase="download_segments", status="completed", item_id=item["id"])
         command = [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
             "-y" if item["overwrite"] else "-n",
             "-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL", "-extension_picky", "0",
             "-protocol_whitelist", "file,crypto",
+            *gap_input_options(gaps),
             "-i", str(local), "-c", "copy", "-bsf:a", "aac_adtstoasc", str(output),
         ]
         return run_ffmpeg_with_retry_events(command, duration, emitter, phase="mux_ts_to_mp4", item_id=str(item["id"]))
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            temp_root.rmdir()
+        if downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                temp_root.rmdir()
 
 
 MIN_PARALLEL_FILE = 16 * 1024 * 1024
@@ -765,7 +927,9 @@ def run_direct_parallel_events(item: dict[str, Any], emitter: EventEmitter) -> i
     temp_root = output.parent / ".extracting_video_tmp"
     temp_root.mkdir(parents=True, exist_ok=True)
     temp_dir = item_work_dir(temp_root, "mp4fast_", item)
+    downloaded = False
     try:
+        reuse_work_dir(temp_dir, [(url, output, f"size={size}")])
         parts = min(16, max(2, core.normalize_workers(int(item["workers"]))))
         emitter.emit("phase", phase="download_segments", status="started", item_id=item["id"], total_segments=parts, workers=parts)
         started = time.time()
@@ -782,12 +946,14 @@ def run_direct_parallel_events(item: dict[str, Any], emitter: EventEmitter) -> i
         fastdl.download_ranges(url, header_lines, size, output, parts, work_dir=temp_dir, on_progress=by_bytes,
                                fetch_one=strict_fetch(header_lines), on_retry=retry_notice(emitter, item),
                                ledger=temp_dir / LEDGER_NAME)
+        downloaded = True
         emitter.emit("progress", phase="mux_ts_to_mp4", item_id=item["id"], percent=100.0, elapsed=seconds_or_none(time.time() - started), eta=0.0)
         return 0
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            temp_root.rmdir()
+        if downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                temp_root.rmdir()
 
 
 def run_download(args: argparse.Namespace, emitter: EventEmitter) -> int:
@@ -814,6 +980,10 @@ def run_download(args: argparse.Namespace, emitter: EventEmitter) -> int:
                 result = None
         except fastdl.FastPathUnsupported as exc:
             emitter.emit("log", phase="preflight", item_id=item["id"], message=f"Parallel download not used: {exc}.")
+        except SourceIncomplete as exc:
+            # Not for the ffmpeg fallback: its HLS reader skips segments it can't open without a word.
+            emitter.emit("error", phase="download_segments", item_id=item["id"], message=str(exc))
+            result = 1
         except Exception as exc:  # network trouble etc.: the old path still gets its chance
             emitter.emit("warning", phase="download_segments", item_id=item["id"], message=f"Parallel download failed ({exc}); retrying with ffmpeg.")
             result = None
@@ -832,6 +1002,7 @@ def run_download(args: argparse.Namespace, emitter: EventEmitter) -> int:
         )
 
     if result == 0:
+        drop_work_dirs(item)
         emitter.emit("done", item_id=item["id"], output=str(output.resolve()))
     else:
         emitter.emit("failed", item_id=item["id"], output=str(output), exit_code=result)

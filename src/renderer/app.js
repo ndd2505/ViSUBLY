@@ -929,7 +929,7 @@ function renderDownloadRow(item) {
     ? `<span class="row-meta is-danger">${escapeHtml(failure.message)}</span>`
     : vaultRow && vaultRow.error
       ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)} File đã lưu ở thư mục tải.</span>`
-    : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>`;
+    : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>${isDone ? missingSegmentsLine(item) : ""}`;
   const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued ? progressBar(0) : blockedRow ? progressBar(percent, "is-warn") : "";
   const logOpen = state.download.expandedLogId === item.id;
 
@@ -980,6 +980,20 @@ function renderDownloadRow(item) {
       ${logOpen ? `<pre class="dl-log" tabindex="0" aria-label="Log tải của ${escapeAttr(item.name)}">${escapeHtml([typeof vaultDownloadDriveLine === "function" ? vaultDownloadDriveLine(item) : "", item.error ? `Lỗi: ${item.error}` : "", ...logs].filter(Boolean).join("\n") || "Chưa có log.")}</pre>` : ""}
     </div>
   `;
+}
+
+// Segments the server deleted (404 on every try): the video was saved without them, with a gap there.
+function missingSegmentsLine(item) {
+  const missing = item && item.missing;
+  if (!missing || !missing.count) return "";
+  const total = Math.max(1, Math.round(Number(missing.seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  const length = minutes ? `${minutes} phút${total % 60 ? ` ${total % 60} giây` : ""}` : `${total} giây`;
+  const at = (Array.isArray(missing.at) ? missing.at : []).map(formatClock);
+  const where = at.length ? ` ở ${at.slice(0, 3).join(", ")}${missing.count > 3 ? ` và ${missing.count - 3} chỗ khác` : ""}` : "";
+  const what = missing.count === 1 ? "máy chủ đã xoá đoạn này" : `máy chủ đã xoá ${missing.count} đoạn này`;
+  const title = at.length ? `Chỗ thiếu: ${at.join(", ")}` : "";
+  return `<span class="row-meta is-warn" title="${escapeAttr(title)}">Thiếu ${escapeHtml(length + where)} · ${what}</span>`;
 }
 
 function renderDownloadFooter() {
@@ -4048,6 +4062,14 @@ function httpStatusFrom(text) {
 function describeFailure(raw) {
   const text = String(raw || "");
   const status = httpStatusFrom(text);
+  // Engine: segments deleted on the server, too many to save the video without them (≤ 2 % is saved with gaps).
+  const gone = text.match(/source incomplete: the server no longer has (\d+) of (\d+) segments/i);
+  if (gone) {
+    return { code: "Nguồn bị thiếu", message: `Máy chủ đã xoá ${gone[1]}/${gone[2]} đoạn của video này, quá nhiều để lưu thành video dùng được. Thử chọn chất lượng khác hoặc nguồn khác.` };
+  }
+  if (/source incomplete/i.test(text)) {
+    return { code: "Nguồn bị thiếu", message: "Máy chủ đã xoá một phần video cần để giải mã. Thử chọn chất lượng khác hoặc nguồn khác." };
+  }
   if (status === 401 || status === 403) {
     return { code: `Lỗi ${status}`, message: "Link đã hết hạn hoặc cần đăng nhập. Mở lại trang trên Chrome rồi bấm Tải bằng ViSUBLY." };
   }

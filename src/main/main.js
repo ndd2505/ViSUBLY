@@ -1654,6 +1654,7 @@ ipcMain.handle("download:retry", async (_event, itemId) => {
   item.progress = 0;
   item.error = "";
   item.cancelRequested = false;
+  delete item.missing;
   appendDownloadLog(item, "Queued for retry.");
   persistAndBroadcastDownloadState();
   pumpDownloadQueue();
@@ -1810,6 +1811,7 @@ function startDownloadProcess(item) {
   const itemPath = path.join(runtimePaths.temp, `download-${item.id}-${Date.now()}.json`);
   // Vault downloads: no title in the log file name (the file is deleted once the video is in the vault).
   const eventLogPath = path.join(runtimePaths.logs, item.toVault ? `download-vault-${item.id}.jsonl` : `download-${safeFilePart(item.name)}-${item.id}.jsonl`);
+  delete item.missing; // this run reports its own missing segments
   try {
     // Re-check the target right before starting: another item or an older file may now own the name.
     const desired = item.output || "";
@@ -2374,13 +2376,25 @@ async function embedDownloadCover(item) {
   }
 }
 
+/** "Thiếu 10 giây (máy chủ đã xoá 1 đoạn)" for a video saved without segments gone from the server. */
+function missingSegmentsNote(missing) {
+  if (!missing || !missing.count) return "";
+  const total = Math.max(1, Math.round(Number(missing.seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  const length = minutes ? `${minutes} phút${total % 60 ? ` ${total % 60} giây` : ""}` : `${total} giây`;
+  return `Thiếu ${length} (máy chủ đã xoá ${missing.count} đoạn)`;
+}
+
 function notifyDownloadFinished(item, ok) {
   if (!settings.notifyOnComplete) return;
   try {
     if (!Notification.isSupported()) return;
     const notification = new Notification({
       title: ok ? "Tải xong" : "Tải không thành công",
-      body: item.toVault ? (ok ? "Đang chuyển vào Kho riêng." : "Video cho Kho riêng chưa tải được.") : ok ? item.name : `${item.name}: ${item.error || "Lỗi không rõ"}`.slice(0, 240),
+      body: [
+        item.toVault ? (ok ? "Đang chuyển vào Kho riêng." : "Video cho Kho riêng chưa tải được.") : ok ? item.name : `${item.name}: ${item.error || "Lỗi không rõ"}`.slice(0, 240),
+        ok ? missingSegmentsNote(item.missing) : ""
+      ].filter(Boolean).join("\n"),
       icon: fs.existsSync(notificationIconPath) ? notificationIconPath : undefined
     });
     const output = item.output;
@@ -2434,6 +2448,14 @@ function applyRunnerEvent(itemId, event) {
     appendDownloadLog(item, event.message || "");
   } else if (event.event === "warning") {
     appendDownloadLog(item, `Warning: ${event.message || ""}`);
+  } else if (event.event === "missing_segments") {
+    // Segments deleted on the server (404 on every try): the video is saved without them; the row says so.
+    item.missing = {
+      count: Number(event.count) || 0,
+      total: Number(event.total) || 0,
+      seconds: Number(event.seconds) || 0,
+      at: Array.isArray(event.at) ? event.at.slice(0, 50).map(Number).filter(Number.isFinite) : []
+    };
   } else if (event.event === "ffmpeg_output") {
     for (const line of event.lines || []) appendDownloadLog(item, line);
   } else if (event.event === "error") {
@@ -2728,6 +2750,8 @@ async function cleanVaultStaging() {
 
 async function cleanStagingDir(dir) {
   const keep = new Set(downloadQueue.items.filter((item) => item.toVault && item.output).map((item) => path.resolve(item.output).toLowerCase()));
+  // Parts of rows still waiting or failed: their next run (Thử lại) continues from them.
+  const keepWork = new Set(downloadQueue.items.filter((item) => item.status !== "done").flatMap((item) => downloadWorkDirs(item).map((d) => path.basename(d).toLowerCase())));
   const stale = async (target) => {
     try {
       return (await fs.promises.stat(target)).mtimeMs < appStartedAt;
@@ -2746,6 +2770,7 @@ async function cleanStagingDir(dir) {
     try {
       if (entry.isDirectory() && entry.name === ".extracting_video_tmp") {
         for (const sub of await fs.promises.readdir(target)) {
+          if (keepWork.has(sub.toLowerCase())) continue;
           if (await stale(path.join(target, sub))) await fs.promises.rm(path.join(target, sub), { recursive: true, force: true });
         }
       } else if (!keep.has(path.resolve(target).toLowerCase()) && (await stale(target))) {

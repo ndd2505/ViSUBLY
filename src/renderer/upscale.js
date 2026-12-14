@@ -124,7 +124,17 @@ if (upscaleApi) {
   upscaleApi.onCloseRequest((info) => {
     up.closeRequest = info || {};
     render();
+    // Enter = Chạy ẩn (autofocus does nothing in HTML put in by render()).
+    document.querySelector('.up-close [data-up="close-hide"]')?.focus({ preventScroll: true });
   });
+  // "Chạy ẩn": the window went to the tray, so nothing keeps playing unseen.
+  if (upscaleApi.onHidden) {
+    upscaleApi.onHidden(() => {
+      for (const video of document.querySelectorAll("video")) {
+        try { video.pause(); } catch {}
+      }
+    });
+  }
   upscaleApi.getState().then((s) => { applyUpscaleState(s); if (upJobActive()) upscaleRerender(); }).catch(() => {});
 }
 
@@ -290,6 +300,12 @@ async function handleUpscaleAction(action, el) {
       up.closeRequest = null;
       render();
       return upscaleApi.confirmClose("quit");
+    case "close-hide": {
+      const remember = Boolean(document.querySelector("[data-up-close-remember]")?.checked);
+      up.closeRequest = null;
+      render();
+      return upscaleApi.confirmClose("hide", { remember });
+    }
     default:
       return undefined;
   }
@@ -701,25 +717,33 @@ function renderUpscaleModals() {
   return "";
 }
 
-/** Shared "quit while busy" dialog: kind "upscale" (this tab) or "vault" (Kho riêng jobs, vault.js). */
+/**
+ * Shared "quit while busy" dialog: kind "upscale" (this tab), "vault" (Kho riêng jobs, vault.js) or "download".
+ * "Chạy ẩn" (the default) closes the window and keeps the work going from the tray icon (main background-tray.js).
+ */
 function renderUpscaleCloseDialog() {
   const r = up.closeRequest || {};
   const vault = r.kind === "vault";
+  const download = r.kind === "download";
   if (vault && r.move) return renderVaultMoveCloseDialog(r.move);
   const eta = r.etaSec ? `, còn khoảng ${upDuration(r.etaSec)}` : "";
-  const tag = vault ? `KHO RIÊNG ${r.percent || 0}%` : `ĐANG NÂNG CẤP ${r.percent || 0}%`;
+  const tag = vault ? `KHO RIÊNG ${r.percent || 0}%` : download ? `ĐANG TẢI${r.running ? ` ${r.percent || 0}%` : ""}` : `ĐANG NÂNG CẤP ${r.percent || 0}%`;
   const text = vault
-    ? `${r.count > 1 ? `${r.count} việc` : "Một việc"} trong Kho riêng đang chạy${eta}. Nếu thoát, việc đang làm dở dừng lại (video gốc vẫn còn nguyên). Lần mở sau app tự chạy tiếp hàng đợi, video đang làm dở làm lại từ đầu.`
-    : `${escapeHtml(r.name || "Video")} đang được nâng cấp${eta}. Nếu thoát, phần đã làm sẽ bị xoá và lần sau phải chạy lại từ đầu.`;
+    ? `${r.count > 1 ? `${r.count} việc` : "Một việc"} trong Kho riêng đang chạy${eta}. Chạy ẩn thì cửa sổ đóng còn việc vẫn chạy tiếp. Nếu thoát, việc đang làm dở dừng lại (video gốc vẫn còn nguyên); lần mở sau app chạy tiếp hàng đợi, video đang nén bằng card NVIDIA nén tiếp từ chỗ đã dừng, việc khác làm lại từ đầu.`
+    : download
+      ? `${r.count > 1 ? `${r.count} video` : "Một video"} đang tải hoặc chờ tải. Chạy ẩn thì cửa sổ đóng còn video vẫn tải tiếp. Nếu thoát, lần mở sau app tải tiếp phần còn thiếu.`
+      : `${escapeHtml(r.name || "Video")} đang được nâng cấp${eta}. Chạy ẩn thì cửa sổ đóng còn video vẫn được nâng cấp. Nếu thoát, phần đã làm sẽ bị xoá và lần sau phải chạy lại từ đầu.`;
   return `
     <div class="dialog-overlay" role="presentation">
       <section class="dialog is-narrow up-close" role="alertdialog" aria-labelledby="upCloseTitle" aria-describedby="upCloseText">
         <span class="up-tag is-warn">${tag}</span>
-        <h2 class="h2" id="upCloseTitle">Thoát ViSUBLY bây giờ?</h2>
+        <h2 class="h2" id="upCloseTitle">Đóng cửa sổ ViSUBLY?</h2>
         <p class="muted" id="upCloseText">${text}</p>
+        <label class="up-close-remember"><input type="checkbox" data-up-close-remember> <span>Lần sau tự chạy ẩn khi đang có việc, không hỏi</span></label>
         <div class="up-dialog-actions">
           <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Dừng và thoát</button>
-          <button type="button" class="btn primary" data-up="close-stay" autofocus>${vault ? "Tiếp tục" : "Tiếp tục nâng cấp"}</button>
+          <button type="button" class="btn" data-up="close-stay">Ở lại</button>
+          <button type="button" class="btn primary" data-up="close-hide" autofocus>Chạy ẩn</button>
         </div>
       </section>
     </div>
@@ -742,10 +766,12 @@ function renderVaultMoveCloseDialog(mv) {
           <li>${left} video chưa chuyển vẫn ở ổ ${from} và xem bình thường</li>
           <li>Video đang chép dở được dọn ở lần mở sau, rồi app hỏi có chuyển tiếp không</li>
         </ul>
-        <p class="muted up-small">Tắt máy hay mất điện lúc này cũng giống như thoát: không mất video nào.</p>
+        <p class="muted up-small">Tắt máy hay mất điện lúc này cũng giống như thoát: không mất video nào. Chạy ẩn thì cửa sổ đóng còn việc chuyển vẫn chạy tiếp.</p>
+        <label class="up-close-remember"><input type="checkbox" data-up-close-remember> <span>Lần sau tự chạy ẩn khi đang có việc, không hỏi</span></label>
         <div class="up-dialog-actions">
           <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Thoát và dừng chuyển</button>
-          <button type="button" class="btn primary" data-up="close-stay" autofocus>Tiếp tục chạy</button>
+          <button type="button" class="btn" data-up="close-stay">Ở lại</button>
+          <button type="button" class="btn primary" data-up="close-hide" autofocus>Chạy ẩn</button>
         </div>
       </section>
     </div>

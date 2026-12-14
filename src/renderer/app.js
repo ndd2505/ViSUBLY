@@ -344,6 +344,7 @@ function render(options = {}) {
     overlays = `
       ${renderCaptureDialog()}
       ${renderRemoteModal()}
+      ${typeof renderMegaDialog === "function" ? renderMegaDialog() : ""}
       ${typeof renderUpscaleModals === "function" ? renderUpscaleModals() : ""}
       ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}`;
     tail = `
@@ -456,6 +457,8 @@ function modalKey() {
   if (capture) return `capture:${capture.captureId}`;
   if (state.remote.pairingActive) return `pair:${state.remote.pairingRequestId || state.remote.pairingPin}`;
   if (state.remote.qrUrl || state.remote.loading) return "qr";
+  const megaKey = typeof megaModalKey === "function" ? megaModalKey() : "";
+  if (megaKey) return megaKey;
   const upKey = typeof upscaleModalKey === "function" ? upscaleModalKey() : "";
   if (upKey) return upKey;
   if (typeof vaultModalKey === "function") return vaultModalKey();
@@ -874,7 +877,9 @@ function renderDownloadRow(item) {
   const isCanceled = status === "canceled";
   const percent = progressPercent(item);
   const failure = isFailed ? describeItemFailure(item) : null;
-  const vaultRow = typeof vaultDownloadStatus === "function" ? vaultDownloadStatus(item) : null;
+  // Saved with over 5 minutes missing: the row asks Vẫn lưu / Xoá video first (main.js resolveMissingReview).
+  const reviewRow = isDone && item.missing && item.missing.review === "pending";
+  const vaultRow = !reviewRow && typeof vaultDownloadStatus === "function" ? vaultDownloadStatus(item) : null;
   // A vault download the app stopped: drive under 5 GB free or gone (vault.js, bảng P).
   const blockedRow = status === "blocked" && typeof vaultDownloadBlocked === "function" ? vaultDownloadBlocked(item) : null;
   const isRecording = item.kind === "recording";
@@ -887,14 +892,21 @@ function renderDownloadRow(item) {
     statusText = "Đang dựng lại video…";
     statusClass = "is-warn";
   } else if (status === "muxing") {
-    statusText = item.phase === "cover" ? "Đang gắn ảnh bìa…" : "Đang ghép thành MP4…";
+    statusText = item.phase === "cover" ? "Đang gắn ảnh bìa…" : item.phase === "mega_verify" ? `Đang ghép và kiểm tra · ${percent}%` : "Đang ghép thành MP4…";
     statusClass = "is-warn";
   } else if (status === "preparing") {
     statusText = "Đang kiểm tra link…";
   } else if (status === "active") {
     statusText = [`${percent}%`, item.speed, etaShort(item.eta)].filter(Boolean).join(" · ");
+  } else if (isQueued && Number(item.notBefore) > Date.now()) {
+    // MEGA gave each computer a few GB, then a wait (main.js waitForMegaQuota): the queue starts it again by itself.
+    statusText = `Hết hạn mức MEGA · tự tải tiếp lúc ${formatTimeOfDay(item.notBefore)}`;
+    statusClass = "is-warn";
   } else if (isQueued) {
     statusText = `Chờ · vị trí ${queuePosition(item)}`;
+  } else if (reviewRow) {
+    statusText = "Thiếu nhiều · chờ bạn chọn";
+    statusClass = "is-danger";
   } else if (isDone && vaultRow) {
     statusText = vaultRow.text;
     statusClass = vaultRow.cls;
@@ -921,7 +933,9 @@ function renderDownloadRow(item) {
     : isDone
       ? [pathBaseName(item.output), qualityText(item), sizeText(item), isRecording && item.recording?.gaps ? `thiếu ${item.recording.gaps} đoạn (xem log)` : ""]
       : [item.host, item.toVault ? "→ Kho riêng" : "", qualityText(item), sizeText(item)];
-  const meta = blockedRow
+  const meta = reviewRow
+    ? `${missingSegmentsLine(item)}<span class="row-meta">${escapeHtml(missingReviewText(item))}</span>`
+    : blockedRow
     ? `<span class="row-meta is-warn">${escapeHtml(blockedRow.meta)}</span>`
     : isFailed && isRecording
     ? `<span class="row-meta is-danger">${escapeHtml(item.error || "Không ghi được video.")}</span>`
@@ -930,7 +944,7 @@ function renderDownloadRow(item) {
     : vaultRow && vaultRow.error
       ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)} File đã lưu ở thư mục tải.</span>`
     : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>${isDone ? missingSegmentsLine(item) : ""}`;
-  const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued ? progressBar(0) : blockedRow ? progressBar(percent, "is-warn") : "";
+  const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued && Number(item.notBefore) > Date.now() ? progressBar(percent, "is-warn") : isQueued ? progressBar(0) : blockedRow ? progressBar(percent, "is-warn") : "";
   const logOpen = state.download.expandedLogId === item.id;
 
   let actions = "";
@@ -944,6 +958,11 @@ function renderDownloadRow(item) {
     actions = `${blockedRow.actions}<button type="button" class="btn ghost" data-action="cancel-download" data-id="${escapeAttr(item.id)}" ${blockedRow.busy ? "disabled" : ""}>Hủy</button>`;
   } else if (isActive || isQueued) {
     actions = `<button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy" title="Hủy">${icon("x", { size: 16 })}</button>`;
+  } else if (reviewRow) {
+    actions = `
+      <button type="button" class="btn primary" data-action="missing-keep" data-id="${escapeAttr(item.id)}">Vẫn lưu</button>
+      <button type="button" class="btn ghost" data-action="missing-delete" data-id="${escapeAttr(item.id)}">Xoá video</button>
+    `;
   } else if (vaultRow && vaultRow.pending) {
     actions = `<button type="button" class="btn secondary" data-action="open-vault">${icon("lock", { size: 15 })}<span>Mở Kho riêng</span></button>`;
   } else if (isDone) {
@@ -982,18 +1001,37 @@ function renderDownloadRow(item) {
   `;
 }
 
-// Segments the server deleted (404 on every try): the video was saved without them, with a gap there.
+function missingLengthText(missing) {
+  const total = Math.max(1, Math.round(Number(missing && missing.seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  return minutes ? `${minutes} phút${total % 60 ? ` ${total % 60} giây` : ""}` : `${total} giây`;
+}
+
+// Segments the server deleted (404 on every try) or that came back without video: the video was saved
+// without them (picture still, sound silent there). Gray under 2 minutes, yellow to 5, red above.
 function missingSegmentsLine(item) {
   const missing = item && item.missing;
   if (!missing || !missing.count) return "";
-  const total = Math.max(1, Math.round(Number(missing.seconds) || 0));
-  const minutes = Math.floor(total / 60);
-  const length = minutes ? `${minutes} phút${total % 60 ? ` ${total % 60} giây` : ""}` : `${total} giây`;
+  const level = missing.level || (missing.seconds > 300 ? "red" : missing.seconds >= 120 ? "warn" : "note");
   const at = (Array.isArray(missing.at) ? missing.at : []).map(formatClock);
   const where = at.length ? ` ở ${at.slice(0, 3).join(", ")}${missing.count > 3 ? ` và ${missing.count - 3} chỗ khác` : ""}` : "";
-  const what = missing.count === 1 ? "máy chủ đã xoá đoạn này" : `máy chủ đã xoá ${missing.count} đoạn này`;
-  const title = at.length ? `Chỗ thiếu: ${at.join(", ")}` : "";
-  return `<span class="row-meta is-warn" title="${escapeAttr(title)}">Thiếu ${escapeHtml(length + where)} · ${what}</span>`;
+  const bad = Number(missing.bad) || 0;
+  const what = bad === missing.count
+    ? `${missing.count === 1 ? "đoạn này" : `${missing.count} đoạn này`} tải về không có hình`
+    : bad
+      ? `${missing.count} đoạn: ${missing.count - bad} máy chủ đã xoá, ${bad} tải về không có hình`
+      : missing.count === 1 ? "máy chủ đã xoá đoạn này" : `máy chủ đã xoá ${missing.count} đoạn này`;
+  const title = at.length ? `Chỗ thiếu: ${at.join(", ")}${missing.count > at.length ? ", …" : ""}. Ở đó hình đứng, tiếng im.` : "";
+  const cls = level === "red" ? "is-danger" : level === "warn" ? "is-warn is-gap-warn" : "";
+  return `<span class="row-meta ${cls}" title="${escapeAttr(title)}">Thiếu ${escapeHtml(missingLengthText(missing) + where)} · ${what}</span>`;
+}
+
+function missingReviewText(item) {
+  const until = Number(item.missing && item.missing.reviewUntil) || 0;
+  const when = until ? ` lúc ${formatTimeOfDay(until)}` : " sau 1 phút";
+  return item.toVault
+    ? `Chưa chuyển vào Kho riêng. Không chọn gì thì tự Vẫn lưu${when}, Kho riêng sẽ hỏi lại.`
+    : `Không chọn gì thì tự Vẫn lưu${when}. Xoá video: phần đã tải được giữ, Thử lại chỉ tải phần thiếu.`;
 }
 
 function renderDownloadFooter() {
@@ -1291,7 +1329,7 @@ function settingsGroupList() {
   const conns = Number(s.segmentWorkers) || 8;
   groups.push({
     key: "download", cluster: "Tải và kết nối", title: "Tải xuống",
-    summary: `${currentDownloadDir() || "Chưa chọn thư mục"} · ${parallel} video cùng lúc · ${conns === 4 ? "ít kết nối" : conns === 16 ? "nhiều kết nối" : "kết nối tự động"}${s.notifyOnComplete !== false ? " · báo khi xong" : ""}`,
+    summary: `${currentDownloadDir() || "Chưa chọn thư mục"} · ${parallel} video cùng lúc · ${conns === 4 ? "ít kết nối" : conns === 16 ? "nhiều kết nối" : "kết nối tự động"}${s.notifyOnComplete !== false ? " · báo khi xong" : ""}${s.closeAction === "hide" ? " · đóng cửa sổ thì chạy ẩn" : ""}`,
     body: () => renderDownloadSettings(s, parallel, conns)
   });
   const chrome = state.chrome;
@@ -1418,6 +1456,7 @@ function renderLookSettings(mode, s) {
 function renderDownloadSettings(s, parallel, conns) {
   const notify = s.notifyOnComplete !== false;
   const keepAwake = s.keepAwakeUntilDone !== false;
+  const closeAction = ["hide", "quit"].includes(s.closeAction) ? s.closeAction : "ask";
   const dir = currentDownloadDir();
   return `
     <div class="setting-row">
@@ -1445,7 +1484,22 @@ function renderDownloadSettings(s, parallel, conns) {
     <div class="setting-row">
       <div class="setting-text"><span class="setting-label">Giữ máy chạy tới khi xong</span><span class="setting-hint">Cho cả Tải xuống và Kho riêng: máy không tự ngủ khi còn việc, khoá máy hay tắt màn hình vẫn chạy tiếp; tự tắt khi hết việc. Gập nắp laptop hoặc bấm Ngủ thì vẫn dừng.</span></div>
       <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-action="toggle-keep-awake"><span class="switch-knob"></span></button>
+    </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label" id="closeActionLabel">Khi bấm nút đóng lúc đang có việc</span><span class="setting-hint">${escapeHtml(closeActionHint(closeAction))}</span></div>
+      <div class="segmented is-nowrap" role="group" aria-labelledby="closeActionLabel">
+        ${segButton("set-close-action", "ask", "Hỏi", closeAction === "ask")}
+        ${segButton("set-close-action", "hide", "Chạy ẩn", closeAction === "hide")}
+        ${segButton("set-close-action", "quit", "Thoát", closeAction === "quit")}
+      </div>
     </div>`;
+}
+
+/** Cài đặt › Tải xuống: what the window's X does while downloads, Kho riêng jobs or an upscale run. */
+function closeActionHint(mode) {
+  if (mode === "hide") return "Cửa sổ đóng, việc vẫn chạy tiếp. Biểu tượng ViSUBLY ở góc phải thanh tác vụ để mở lại, tạm dừng hoặc thoát. Không có việc gì thì nút đóng thoát app như thường.";
+  if (mode === "quit") return "Thoát ngay, việc đang chạy dừng lại. Lần mở sau Kho riêng và tải xuống chạy tiếp; nâng cấp video phải làm lại.";
+  return "Hỏi Chạy ẩn, Ở lại hay Thoát mỗi lần bấm nút đóng khi còn việc chạy.";
 }
 
 function renderAboutSettings(info) {
@@ -2562,6 +2616,7 @@ function trapDialogFocus(dialog, event) {
 function closeTopDialog() {
   if (state.capture.queue.length) return skipCurrentCapture();
   if (state.remote.pairingActive || state.remote.qrUrl || state.remote.loading) return closeRemoteModal();
+  if (typeof megaModalKey === "function" && megaModalKey()) return closeMegaDialog();
   return undefined;
 }
 
@@ -2692,6 +2747,13 @@ document.addEventListener("click", async (event) => {
     applyDownloadResult(result);
     return render();
   }
+  if (action === "missing-keep" || action === "missing-delete") {
+    actionEl.disabled = true;
+    const result = await desktop.download.resolveMissing(id, action === "missing-delete" ? "delete" : "keep");
+    applyDownloadResult(result);
+    if (result && result.ok === false) showToast(result.error || "Không làm được.");
+    return render();
+  }
   if (action === "retry-download") {
     if (state.download.expandedLogId === id) state.download.expandedLogId = "";
     const result = await desktop.download.retryItem(id);
@@ -2755,6 +2817,7 @@ document.addEventListener("click", async (event) => {
   if (action === "toggle-save-resume") return updateSettings({ saveResume: state.settings?.saveResume === false });
   if (action === "clear-recent") return clearRecentHistory();
   if (action === "toggle-keep-awake") return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
+  if (action === "set-close-action") return updateSettings({ closeAction: actionEl.dataset.value });
   if (action === "new-pairing-code") return ensurePairingCode(true);
   if (action === "open-extension-folder") {
     const result = await desktop.app.openExtensionFolder();
@@ -3212,7 +3275,7 @@ function handlePlayerShortcut(event) {
 
 // ---------- Downloads bridge ----------
 // ---------- "Khi xong tất cả": ngủ / tắt máy ----------
-const afterAllLabels = { none: "Không làm gì", sleep: "Cho máy ngủ", shutdown: "Tắt máy" };
+const afterAllLabels = { none: "Không làm gì", quit: "Thoát ViSUBLY", sleep: "Cho máy ngủ", shutdown: "Tắt máy" };
 let afterAllTicker = null;
 
 function renderAfterAllSelect(id, { withLabel = true } = {}) {
@@ -3236,10 +3299,10 @@ function renderAfterAllCard() {
 
 function afterAllHint() {
   const a = state.afterAll || {};
-  if (a.action === "none" || !a.action) return "Ngủ hoặc tắt máy khi Tải xuống, Kho riêng và Nâng cấp video đều xong. Chỉ áp dụng cho lần mở app này.";
-  const what = a.action === "shutdown" ? "tắt máy" : "cho máy ngủ";
+  if (a.action === "none" || !a.action) return "Thoát ViSUBLY, ngủ hoặc tắt máy khi Tải xuống, Kho riêng và Nâng cấp video đều xong. Chỉ áp dụng cho lần mở app này.";
+  const what = a.action === "shutdown" ? "tắt máy" : a.action === "quit" ? "thoát ViSUBLY" : "cho máy ngủ";
   if (a.waiting) return `Sẽ ${what} sau khi có việc chạy xong (hiện chưa có việc nào).`;
-  return `Xong hết việc sẽ ${what}, có 60 giây để huỷ.`;
+  return `Xong hết việc sẽ ${what}, có ${a.action === "quit" ? 15 : 60} giây để huỷ.`;
 }
 
 function renderAfterAllBanner() {
@@ -3247,12 +3310,14 @@ function renderAfterAllBanner() {
   if (!pending) return "";
   const left = Math.max(0, Math.ceil((pending.at - Date.now()) / 1000));
   const shut = pending.action === "shutdown";
+  const quit = pending.action === "quit";
+  const what = quit ? "ViSUBLY sẽ thoát" : `Máy sẽ ${shut ? "tắt" : "ngủ"}`;
   return `
     <div class="after-all-banner" role="alertdialog" aria-labelledby="afterAllTitle" aria-describedby="afterAllText">
-      <span class="after-all-icon" aria-hidden="true">${icon(shut ? "power" : "moon", { size: 20, stroke: 2 })}</span>
-      <span class="after-all-text"><strong id="afterAllTitle">Đã xong tất cả việc</strong><span id="afterAllText">Máy sẽ ${shut ? "tắt" : "ngủ"} sau <b data-after-all-count>${left}</b> giây.</span></span>
+      <span class="after-all-icon" aria-hidden="true">${icon(shut || quit ? "power" : "moon", { size: 20, stroke: 2 })}</span>
+      <span class="after-all-text"><strong id="afterAllTitle">Đã xong tất cả việc</strong><span id="afterAllText">${what} sau <b data-after-all-count>${left}</b> giây.</span></span>
       <button type="button" class="btn primary" data-action="after-all-cancel">Huỷ</button>
-      <button type="button" class="btn outline" data-action="after-all-now">${shut ? "Tắt máy ngay" : "Ngủ ngay"}</button>
+      <button type="button" class="btn outline" data-action="after-all-now">${quit ? "Thoát ngay" : shut ? "Tắt máy ngay" : "Ngủ ngay"}</button>
     </div>`;
 }
 
@@ -3513,6 +3578,14 @@ async function submitPaste(where) {
     state.paste.error = "Dán link video hoặc lệnh cURL trước đã.";
     state.paste.errorFor = where;
     render();
+    return;
+  }
+  // A MEGA link: its own dialog (src/renderer/mega.js) lists the videos of the file or folder.
+  if (typeof openMegaDialog === "function" && /^(https?:\/\/)?(www\.)?mega\.(nz|co\.nz|io)\//i.test(source)) {
+    state.paste[where] = "";
+    state.paste.error = "";
+    state.paste.errorFor = "";
+    openMegaDialog(source);
     return;
   }
   state.paste.busy = where;
@@ -4062,10 +4135,14 @@ function httpStatusFrom(text) {
 function describeFailure(raw) {
   const text = String(raw || "");
   const status = httpStatusFrom(text);
-  // Engine: segments deleted on the server, too many to save the video without them (≤ 2 % is saved with gaps).
-  const gone = text.match(/source incomplete: the server no longer has (\d+) of (\d+) segments/i);
+  // Engine: segments deleted on the server or without video, over half of it (less is saved with gaps).
+  const gone = text.match(/source incomplete: (\d+) of (\d+) segments are gone/i);
   if (gone) {
-    return { code: "Nguồn bị thiếu", message: `Máy chủ đã xoá ${gone[1]}/${gone[2]} đoạn của video này, quá nhiều để lưu thành video dùng được. Thử chọn chất lượng khác hoặc nguồn khác.` };
+    return { code: "Nguồn bị thiếu", message: `${gone[1]}/${gone[2]} đoạn của video này bị máy chủ xoá hoặc tải về không có hình, hơn nửa video. Thử chọn chất lượng khác hoặc nguồn khác.` };
+  }
+  const goneOld = text.match(/source incomplete: the server no longer has (\d+) of (\d+) segments/i); // engine before 14/12
+  if (goneOld) {
+    return { code: "Nguồn bị thiếu", message: `Máy chủ đã xoá ${goneOld[1]}/${goneOld[2]} đoạn của video này, quá nhiều để lưu thành video dùng được. Thử chọn chất lượng khác hoặc nguồn khác.` };
   }
   if (/source incomplete/i.test(text)) {
     return { code: "Nguồn bị thiếu", message: "Máy chủ đã xoá một phần video cần để giải mã. Thử chọn chất lượng khác hoặc nguồn khác." };
@@ -4090,6 +4167,10 @@ function describeFailure(raw) {
   }
   if (/\bDRM\b|widevine|playready|fairplay|SAMPLE-AES|encrypted|EXT-X-KEY/i.test(text)) {
     return { code: "Không hỗ trợ", message: "Video này được bảo vệ bản quyền (DRM) nên ViSUBLY không tải được." };
+  }
+  // FFmpeg could read the video but not copy it into MP4 (a sound or picture format it refuses there): not the link.
+  if (/bitstream filter|could not write header|incorrect codec parameters|codec not currently supported in container/i.test(text)) {
+    return { code: "Lỗi ghép video", message: "Đã đọc được video nhưng không ghép được thành file MP4. Bấm Thử lại; nếu vẫn lỗi, bấm Xem log." };
   }
   if (/blob url|unsupported|not supported|no variants or media segments|could not find url|no url or curl|invalid url|unknown url type|not a valid/i.test(text)) {
     return { code: "Không hỗ trợ", message: "ViSUBLY chưa đọc được link này. Hãy dùng link .m3u8 hoặc .mp4, hoặc bấm Tải bằng ViSUBLY trên Chrome." };
@@ -4116,6 +4197,11 @@ function describeFailure(raw) {
 }
 
 function describeItemFailure(item) {
+  if (item.missing && item.missing.review === "deleted") {
+    return { code: "Đã xoá video", message: `Bạn đã xoá video vì thiếu ${missingLengthText(item.missing)}. Phần đã tải được giữ: Thử lại chỉ tải phần còn thiếu.` };
+  }
+  // MEGA runner errors are already written for people (mega.js / mega-runner.js).
+  if (item.type === "mega" && item.error && !/^Runner (exited|failed)/.test(item.error)) return { code: "Lỗi MEGA", message: item.error };
   const fromError = describeFailure(item.error);
   if (fromError.code !== "Lỗi") return fromError;
   const logs = Array.isArray(item.logs) ? item.logs.slice(-40).join("\n") : "";
@@ -4145,7 +4231,7 @@ function etaLong(seconds) {
 
 function typeLabel(type) {
   const value = String(type || "").toLowerCase();
-  return { m3u8: "HLS", hls: "HLS", mp4: "MP4", dash: "DASH", rec: "REC" }[value] || (value ? value.toUpperCase() : "VIDEO");
+  return { m3u8: "HLS", hls: "HLS", mp4: "MP4", dash: "DASH", rec: "REC", mega: "MEGA" }[value] || (value ? value.toUpperCase() : "VIDEO");
 }
 
 // A page that hides its video, opened by ViSUBLY in hidden windows: "Đang tải · 12:30 / 1:45:00" (part of the video
@@ -4173,6 +4259,7 @@ function qualityText(item) {
 
 function sizeText(item) {
   if (item.status === "done" && item.fileSize) return formatBytes(item.fileSize);
+  if (item.mega && item.mega.size) return formatBytes(item.mega.size);
   const duration = Number(item.estimatedDuration) || 0;
   const variant = Array.isArray(item.variants) ? item.variants.find((entry) => entry.url && entry.url === item.selectedUrl) : null;
   const bandwidth = Number(variant?.bandwidth) || 0;

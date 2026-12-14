@@ -155,7 +155,7 @@ function run(ffmpegPath, args, { input = null, collect = false, timeoutMs = 0, s
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
       if (signal && signal.aborted) return reject(encoderError("cancelled", "Đã huỷ."));
-      resolve({ code, killed, stdout: collect ? Buffer.concat(out) : null, stderr: err });
+      resolve({ code, killed, overflow: outBytes > maxBytes, stdout: collect ? Buffer.concat(out) : null, stderr: err });
     });
   });
 }
@@ -200,21 +200,37 @@ function previewPlan(duration, sec) {
  * The hover preview: clips joined into one silent H.264 MP4 (fragmented, so it can come out of stdout and be
  * encrypted in memory: no plain copy on disk), at most 480 px high. src may be a path or an http:// URL
  * (encrypted items are read through a loopback server with range support). Resolves to the MP4 bytes.
+ *
+ * mp4: src is MP4 / MOV (the mov demuxer). Then every clip input gets "-use_mfra_for dts": a Kho video encoded by
+ * ViSUBLY is fragmented MP4 whose only index is the 'mfra' at its end, and FFmpeg ignores it unless told. Without it
+ * each of the clips seeks by walking the fragments from the start through the decrypting server (30 min of video:
+ * 3,630 requests and 1.4 GB read instead of 50 requests and 63 MB, measured 14/12), so long videos ran past the time
+ * limit. The option is refused by other demuxers ("Option use_mfra_for not found"), hence the flag.
  */
-async function makePreview({ ffmpegPath, src, duration, height, sec, signal = null }) {
+async function makePreview({ ffmpegPath, src, duration, height, sec, mp4 = false, signal = null }) {
   const plan = previewPlan(duration, sec);
   let h = Math.min(480, Number(height) || 480);
   h -= h % 2;
   const args = ["-hide_banner", "-loglevel", "error", "-y"];
-  for (const part of plan) args.push("-ss", part.start.toFixed(3), "-t", part.length.toFixed(3), "-i", src);
+  const inputOptions = mp4 ? ["-use_mfra_for", "dts"] : [];
+  for (const part of plan) args.push(...inputOptions, "-ss", part.start.toFixed(3), "-t", part.length.toFixed(3), "-i", src);
   const chains = plan.map((_, i) => `[${i}:V:0]scale=-2:${h},fps=30,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v${i}]`);
   const graph = plan.length > 1 ? `${chains.join(";")};${plan.map((_, i) => `[v${i}]`).join("")}concat=n=${plan.length}:v=1:a=0[out]` : chains[0].replace("[v0]", "[out]");
   args.push("-filter_complex", graph, "-map", "[out]", "-an", "-sn", "-dn", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
     "-maxrate", "1200k", "-bufsize", "2400k", "-g", "60", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1");
-  const r = await run(ffmpegPath, args, { signal, collect: true, maxBytes: 24 * 1024 * 1024, timeoutMs: 5 * 60 * 1000 });
-  if (r.code !== 0 || r.killed || !r.stdout || r.stdout.length < 1024) throw encoderError("preview-failed", `Không tạo được video xem trước: ${(r.stderr || "").trim().split(String.fromCharCode(10)).pop() || r.code}`);
+  const r = await run(ffmpegPath, args, { signal, collect: true, maxBytes: PREVIEW_MAX_BYTES, timeoutMs: PREVIEW_TIMEOUT_MS });
+  if (r.code !== 0 || r.killed || !r.stdout || r.stdout.length < 1024) {
+    const last = (r.stderr || "").trim().split(String.fromCharCode(10)).pop();
+    const why = r.killed
+      ? (r.overflow ? "video xem trước quá lớn" : `quá ${PREVIEW_TIMEOUT_MS / 60000} phút`)
+      : last || (r.code !== 0 ? `FFmpeg dừng với mã ${r.code}` : "không ra hình nào");
+    throw encoderError("preview-failed", `Không tạo được video xem trước: ${why}`);
+  }
   return r.stdout;
 }
+
+const PREVIEW_MAX_BYTES = 24 * 1024 * 1024;
+const PREVIEW_TIMEOUT_MS = 5 * 60 * 1000;
 
 // ---- encoder detection ---------------------------------------------------------------------------------
 
@@ -352,12 +368,15 @@ function videoArgs(encoder, q, probe = {}, { tenBitOk = true, profile = "" } = {
   return { args, tenBit };
 }
 
-/** Audio: keep AAC / MP3 as they are, re-encode the rest to AAC (Chromium and iPhone both play it). */
-function audioArgs(probe = {}) {
+/**
+ * Audio: keep AAC / MP3 as they are, re-encode the rest to AAC (Chromium and iPhone both play it). reencode: every
+ * track to AAC (a filter runs on the sound: holes put back, media-gaps.js).
+ */
+function audioArgs(probe = {}, { reencode = false } = {}) {
   const tracks = Array.isArray(probe.audio) ? probe.audio : [];
   const args = [];
   tracks.forEach((track, index) => {
-    if (COPY_AUDIO.has(track.codec)) {
+    if (COPY_AUDIO.has(track.codec) && !reencode) {
       args.push(`-c:a:${index}`, "copy");
     } else {
       const channels = Math.max(1, Math.min(8, Number(track.channels) || 2));
@@ -577,12 +596,24 @@ function estimateSourceVideoBytes(probe = {}) {
  *   stream  Readable of fragmented-MP4 bytes (back-pressure pauses FFmpeg: that is how "Tạm dừng" works)
  *   wait()  resolves { outTimeSec } when FFmpeg exits successfully, rejects with { code, detail } otherwise
  * onProgress({ outTimeSec, fps, speed }) roughly twice a second.
+ * copyVideo: the picture is copied as it is (keep format, only the sound is fixed); encoder / q are not used then.
+ * audioFilter / videoFilter: put the holes of a download back (media-gaps.js); the sound is then re-encoded.
  */
-function encode({ ffmpegPath, src, probe, encoder, q, tenBitOk = true, profile = "", onProgress = () => {} }) {
-  const { args: vArgs, tenBit } = videoArgs(encoder, q, probe, { tenBitOk, profile });
+function encode({ ffmpegPath, src, probe, encoder, q, tenBitOk = true, profile = "", copyVideo = false, audioFilter = "", videoFilter = "", onProgress = () => {} }) {
+  let vArgs;
+  let tenBit;
+  if (copyVideo) {
+    const tag = { h264: "avc1", hevc: "hvc1", av1: "av01" }[probe.videoCodec];
+    vArgs = ["-c:v", "copy", ...(tag ? ["-tag:v", tag] : [])];
+    tenBit = /10|12/.test(String(probe.pixFmt || ""));
+  } else {
+    ({ args: vArgs, tenBit } = videoArgs(encoder, q, probe, { tenBitOk, profile }));
+    if (videoFilter) vArgs = ["-vf", videoFilter, ...vArgs];
+  }
+  const aArgs = [...(audioFilter ? ["-af", audioFilter] : []), ...audioArgs(probe, { reencode: Boolean(audioFilter) })];
   const args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:2", "-stats_period", "0.5", "-i", src,
     "-map", "0:V:0", "-map", "0:a?", "-map_chapters", "-1", "-map_metadata", "-1", "-sn", "-dn",
-    ...vArgs, ...audioArgs(probe), "-fps_mode", "passthrough", "-max_muxing_queue_size", "4096", ...FRAG_MP4, "pipe:1"];
+    ...vArgs, ...aArgs, "-fps_mode", "passthrough", "-max_muxing_queue_size", "4096", ...FRAG_MP4, "pipe:1"];
   const child = lowerPriority(spawn(ffmpegPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
   let errTail = "";
   let current = {};
@@ -623,6 +654,216 @@ function encode({ ffmpegPath, src, probe, encoder, q, tenBitOk = true, profile =
     },
     kill() {
       try { child.kill(); } catch {}
+    }
+  };
+}
+
+/**
+ * Encoders whose every key frame starts a closed GOP, checked frame by frame against an encode that never stopped:
+ * a half-written output can be continued at a key frame. (av1_nvenc likely too, but no card here to check it on.)
+ */
+function canResume(encoder) {
+  return encoder === "hevc_nvenc";
+}
+
+/**
+ * "Nén tiếp" (vault-resume.js): the same output as encode(), from a half-written one. One FFmpeg reads a concat
+ * list over a one-time 127.0.0.1 server: a.mp4 = the picture of the old output before key frame cut.k (copied:
+ * partial.chunks feeds bytes [0, cut.byte), whole fragments), b.mp4 = the source encoded from there with the same
+ * settings; the sound comes from the source again, as in encode(). Nothing decrypted is written to the disk.
+ *   partial    { chunks(start, end) } of the old output (decrypting)
+ *   cut        { byte, k, firstPts, secondPts, soundTimes } from vault-resume.fmp4Cut
+ *   source     { t1 } from vault-resume.sourceFirstFrames: the source's second picture (from its start). The output's
+ *              second picture minus it = how far the output's clock runs ahead of the source's (the muxer's shift
+ *              plus the encoder's rounding to its frame clock; the first picture is not used: the muxer may stretch
+ *              it back to 0). Finds the key frame in the source.
+ * The muxer's own shift (it moves every stream so the first packet starts at 0) is measured on the sound: the old
+ * output's first sound packets against the same sound made again from the source (muxShift). With it the join's
+ * muxer gets the packets of the first run and makes the same file.
+ * Returns what encode() returns; onProgress counts from the start of the video (the copied part goes fast).
+ */
+/**
+ * How far encode()'s muxer moved every stream: the old output's sound packets (seconds, outTimes) minus the same
+ * sound packets FFmpeg makes from the source with the same settings (a 1 s run into framecrc, which moves nothing).
+ * null without sound or when they do not agree.
+ */
+function muxShift(ffmpegPath, src, aArgs, outTimes) {
+  return new Promise((resolve) => {
+    if (!Array.isArray(outTimes) || outTimes.length < 3) return resolve(null);
+    let out = "";
+    const child = spawn(ffmpegPath, ["-hide_banner", "-nostdin", "-loglevel", "error", "-i", src, "-map", "0:a?", "-vn", "-sn", "-dn", ...aArgs, "-t", "1", "-f", "framecrc", "pipe:1"],
+      { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 30000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (t) => { out += t; });
+    child.on("error", () => { clearTimeout(timer); resolve(null); });
+    child.on("close", () => {
+      clearTimeout(timer);
+      const tb = /^#tb 0: (\d+)\/(\d+)/m.exec(out);
+      if (!tb) return resolve(null);
+      const unit = Number(tb[1]) / Number(tb[2]);
+      const made = out.split(/\r?\n/).filter((l) => /^0,/.test(l)).map((l) => Number(l.split(",")[1]) * unit);
+      // Skip the first packet (the muxer may move it to 0); the rest must agree to within a sample.
+      const diffs = [];
+      for (let i = 1; i < Math.min(made.length, outTimes.length); i += 1) diffs.push(outTimes[i] - made[i]);
+      if (diffs.length < 2 || Math.max(...diffs) - Math.min(...diffs) > 0.001) return resolve(null);
+      diffs.sort((a, b) => a - b);
+      resolve(diffs[Math.floor(diffs.length / 2)]);
+    });
+  });
+}
+
+function encodeResume({ ffmpegPath, src, probe, encoder, q, tenBitOk = true, profile = "", audioFilter = "", partial, cut, source, onProgress = () => {} }) {
+  const http = require("node:http");
+  const crypto = require("node:crypto");
+  const { PassThrough } = require("node:stream");
+  const { args: vArgs, tenBit } = videoArgs(encoder, q, probe, { tenBitOk, profile });
+  const fps = probe.fps > 0 && probe.fps < 300 ? probe.fps : 30;
+  const span = Math.max(0, cut.k - cut.firstPts); // the old picture's length in the output's timeline
+  const shift = cut.secondPts - source.t1;
+  // A quarter frame early: the key frame's own picture is the first one encoded whatever the rounding.
+  const seekTo = Math.max(0, cut.k - shift - 0.25 / fps);
+  const token = crypto.randomBytes(16).toString("hex");
+  const children = new Set();
+  const pieceErrors = [];
+  let errTail = "";
+  let killed = false;
+  let outTimeSec = 0;
+  const stream = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+  let joinChild = null;
+  let rejectPiece = null;
+  const pieceFailed = new Promise((_, reject) => { rejectPiece = reject; });
+  pieceFailed.catch(() => {});
+
+  const killAll = () => {
+    for (const c of children) {
+      try { c.kill(); } catch {}
+    }
+  };
+  const fail = (what, detail) => {
+    if (killed) return;
+    pieceErrors.push(`${what}: ${String(detail || "").trim().slice(-1500)}`);
+    killAll(); // the join must not go on with a hole in the picture
+    rejectPiece(encoderError("encoder-failed", "Bộ mã hoá dừng giữa chừng.", pieceErrors.join("\n")));
+  };
+  const piece = (what, args, res, feed) => {
+    const child = lowerPriority(spawn(ffmpegPath, args, { windowsHide: true, stdio: [feed ? "pipe" : "ignore", "pipe", "pipe"] }));
+    children.add(child);
+    let tail = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (t) => { tail = `${tail}${t}`.slice(-3000); });
+    child.on("error", (e) => fail(what, e.message));
+    child.on("close", (code) => {
+      children.delete(child);
+      if (code !== 0 && !killed) fail(what, tail || `exit ${code}`);
+    });
+    res.writeHead(200, { "Content-Type": "video/mp4" });
+    child.stdout.pipe(res);
+    res.on("close", () => { try { child.stdout.unpipe(res); } catch {} });
+    if (feed) {
+      child.stdin.on("error", () => {});
+      (async () => {
+        for await (const buf of feed) {
+          if (killed) return;
+          if (!child.stdin.write(buf)) await new Promise((r) => child.stdin.once("drain", r));
+        }
+        child.stdin.end();
+      })().catch((e) => {
+        try { child.stdin.destroy(); } catch {}
+        fail(what, `could not read the old part: ${e.message}`);
+      });
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    const name = String(req.url || "").startsWith(`/${token}/`) ? req.url.slice(token.length + 2) : "";
+    if (name === "list.ffconcat") {
+      const base = `http://127.0.0.1:${server.address().port}/${token}`;
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      return res.end(`ffconcat version 1.0\nfile '${base}/a.mp4'\nduration ${span.toFixed(6)}\nfile '${base}/b.mp4'\n`);
+    }
+    if (name === "a.mp4") {
+      return piece("old part", ["-hide_banner", "-loglevel", "error", "-f", "mp4", "-i", "pipe:0", "-map", "0:v:0", "-c", "copy", ...FRAG_MP4, "pipe:1"],
+        res, partial.chunks(0, cut.byte - 1));
+    }
+    if (name === "b.mp4") {
+      return piece("rest", ["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", seekTo.toFixed(6), "-i", src, "-map", "0:V:0", "-an", "-sn", "-dn",
+        ...vArgs, "-fps_mode", "passthrough", "-max_muxing_queue_size", "4096", ...FRAG_MP4, "pipe:1"], res, null);
+    }
+    res.writeHead(404);
+    return res.end();
+  });
+
+  const tag = { hevc: "hvc1", av1: "av01" }[(ENCODERS[encoder] || {}).family];
+  const aArgs = [...(audioFilter ? ["-af", audioFilter] : []), ...audioArgs(probe, { reencode: Boolean(audioFilter) })];
+  let args = [];
+  const exited = new Promise((resolve, reject) => {
+    server.listen(0, "127.0.0.1", async () => {
+      const measured = await muxShift(ffmpegPath, src, aArgs, cut.soundTimes);
+      if (killed) return resolve(-1);
+      const moved = measured === null ? shift : measured;
+      const list = `http://127.0.0.1:${server.address().port}/${token}/list.ffconcat`;
+      args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:2", "-stats_period", "0.5",
+        // The concat list starts the old part at 0 (it takes off the part's first time, cut.firstPts): this gives the
+        // pictures the times the encoder gave them in the first run (source time), before the muxer's own shift.
+        "-itsoffset", (cut.firstPts - moved).toFixed(6), "-f", "concat", "-safe", "0", "-i", list, "-i", src,
+        "-map", "0:v:0", "-map", "1:a?", "-map_chapters", "-1", "-map_metadata", "-1", "-sn", "-dn",
+        "-c:v", "copy", ...(tag ? ["-tag:v", tag] : []), ...aArgs, "-fps_mode", "passthrough", "-max_muxing_queue_size", "4096", ...FRAG_MP4, "pipe:1"];
+      joinChild = lowerPriority(spawn(ffmpegPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
+      children.add(joinChild);
+      joinChild.stdout.pipe(stream);
+      let buffer = "";
+      let current = {};
+      joinChild.stderr.setEncoding("utf8");
+      joinChild.stderr.on("data", (text) => {
+        buffer += text;
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop();
+        for (const line of lines) {
+          const match = /^(\w+)=(.*)$/.exec(line.trim());
+          if (match && ["out_time_us", "out_time_ms", "out_time", "fps", "speed", "progress", "frame", "bitrate", "total_size", "dup_frames", "drop_frames", "stream_0_0_q"].includes(match[1])) {
+            current[match[1]] = match[2];
+            if (match[1] === "progress") {
+              const us = Number(current.out_time_us || current.out_time_ms);
+              if (Number.isFinite(us) && us > 0) outTimeSec = us / 1e6;
+              onProgress({ outTimeSec, fps: Number(current.fps) || 0, speed: parseFloat(current.speed) || 0 });
+              current = {};
+            }
+          } else if (line.trim()) {
+            errTail = `${errTail}${line}\n`.slice(-3000);
+          }
+        }
+      });
+      joinChild.on("error", reject);
+      joinChild.on("close", (code) => {
+        children.delete(joinChild);
+        resolve(code);
+      });
+    });
+    server.on("error", reject);
+  });
+
+  return {
+    stream,
+    tenBit,
+    get args() { return args; },
+    resumedAt: span,
+    async wait() {
+      try {
+        const code = await Promise.race([exited, pieceFailed]);
+        if (pieceErrors.length) throw encoderError("encoder-failed", "Bộ mã hoá dừng giữa chừng.", pieceErrors.join("\n"));
+        if (code !== 0) throw encoderError("encoder-failed", "Bộ mã hoá dừng giữa chừng.", errTail.trim());
+        return { outTimeSec };
+      } finally {
+        killAll();
+        server.close();
+      }
+    },
+    kill() {
+      killed = true;
+      killAll();
+      try { server.close(); } catch {}
+      stream.end();
     }
   };
 }
@@ -711,6 +952,8 @@ module.exports = {
   parseVmaf,
   analyze,
   encode,
+  encodeResume,
+  canResume,
   extractTextSubtitles,
   convertTextSubtitle,
   estimateSourceVideoBytes,

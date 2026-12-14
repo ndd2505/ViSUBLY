@@ -108,6 +108,23 @@ export async function recordPage(payload) {
   }
 }
 
+// A MEGA file or folder tab (app 1.9+): the app lists the videos of the link and downloads them itself.
+export async function sendMega(payload) {
+  const st = await probe();
+  if (!st.running) return { ok: false, code: 'not-running', error: 'Mở ViSUBLY trên máy tính trước' };
+  const token = await getToken();
+  if (!token || !st.paired) return { ok: false, code: 'not-paired', error: 'Chưa ghép nối với ViSUBLY' };
+  try {
+    const { status, json } = await post(st.port, '/v1/mega', payload, token);
+    if (status === 202 && json.ok) return { ok: true, message: 'Đã mở trong ViSUBLY: chọn video cần tải ở đó.' };
+    if (status === 401) return { ok: false, code: 'not-paired', error: 'Chưa ghép nối với ViSUBLY' };
+    if (status === 404) return { ok: false, code: 'unsupported', error: 'Cập nhật ViSUBLY lên bản mới để tải từ MEGA' };
+    return { ok: false, code: 'rejected', error: json.error || 'ViSUBLY từ chối yêu cầu' };
+  } catch {
+    return { ok: false, code: 'network', error: 'Lỗi mạng khi gửi tới ViSUBLY' };
+  }
+}
+
 // Asks the app to read a playlist: { ok, kind, variants, durationSec, isLive, isShort } or { ok:false, code }.
 export async function probeStream(payload) {
   const st = await cachedStatus();

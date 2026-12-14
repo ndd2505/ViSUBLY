@@ -32,6 +32,9 @@ const ITEMS_DIR = "items";
 const TMP_DIR = ".tmp";
 const MOVING_DIR = ".moving";
 const INCOMING_DIR = ".incoming";
+// Half-written encodes kept across a restart ("Nén tiếp", vault-resume.js): <random>.vsv / .mp4, referenced by the
+// kept queue; any other file in it is deleted once the queue has been read back (vault-ipc cleanResumeFiles).
+const RESUME_DIR = ".resume";
 // In a staged import that renamed the original in (no lock, same drive): { from, file }. Removed before the commit.
 const ORIGIN_FILE = ".origin.json";
 const MOVE_JOURNAL = ".move.json";
@@ -119,6 +122,23 @@ function isInside(child, parent) {
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 /** A title usable as a Windows file name (plain vaults keep readable names). */
+const GAP_KINDS = new Set(["none", "synced", "audio-squeezed", "video-squeezed", "mismatch"]);
+const GAP_LEVELS = new Set(["none", "note", "warn", "red"]);
+
+/** A gap report kept in an item's meta: { kind, missingSec, holes, level, driftSec, fixed, checkedAt }. */
+function cleanGaps(g) {
+  const num = (x) => (Number.isFinite(Number(x)) ? Math.round(Number(x) * 1000) / 1000 : 0);
+  return {
+    kind: GAP_KINDS.has(g.kind) ? g.kind : "none",
+    missingSec: Math.max(0, num(g.missingSec)),
+    holes: Math.max(0, Math.round(num(g.holes))),
+    level: GAP_LEVELS.has(g.level) ? g.level : "none",
+    driftSec: num(g.driftSec),
+    fixed: Boolean(g.fixed),
+    checkedAt: Math.max(0, Math.round(num(g.checkedAt)))
+  };
+}
+
 function safeFileStem(title) {
   let stem = String(title || "")
     .normalize("NFC")
@@ -692,7 +712,9 @@ class Vault {
       encode: meta.encode || null,
       source: meta.source ? { size: meta.source.size || 0, videoCodec: meta.source.videoCodec || "" } : null,
       // Hashed page / media keys of a download (download-dups.js): duplicate check in the download dialog.
-      srcKeys: meta.srcKeys && typeof meta.srcKeys === "object" ? { page: String(meta.srcKeys.page || ""), media: String(meta.srcKeys.media || "") } : null
+      srcKeys: meta.srcKeys && typeof meta.srcKeys === "object" ? { page: String(meta.srcKeys.page || ""), media: String(meta.srcKeys.media || "") } : null,
+      // Holes in the video (media-gaps.js), from the import or "Quét lại Kho".
+      gaps: meta.gaps && typeof meta.gaps === "object" ? cleanGaps(meta.gaps) : null
     };
   }
 
@@ -891,6 +913,9 @@ class Vault {
     }
     if (typeof patch.watched === "boolean") next.watched = patch.watched;
     if (typeof patch.group === "string") next.group = patch.group.trim().slice(0, 200);
+    // What "Quét lại Kho" found about holes in the video (media-gaps.js): numbers only.
+    if (patch.gaps === null) delete next.gaps;
+    else if (patch.gaps && typeof patch.gaps === "object") next.gaps = cleanGaps(patch.gaps);
     // Plain vaults keep the file name in step with the title.
     if (!next.encrypted && next.title !== meta.title) {
       const dir = this.itemDir(id);
@@ -1050,7 +1075,7 @@ async function resolveVaultFolder(dir) {
 
 /** Deletes every vault file in dir (items, staging, header, journal, lock), then the folder if it is empty. */
 async function removeVaultData(dir) {
-  for (const name of [ITEMS_DIR, TMP_DIR, MOVING_DIR, MOVE_JOURNAL, LOCK_FILE, FOLDERS_PLAIN, FOLDERS_SEALED, SET_DIR, HEADER_FILE, HEADER_BACKUP]) {
+  for (const name of [ITEMS_DIR, TMP_DIR, RESUME_DIR, MOVING_DIR, MOVE_JOURNAL, LOCK_FILE, FOLDERS_PLAIN, FOLDERS_SEALED, SET_DIR, HEADER_FILE, HEADER_BACKUP]) {
     await rmRetry(path.join(dir, name)).catch(() => {});
   }
   // Download staging: only when empty. A download still running there finishes, is refused by the moved vault
@@ -1118,6 +1143,7 @@ module.exports = {
   FOLDERS_SEALED,
   ITEMS_DIR,
   TMP_DIR,
+  RESUME_DIR,
   MOVING_DIR,
   INCOMING_DIR,
   ORIGIN_FILE,

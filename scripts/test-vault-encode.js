@@ -459,6 +459,44 @@ async function encodeTests() {
 }
 
 /**
+ * Hover previews of a Kho encode are read through a loopback server (vault-ipc previewSource). With mp4 (the
+ * 'mfra' index used) each clip seeks straight to its place; without it FFmpeg walks the fragments from the start
+ * for every clip (14/12: long videos ran past the 5 minute limit and the preview was skipped).
+ */
+async function previewSeekTest(file) {
+  const http = require("node:http");
+  const size = fs.statSync(file).size;
+  let served = 0; // bytes the clips read: the walk from the start reads most of the file once per clip
+  const server = http.createServer((req, res) => {
+    const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range || "");
+    const start = m ? Number(m[1]) : 0;
+    const end = m && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+    res.writeHead(m ? 206 : 200, { "Content-Length": end - start + 1, "Accept-Ranges": "bytes", ...(m ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {}), "Content-Type": "video/mp4" });
+    const body = fs.createReadStream(file, { start, end, highWaterMark: 16 * 1024 });
+    body.on("data", (d) => { served += d.length; });
+    res.on("close", () => body.destroy());
+    body.pipe(res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/video`;
+  try {
+    const withIndex = await enc.makePreview({ ffmpegPath, src: url, duration: 120, height: 90, sec: 15, mp4: true });
+    const withIndexBytes = served;
+    served = 0;
+    const without = await enc.makePreview({ ffmpegPath, src: url, duration: 120, height: 90, sec: 15, mp4: false });
+    check("preview of a Kho fMP4 through the loopback: made with the mfra index", withIndex.length > 1024 && without.length > 1024);
+    check("preview: the mfra index reads far less of the file", withIndexBytes * 2 < served, `${withIndexBytes} vs ${served} bytes (file ${size})`);
+    const mkv = path.join(path.dirname(file), "clip.mkv");
+    spawnSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-t", "20", "-c", "copy", mkv], { windowsHide: true });
+    const fromMkv = await enc.makePreview({ ffmpegPath, src: mkv, duration: 20, height: 90, sec: 10, mp4: false });
+    check("preview of an MKV (no mov-only option)", fromMkv.length > 1024);
+  } finally {
+    server.close();
+    if (server.closeAllConnections) server.closeAllConnections();
+  }
+}
+
+/**
  * The desktop player's 'sidx' view on a real fragmented MP4 written like the vault writes it (to a pipe):
  * FFmpeg (= Chromium's demuxer) must stop walking the fragments at open, and still read every packet.
  */
@@ -476,6 +514,7 @@ async function sidxRealTest() {
     const index = await hls.readFragmentIndex((o, l) => vc.readRange(reader, o, l), reader.size);
     const view = hls.sidxView(index, { fallbackDuration: 120 });
     check("real fMP4: index with ~240 fragments and a sidx view for video + audio", Boolean(index && index.fragments.length >= 230 && view && index.trackId > 0 && view.tracks.length === 2), JSON.stringify(index && { n: index.fragments.length, track: index.trackId }));
+    await previewSeekTest(src);
     if (!view) return;
     const out = path.join(tmp, "view.mp4");
     fs.writeFileSync(out, await readAll(hls.viewReader(reader, view)));

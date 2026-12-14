@@ -20,6 +20,8 @@ const { DeviceStore, AttemptLimiter } = require("./vault-device");
 const encoding = require("./vault-encode");
 const coverFetch = require("./cover-fetch");
 const hls = require("./vault-hls");
+const mediaGaps = require("./media-gaps");
+const vaultResume = require("./vault-resume");
 const { VaultRemote, parseRange } = require("./vault-remote");
 const { hideVaultFolder } = require("./vault-hide");
 const dups = require("./download-dups");
@@ -302,6 +304,8 @@ function setupVault(ctx) {
 
   const jobs = new VaultJobs({
     getVault: () => (status === "ready" ? vault : null),
+    // main.log: job failures (code, stage, FFmpeg's last lines) and preview failures; item ids only, never titles.
+    log: (level, message) => log(level, `jobs: ${message}`),
     onMoveDriveDone: (job) => afterMoveDrive(job),
     onImportState: (file, queued) => { if (ctx.onImportState) ctx.onImportState(file, queued); },
     onCheckDone: (job) => saveCheckResult(carryKept(job.result)),
@@ -310,6 +314,8 @@ function setupVault(ctx) {
     }),
     targetRule: () => settings().vaultTargetRule || "same",
     probe: (file) => probeMedia(file),
+    scanGaps: ({ file, probe, signal }) => gapScan(file, probe, signal),
+    itemGaps: (id) => itemGaps(id),
     makeThumb: (file, info) => makeThumbnail(file, info),
     trash: (file) => shell.trashItem(file),
     keepStaging: (file) => Boolean(heldStaging && store.samePath(heldStaging, file)),
@@ -338,6 +344,10 @@ function setupVault(ctx) {
       fallback: async (name) => encoding.fallbackEncoder(await encoding.detectEncoders(ctx.ffmpegPath), name),
       analyze: (opts) => encoding.analyze({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       encode: (opts) => encoding.encode({ ...opts, ffmpegPath: ctx.ffmpegPath }),
+      // "Nén tiếp" after a restart (vault-resume.js)
+      canResume: (name) => encoding.canResume(name),
+      encodeResume: (opts) => encoding.encodeResume({ ...opts, ffmpegPath: ctx.ffmpegPath }),
+      sourceFrames: (src) => (ctx.ffprobePath ? vaultResume.sourceFirstFrames(ctx.ffprobePath, src) : Promise.resolve(null)),
       extractSubtitles: (opts) => encoding.extractTextSubtitles({ ...opts, ffmpegPath: ctx.ffmpegPath }),
       convertSubtitle: ({ buffer, format, signal }) => encoding.convertTextSubtitle({ ffmpegPath: ctx.ffmpegPath, text: decodeSub(buffer), format, signal }),
       embedCover: (opts) => encoding.embedCover({ ...opts, ffmpegPath: ctx.ffmpegPath }),
@@ -389,7 +399,7 @@ function setupVault(ctx) {
       if (!ctx.ffprobePath) return resolve(null);
       let out = "";
       const child = spawn(ctx.ffprobePath, ["-v", "error", "-show_entries",
-        "format=duration,size,bit_rate,format_name:stream=index,codec_type,codec_name,codec_tag_string,width,height,pix_fmt,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,bit_rate,channels:stream_tags=language,title,BPS:stream_disposition=attached_pic",
+        "format=duration,size,bit_rate,format_name:stream=index,codec_type,codec_name,codec_tag_string,width,height,pix_fmt,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,bit_rate,channels,sample_rate,duration,nb_frames:stream_tags=language,title,BPS:stream_disposition=attached_pic",
         "-of", "json", file],
       { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
       const timer = setTimeout(() => { try { child.kill(); } catch {} }, 20000);
@@ -407,6 +417,9 @@ function setupVault(ctx) {
             return a > 0 && b > 0 ? a / b : 0;
           };
           const tags = (st) => st.tags || {};
+          const sound = streams.find((st) => st.codec_type === "audio");
+          // Samples per audio frame of the usual codecs: frames × this = how long the sound really is (media-gaps.js).
+          const spf = sound && Number(sound.sample_rate) > 0 ? ({ aac: 1024, mp3: 1152, ac3: 1536, eac3: 1536 }[sound.codec_name] || 0) / Number(sound.sample_rate) : 0;
           resolve({
             duration: Number(fmt.duration) || 0,
             size: Number(fmt.size) || 0,
@@ -421,6 +434,15 @@ function setupVault(ctx) {
             colorPrimaries: (video && video.color_primaries) || "",
             colorSpace: (video && video.color_space) || "",
             videoBitrate: video ? Number(video.bit_rate) || Number(tags(video).BPS) || 0 : 0,
+            // Per stream (MP4 / MOV give these; MKV / TS mostly do not): a hint of holes, see media-gaps.js suspect().
+            videoIndex: video ? Number(video.index) : -1,
+            audioIndex: sound ? Number(sound.index) : -1,
+            videoDuration: (video && Number(video.duration)) || 0,
+            audioDuration: (sound && Number(sound.duration)) || 0,
+            videoFrames: (video && Number(video.nb_frames)) || 0,
+            frameRate: video ? rate(video.r_frame_rate) : 0,
+            audioFrames: (sound && Number(sound.nb_frames)) || 0,
+            audioFrameSec: spf,
             audio: streams.filter((st) => st.codec_type === "audio").map((st) => ({
               codec: st.codec_name || "", channels: Number(st.channels) || 2, bitrate: Number(st.bit_rate) || Number(tags(st).BPS) || 0, language: tags(st).language || ""
             })),
@@ -434,6 +456,56 @@ function setupVault(ctx) {
         }
       });
     });
+  }
+
+  // ---- holes in videos (media-gaps.js) -----------------------------------------------------------------------
+  // One scan per file version, shared by the import dialog and the job (a packet scan of an MKV / TS reads the
+  // whole file). packets: false = the MP4 sample table only (instant), for the dialog's first pass.
+  const gapCache = new Map();
+  async function gapScan(file, probe, signal = null, { packets = true } = {}) {
+    let st;
+    try {
+      st = await fs.promises.stat(file);
+    } catch {
+      return null;
+    }
+    const key = `${path.resolve(file).toLowerCase()}|${st.size}|${st.mtimeMs}|${packets ? 1 : 0}`;
+    if (!gapCache.has(key)) {
+      const pending = mediaGaps.scanFile({ ffprobePath: ctx.ffprobePath, file, probe, signal, packets })
+        .catch(() => null)
+        .then((report) => {
+          if (!report) gapCache.delete(key);
+          return report;
+        });
+      gapCache.set(key, pending);
+      if (gapCache.size > 300) gapCache.delete(gapCache.keys().next().value);
+    }
+    return gapCache.get(key);
+  }
+
+  /**
+   * Holes of a video already in the Kho ("Quét lại Kho"), read through its own reader (decrypting): the fragment
+   * index of a Kho encode, the sample table of a kept MP4. null for other containers (MKV, TS kept as they were).
+   */
+  async function itemGaps(id) {
+    const v = vault;
+    if (!v) return null;
+    const { reader, meta } = await v.openVideo(id);
+    try {
+      const readAt = (offset, length) => vc.readRange(reader, offset, length);
+      if (!((meta.media && meta.media.fragmented) || MP4_EXTS.has(String(meta.ext || "").toLowerCase()))) return null;
+      const index = await hls.readFragmentIndex(readAt, reader.size).catch(() => null);
+      if (index) return await mediaGaps.scanFragmented(readAt, reader.size, index);
+      return await mediaGaps.scanMp4(readAt, reader.size);
+    } finally {
+      await Promise.resolve(reader.close()).catch(() => {});
+    }
+  }
+
+  /** What the dialog shows of a scan (no times of the holes). */
+  function gapSummary(report) {
+    if (!report) return null;
+    return { kind: report.kind, missingSec: report.missingSec, holes: report.holes, level: report.level, driftSec: report.driftSec, fixable: Boolean(report.fix) };
   }
 
   /** Cover of a new item: the file's embedded cover art (downloads get the page image), else a frame ~10 % in. */
@@ -1064,6 +1136,12 @@ function setupVault(ctx) {
           });
         }
         if (info && info.error === "no-video") return { ...entry, error: { code: "not-video", message: "Không có hình video." } };
+        // Holes (segments the server never sent): instant for MP4; anything else the dialog asks vault:scanGaps for.
+        if (info) {
+          const report = await gapScan(c.path, info, null, { packets: false });
+          if (report) entry.gaps = gapSummary(report);
+          else if (mediaGaps.suspect(info)) entry.gaps = { pending: true };
+        }
         const quick = await quickFingerprint(c.path, stat.size);
         if (existing.has(quick)) entry.duplicateOf = existing.get(quick);
         if (multi) {
@@ -1107,7 +1185,9 @@ function setupVault(ctx) {
     const v = requireVault();
     v.requireUnlocked();
     const meta = await v.readMeta(id);
-    if (!meta.encrypted) return { input: path.join(v.itemDir(id), meta.video), close: async () => {} };
+    // mp4: the mov demuxer reads it, so FFmpeg may use its 'mfra' index to seek (vault-encode.js makePreview).
+    const mp4 = /^\.(mp4|m4v|mov)$/i.test(String(meta.ext || "")) || /(^|,)(mov|mp4)(,|$)/.test(String((meta.media && meta.media.container) || ""));
+    if (!meta.encrypted) return { input: path.join(v.itemDir(id), meta.video), mp4, close: async () => {} };
     const token = crypto.randomBytes(16).toString("hex");
     const server = http.createServer(async (req, res) => {
       if (req.url !== `/${token}/video` || !vault || vault !== v || !v.hasKey) {
@@ -1150,6 +1230,7 @@ function setupVault(ctx) {
     });
     return {
       input: `http://127.0.0.1:${server.address().port}/${token}/video`,
+      mp4,
       close: () => new Promise((resolve) => {
         server.close(() => resolve());
         if (server.closeAllConnections) server.closeAllConnections();
@@ -1711,6 +1792,37 @@ function setupVault(ctx) {
     if (queueTimer.unref) queueTimer.unref();
   }
 
+  /**
+   * "Nén tiếp": the half-written encodes in each drive's .resume folder that no job refers to any more (the queue
+   * was read back, or there was none) are deleted. Only once the kept queue was read: before the PIN it waits.
+   */
+  async function cleanResumeFiles() {
+    if (!vault) return;
+    const used = new Set();
+    for (const j of jobs.jobs) {
+      const r = j.resume;
+      if (!r) continue;
+      for (const file of [r.file, r.prev && r.prev.file]) if (file) used.add(path.resolve(file).toLowerCase());
+    }
+    const dirs = vault.entries ? vault.entries.filter((e) => e.vault).map((e) => e.dir) : [vault.dir];
+    let removed = 0;
+    for (const dir of dirs) {
+      const folder = path.join(dir, store.RESUME_DIR);
+      let names = [];
+      try {
+        names = await fs.promises.readdir(folder);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!/^[0-9a-f]{32}\.(vsv|mp4)$/.test(name) || used.has(path.resolve(folder, name).toLowerCase())) continue;
+        await fs.promises.rm(path.join(folder, name), { force: true }).then(() => { removed += 1; }, () => {});
+      }
+      await fs.promises.rmdir(folder).catch(() => {}); // only when empty
+    }
+    if (removed) log("info", `half-written encodes no job needs any more: ${removed} deleted`);
+  }
+
   /** After open / unlock: the queue kept at the last quit comes back in its old order (once per Kho). */
   async function maybeRestoreQueue() {
     if (!vault || status !== "ready" || restoredFor === vault.keyId) return;
@@ -1720,6 +1832,7 @@ function setupVault(ctx) {
     } catch {}
     if (!data || data.keyId !== vault.keyId) {
       restoredFor = vault.keyId;
+      await cleanResumeFiles();
       return;
     }
     let list = data.jobs;
@@ -1734,10 +1847,14 @@ function setupVault(ctx) {
     }
     restoredFor = vault.keyId;
     if (Array.isArray(list) && Array.isArray(data.live)) list = list.filter((d) => d && data.live.includes(d.qid));
-    if (!Array.isArray(list) || !list.length) return;
+    if (!Array.isArray(list) || !list.length) {
+      await cleanResumeFiles();
+      return;
+    }
     // Half-written exports of a job that was running: decrypted bytes, deleted before it starts again.
     for (const d of list) if (d && d.interrupted && Array.isArray(d.partPaths)) for (const p of d.partPaths) if (typeof p === "string" && /\.part$/.test(p)) fs.rmSync(p, { force: true });
     const ids = jobs.restore(list);
+    await cleanResumeFiles();
     // A move between drives cut off by the quit: asked again ("Chuyển tiếp"), never resumed on its own (bảng O).
     const moves = list
       .filter((d) => d && d.type === "move-drive" && Array.isArray(d.items) && d.items.length && d.options && vault.hasMember(d.options.to))
@@ -1759,7 +1876,9 @@ function setupVault(ctx) {
     restoredInfo = {
       at: Number(data.savedAt) || 0,
       count: ids.length,
-      restarted: list.filter((d) => d && d.interrupted && d.type !== "move-drive").map((d) => String(d.name || "")).filter(Boolean).slice(0, 5),
+      restarted: list.filter((d) => d && d.interrupted && d.type !== "move-drive" && !(d.resume && d.resume.file)).map((d) => String(d.name || "")).filter(Boolean).slice(0, 5),
+      // "Nén tiếp": encodes that go on where they stopped (the job's card says from where)
+      continued: list.filter((d) => d && d.interrupted && d.resume && d.resume.file).map((d) => String(d.name || "")).filter(Boolean).slice(0, 5),
       waited: Boolean(data.sealed && waitedForPin)
     };
     log("info", `vault queue restored: ${ids.length} job(s)`);
@@ -1874,7 +1993,8 @@ function setupVault(ctx) {
     return bases.map((b) => path.join(b, store.INCOMING_DIR)).filter((d) => fs.existsSync(d));
   }
 
-  function importDownload({ file, title = "", format, quality, downloadId, group = "", srcKeys = null, memberNote = "" }) {
+  /** gapsConfirmed: "Vẫn lưu" was clicked on the download's warning (an unattended one asks again in Tiến trình). */
+  function importDownload({ file, title = "", format, quality, downloadId, group = "", srcKeys = null, memberNote = "", gapsConfirmed = false }) {
     requireReadyForDownloads();
     if (!file || !vault.isIncoming(file)) {
       throw vc.vaultError("bad-source", "File tải về không nằm trong thư mục chờ của Kho riêng.");
@@ -1887,7 +2007,7 @@ function setupVault(ctx) {
     const folder = String(group || "").trim().slice(0, 200);
     // Stored on the drive it was downloaded to (no copy across drives): the drive was picked when it started.
     const memberId = vault.isVaultSet ? vault.memberIdOf(file) : "";
-    const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download", size, group: folder, srcKeys, memberId, memberNote: memberNote ? String(memberNote) : "" }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
+    const [jobId] = jobs.enqueueImport([{ path: file, title, origin: "download", size, group: folder, srcKeys, memberId, memberNote: memberNote ? String(memberNote) : "", gapsConfirmed: gapsConfirmed === true }], { format: chosenFormat, quality: chosenQuality, discardSource: true });
     if (!jobId) throw vc.vaultError("busy", "Video này đang được chuyển vào Kho riêng.");
     // Duration for the queue's time estimate (the import itself probes again when it runs).
     probeMedia(file).then((info) => { if (info && info.duration > 0) jobs.setJobInfo(jobId, { duration: info.duration, fps: info.fps, height: info.height }); }).catch(() => {});
@@ -1935,9 +2055,10 @@ function setupVault(ctx) {
     session.onJobsIdle();
     broadcast();
     const w = ctx.getMainWindow();
-    if ((counts.done || counts.failed) && settings().notifyOnComplete !== false && Notification.isSupported() && (!w || !w.isFocused())) {
+    if ((counts.done || counts.failed || counts.waiting) && settings().notifyOnComplete !== false && Notification.isSupported() && (!w || !w.isFocused())) {
       // Never put video names in notifications: the vault may be private.
-      const body = counts.failed ? `Xong ${counts.done} việc, ${counts.failed} việc bị lỗi.` : `Đã xong ${counts.done} việc.`;
+      const waiting = counts.waiting ? ` ${counts.waiting} video chờ bạn xác nhận (thiếu nhiều đoạn).` : "";
+      const body = `${counts.failed ? `Xong ${counts.done} việc, ${counts.failed} việc bị lỗi.` : `Đã xong ${counts.done} việc.`}${waiting}`;
       try { new Notification({ title: "Kho riêng", body, icon: ctx.notificationIcon }).show(); } catch {}
     }
   });
@@ -2307,6 +2428,13 @@ function setupVault(ctx) {
     session.touch();
     return prepareImport(arg);
   });
+  // The slow scan (whole file) of a video the dialog marked gaps.pending.
+  handle("vault:scanGaps", async ({ path: file }) => {
+    requireOpen();
+    if (typeof file !== "string" || !path.isAbsolute(file)) return { gaps: null };
+    const info = await probeMedia(file);
+    return { gaps: gapSummary(await gapScan(file, info)) };
+  });
   handle("vault:pickSources", async ({ folders = false } = {}) => {
     const w = ctx.getMainWindow();
     const options = folders
@@ -2352,7 +2480,9 @@ function setupVault(ctx) {
         subtitles: (f.subtitles || []).map((s) => (typeof s === "string" ? s : s && s.path)).filter((s) => typeof s === "string" && path.isAbsolute(s)),
         // A drive of this Kho picked in the dialog; anything else -> the rules decide when the job runs.
         memberId: v.isVaultSet && typeof f.memberId === "string" && v.entries.some((e) => e.id === f.memberId) ? f.memberId : "",
-        memberNote: typeof f.memberNote === "string" ? f.memberNote : ""
+        memberNote: typeof f.memberNote === "string" ? f.memberNote : "",
+        // The dialog showed that over 5 minutes are missing and "Vẫn chuyển" was chosen.
+        gapsConfirmed: f.gapsConfirmed === true
       }));
     const q = QUALITIES.includes(quality) ? quality : settings().vaultQuality || "visual";
     if (FORMATS.includes(format)) await ctx.saveSettings({ vaultFormat: format, vaultQuality: q });
@@ -2365,6 +2495,13 @@ function setupVault(ctx) {
     return { dir: result.filePaths[0], free: await freeFor(result.filePaths[0]) };
   });
   // "Tạo cho N video" in Cài đặt: previews for the given ids (default: every item without one of the set length).
+  // "Quét lại Kho" (Cài đặt › Kho riêng): holes / sound out of step in every video + the missing previews.
+  handle("vault:rescan", async () => {
+    const v = requireOpen();
+    const items = (await v.listItems()).filter((item) => !item.broken);
+    const jobIds = jobs.enqueueRescan(items.map((item) => item.id), { sec: settings().vaultPreviewSec || 15, previews: settings().vaultPreview !== false });
+    return { jobIds, count: items.length };
+  });
   handle("vault:makePreviews", async ({ ids = null } = {}) => {
     const v = requireOpen();
     const sec = settings().vaultPreviewSec || 15;
@@ -2566,6 +2703,7 @@ function setupVault(ctx) {
   handle("vault:jobs", async () => ({ jobs: jobs.list() }));
   handle("vault:cancelJob", async ({ id }) => ({ changed: jobs.cancel(id) }));
   handle("vault:retryJob", async ({ id }) => ({ changed: jobs.retry(id) }));
+  handle("vault:confirmJob", async ({ id }) => ({ changed: jobs.confirm(String(id || "")) }));
   handle("vault:prioritizeJob", async ({ id, now = false }) => {
     const result = jobs.prioritize(id, { now: Boolean(now) });
     return { changed: Boolean(result), preempted: result ? result.preempted : null };
@@ -2638,6 +2776,10 @@ function setupVault(ctx) {
     /** For airplay-server.js: list + media routes of the vault on the phone; emits "changed". */
     remote,
     isBusy: () => jobs.isActive(),
+    // The tray menu while the window is hidden ("Chạy ẩn", background-tray.js)
+    jobsPaused: () => Boolean(jobs.paused),
+    pauseJobs: () => jobs.pauseAll(),
+    resumeJobs: () => jobs.resumeAll(),
     shutdown() {
       if (!quitting) saveQueueNow();
       clearInterval(drivesTimer);

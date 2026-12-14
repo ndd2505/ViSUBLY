@@ -473,6 +473,9 @@ def run_ffmpeg_with_retry_events(
         current = core.remove_option_pair(current, option)
 
 
+# Visubly (14/12): no "-bsf:a aac_adtstoasc" in the copy commands. FFmpeg's MP4 muxer adds it by itself for ADTS AAC
+# (MPEG-TS, HLS), and forcing it stops the whole copy for any other sound: a direct MP4 with MP3 sound failed at once
+# ("Codec 'mp3' is not supported by the bitstream filter") and the app called the link unreadable.
 def build_direct_ffmpeg_command(item: dict[str, Any], ffmpeg: str, output: Path) -> list[str]:
     headers = core.headers_for_ffmpeg(list(item["headers"]))
     command = [
@@ -507,8 +510,6 @@ def build_direct_ffmpeg_command(item: dict[str, Any], ffmpeg: str, output: Path)
             str(item["selected_url"]),
             "-c",
             "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
             str(output),
         ]
     )
@@ -563,22 +564,19 @@ def run_local_segment_fallback_events(
                     ledger=temp_dir / LEDGER_NAME,
                 )
             except fastdl.MissingPieces as exc:
-                check_missing(exc.missing, exc.total)
                 missing = set(exc.missing)
-            for index, path in enumerate(segment_paths):
-                if index in missing:
-                    continue
-                data = path.read_bytes()
-                unwrapped = core.strip_segment_wrapper(data)
-                if unwrapped != data:
-                    path.write_bytes(unwrapped)
+            # Unwrap every segment (TS hidden after a PNG) and make sure there is video in it.
+            bad = recheck_segments(jobs, [i for i in range(len(jobs)) if i not in missing], header_lines, temp_dir,
+                                   emitter, item, expect_ts=True, unwrap=True)
+            missing |= set(bad)
             if missing:
+                check_missing(sorted(missing), len(segments))
                 starts, position = {}, 0.0
                 for index, segment in enumerate(segments):
                     starts[index] = position
                     position += float(segment.get("duration") or 0.0)
                 gaps = [(starts[i], float(segments[i].get("duration") or 0.0)) for i in sorted(missing)]
-                report_missing(emitter, item, gaps, len(segments))
+                report_missing(emitter, item, gaps, len(segments), bad=len(bad))
         else:
             def download_segment(index: int, segment: dict[str, Any]) -> int:
                 data = core.fetch_bytes_with_retry(
@@ -629,8 +627,6 @@ def run_local_segment_fallback_events(
             str(combined_ts),
             "-c",
             "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
             str(output),
         ]
         return run_ffmpeg_with_retry_events(
@@ -644,8 +640,11 @@ def run_local_segment_fallback_events(
         emitter.emit("error", phase="download_segments", item_id=item["id"], message=str(exc))
         return 1
     finally:
-        # Visubly: a run that failed while downloading keeps its parts, Thử lại continues from them.
-        if downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
+        # Visubly: a run that failed while downloading keeps its parts, Thử lại continues from them; so
+        # does one saved with over 5 minutes missing, until the app hears "Vẫn lưu" (keep_for_review).
+        if downloaded and item.get("_keep_parts"):
+            keep_for_review(temp_dir, emitter, item, drop=(combined_ts,))
+        elif downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
             try:
                 shutil.rmtree(temp_dir)
             except OSError as exc:
@@ -706,24 +705,97 @@ def reuse_work_dir(temp_dir: Path, jobs: list[tuple[str, Path, str | None]], kee
     marker.write_text(signature, encoding="utf-8")
 
 
-# Visubly: a few segments deleted from the server (404 on every try) don't sink a whole download:
-# the video is saved without them (a gap of their length, timestamps unchanged) and the item says
-# what is missing. More than this share and failing beats a video full of holes.
-MISSING_MAX_SHARE = 0.02
-MISSING_MAX_COUNT = 20
+# Visubly: segments deleted from the server (404 on every try) or that came back without video
+# don't sink a whole download: the video is saved without them (a gap of their length, timestamps
+# unchanged, so the picture freezes and the sound is silent there) and the item says what is
+# missing. How much is too much is the user's call (14/12): under 2 minutes a note, 2 to 5 minutes
+# a yellow warning, over 5 minutes the app asks ("Vẫn lưu" by default) and the parts stay until it
+# has its answer (REVIEW_SECONDS). Only a video that would be mostly holes fails here.
+MISSING_MAX_SHARE = 0.5
+REVIEW_SECONDS = 300
 
 
 class SourceIncomplete(Exception):
-    """Too many segments are gone from the server, or a key / init map is: no usable video."""
+    """Most segments are gone from the server, or a key / init map is: no usable video."""
 
 
 def check_missing(missing: list[int], total: int) -> None:
     count = len(missing)
-    if count > MISSING_MAX_COUNT or count > total * MISSING_MAX_SHARE:
+    if count > total * MISSING_MAX_SHARE:
         raise SourceIncomplete(
-            f"Source incomplete: the server no longer has {count} of {total} segments (HTTP 404), "
-            "too many to save the video without them."
+            f"Source incomplete: {count} of {total} segments are gone from the server or hold no video, "
+            "more than half of the video."
         )
+
+
+def recheck_segments(
+    jobs: list[tuple[str, Path, str | None]],
+    check: list[int],
+    header_lines: list[str],
+    temp_dir: Path,
+    emitter: EventEmitter,
+    item: dict[str, Any],
+    *,
+    expect_ts: bool,
+    unwrap: bool,
+) -> dict[int, str]:
+    """Visubly: the segments in check must hold video (fastdl.bad_segment; unwrap: the TS hidden
+    after a PNG is cut out first). A bad one is fetched once more, with two connections (a busy CDN
+    answering with something else); returns {job index: reason} for those still bad. They are taken
+    off the ledger, so Thử lại asks the server again."""
+
+    def problem(index: int) -> str | None:
+        path = jobs[index][1]
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return "not saved"
+        if unwrap:
+            unwrapped = core.strip_segment_wrapper(data)
+            if unwrapped != data:
+                path.write_bytes(unwrapped)
+                data = unwrapped
+        return fastdl.bad_segment(data, expect_ts)
+
+    bad = {}
+    for index in check:
+        reason = problem(index)
+        if reason:
+            bad[index] = reason
+    if not bad:
+        return {}
+    reasons = ", ".join(sorted(set(bad.values())))
+    emitter.emit("warning", phase="download_segments", item_id=item["id"],
+                 message=f"{len(bad)}/{len(check)} segments came back without video ({reasons}); fetching them once more.")
+    ledger = temp_dir / LEDGER_NAME
+    again = [jobs[i] for i in sorted(bad)]
+    fastdl.forget_pieces(ledger, again)
+    try:
+        fastdl.download_all(again, header_lines, 2, work_dir=temp_dir, fetch_one=strict_fetch(header_lines), ledger=ledger)
+    except fastdl.MissingPieces:
+        pass  # gone now: still bad below
+    except Exception as exc:  # network trouble: what did not come back stays bad
+        emitter.emit("warning", phase="download_segments", item_id=item["id"], message=f"Fetching them again failed: {exc}.")
+    still = {}
+    for index in sorted(bad):
+        reason = problem(index)
+        if reason:
+            still[index] = reason
+    if still:
+        fastdl.forget_pieces(ledger, [jobs[i] for i in still])
+    emitter.emit("log", phase="download_segments", item_id=item["id"],
+                 message=f"Fetched again: {len(bad) - len(still)} fine now, {len(still)} still without video.")
+    return still
+
+
+def keep_for_review(temp_dir: Path, emitter: EventEmitter, item: dict[str, Any], drop: tuple[Path, ...] = ()) -> None:
+    """Visubly: saved with over REVIEW_SECONDS missing. The parts stay until the app hears "Vẫn lưu"
+    (it removes them) or "Xoá" (Thử lại then fetches only what is missing). Files in drop (the joined
+    copy) go now."""
+    for path in drop:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    emitter.emit("log", phase="cleanup", item_id=item["id"], message="Downloaded parts kept until the missing parts are reviewed.")
 
 
 def clock(seconds: float) -> str:
@@ -731,27 +803,31 @@ def clock(seconds: float) -> str:
     return f"{whole // 3600}:{whole // 60 % 60:02d}:{whole % 60:02d}"
 
 
-def report_missing(emitter: EventEmitter, item: dict[str, Any], gaps: list[tuple[float, float]], total: int) -> None:
-    """gaps: (start, duration) in seconds of each segment left out."""
+def report_missing(emitter: EventEmitter, item: dict[str, Any], gaps: list[tuple[float, float]], total: int, *, bad: int = 0) -> None:
+    """gaps: (start, duration) in seconds of each segment left out; bad of them came back without
+    video (the rest: 404 on every try). Over REVIEW_SECONDS the parts are kept (keep_for_review)."""
     seconds = sum(duration for _, duration in gaps)
     starts = [start for start, _ in gaps]
+    review = seconds > REVIEW_SECONDS
+    if review:
+        item["_keep_parts"] = True
     emitter.emit(
         "missing_segments",
         item_id=item["id"],
         count=len(gaps),
+        bad=bad,
         total=total,
         seconds=round(seconds, 1),
         at=[round(start, 1) for start in starts[:50]],
+        kept_parts=review,
     )
     where = ", ".join(clock(start) for start in starts[:12]) + (", …" if len(starts) > 12 else "")
+    why = f"{len(gaps) - bad} gone from the server (HTTP 404), {bad} without video" if bad else "gone from the server (HTTP 404 on every try)"
     emitter.emit(
         "warning",
         phase="download_segments",
         item_id=item["id"],
-        message=(
-            f"The server no longer has {len(gaps)}/{total} segments (HTTP 404 on every try); "
-            f"saved without them, {round(seconds)} s missing at {where}."
-        ),
+        message=f"{len(gaps)}/{total} segments missing ({why}); saved without them, {round(seconds)} s missing at {where}.",
     )
 
 
@@ -867,6 +943,7 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
     temp_dir = item_work_dir(temp_root, "hlsfast_", item)
     downloaded = False
     gaps: list[tuple[float, float]] = []
+    gone: list[int] = []
     try:
         local, jobs = fastdl.localize_playlist(playlist_url, text, temp_dir)
         reuse_work_dir(temp_dir, jobs, keep=(local.name,))
@@ -882,14 +959,22 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
                 ledger=temp_dir / LEDGER_NAME,
             )
         except fastdl.MissingPieces as exc:
-            check_missing(exc.missing, exc.total)
+            gone = list(exc.missing)
+        # Media segments that came back without video (an error page; no TS in a plain TS playlist).
+        names = {line.strip() for line in local.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")}
+        plain_ts = "METHOD=AES-128" not in text and "#EXT-X-MAP" not in text
+        media = [i for i, job in enumerate(jobs) if job[1].name in names and i not in gone]
+        bad = recheck_segments(jobs, media, header_lines, temp_dir, emitter, item, expect_ts=plain_ts, unwrap=plain_ts)
+        missing = sorted(set(gone) | set(bad))
+        if missing:
+            check_missing(missing, len(jobs))
             try:
-                gaps = fastdl.drop_segments(local, {jobs[i][1].name for i in exc.missing})
-            except ValueError:
+                gaps = fastdl.drop_segments(local, {jobs[i][1].name for i in missing})
+            except ValueError as exc:
                 raise SourceIncomplete(
                     "Source incomplete: the server no longer has a key or init map the video needs (HTTP 404)."
                 ) from exc
-            report_missing(emitter, item, gaps, len(jobs))
+            report_missing(emitter, item, gaps, len(jobs), bad=len(bad))
         downloaded = True
         emitter.emit("phase", phase="download_segments", status="completed", item_id=item["id"])
         command = [
@@ -898,11 +983,13 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
             "-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL", "-extension_picky", "0",
             "-protocol_whitelist", "file,crypto",
             *gap_input_options(gaps),
-            "-i", str(local), "-c", "copy", "-bsf:a", "aac_adtstoasc", str(output),
+            "-i", str(local), "-c", "copy", str(output),
         ]
         return run_ffmpeg_with_retry_events(command, duration, emitter, phase="mux_ts_to_mp4", item_id=str(item["id"]))
     finally:
-        if downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
+        if downloaded and item.get("_keep_parts"):
+            keep_for_review(temp_dir, emitter, item)
+        elif downloaded or not keep_parts_for_retry(temp_dir, emitter, item):
             shutil.rmtree(temp_dir, ignore_errors=True)
             with contextlib.suppress(OSError):
                 temp_root.rmdir()
@@ -1002,7 +1089,8 @@ def run_download(args: argparse.Namespace, emitter: EventEmitter) -> int:
         )
 
     if result == 0:
-        drop_work_dirs(item)
+        if not item.get("_keep_parts"):
+            drop_work_dirs(item)
         emitter.emit("done", item_id=item["id"], output=str(output.resolve()))
     else:
         emitter.emit("failed", item_id=item["id"], output=str(output), exit_code=result)

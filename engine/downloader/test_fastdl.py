@@ -335,5 +335,109 @@ class DropSegments(unittest.TestCase):
         with self.assertRaises(ValueError):
             fastdl.drop_segments(local, {jobs[0][1].name})
 
+TS = bytes([0x47] + [0] * 187) * 30
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 200 + b"IEND\xaeB`\x82"
+
+
+class BadSegments(unittest.TestCase):
+    """Segments a CDN answered 200 for without video in them (13/12: ~10 % of three downloads)."""
+
+    def test_plain_ts_is_fine(self) -> None:
+        self.assertIsNone(fastdl.bad_segment(TS, True))
+
+    def test_picture_without_ts_is_bad(self) -> None:
+        self.assertEqual(fastdl.bad_segment(PNG + b"\0" * 4000, True), "no MPEG-TS")
+
+    def test_error_page_and_empty(self) -> None:
+        self.assertEqual(fastdl.bad_segment(b"  <html><body>503</body></html>" + b" " * 400, False), "error page")
+        self.assertEqual(fastdl.bad_segment(b'{"Code":"NoSuchKey"}' + b" " * 400, True), "error page")
+        self.assertEqual(fastdl.bad_segment(b"", False), "empty")
+
+    def test_encrypted_or_fmp4_only_checked_for_error_pages(self) -> None:
+        self.assertIsNone(fastdl.bad_segment(bytes(range(256)) * 10, False))
+
+    def test_forget_pieces_takes_them_off_the_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            jobs = [("https://x/a.ts", folder / "a.ts", None), ("https://x/b.ts", folder / "b.ts", None)]
+            for _, path, _ in jobs:
+                path.write_bytes(TS)
+            ledger = folder / "done.list"
+            ledger.write_text("a.ts|\nb.ts|\n", encoding="utf-8")
+            fastdl.forget_pieces(ledger, [jobs[1]])
+            self.assertEqual(ledger.read_text(encoding="utf-8").split(), ["a.ts|"])
+            self.assertTrue(jobs[0][1].exists())
+            self.assertFalse(jobs[1][1].exists())
+
+
+class Runner(unittest.TestCase):
+    """hls2mp4_runner: segments without video are fetched once more, then left out like a 404."""
+
+    def setUp(self) -> None:
+        import hls2mp4_runner as runner
+        self.runner = runner
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.events: list[tuple[str, dict]] = []
+        outer = self
+
+        class Emitter:
+            def emit(self, event: str, **payload) -> None:
+                outer.events.append((event, payload))
+
+        self.emitter = Emitter()
+        self.saved = fastdl.download_all
+
+    def tearDown(self) -> None:
+        fastdl.download_all = self.saved
+        self.tmp.cleanup()
+
+    def jobs(self, n: int) -> list:
+        return [(f"https://cdn/s{i}.png", self.dir / f"segment_{i:06d}.ts", None) for i in range(n)]
+
+    def test_bad_segment_fetched_again_and_fixed(self) -> None:
+        jobs = self.jobs(3)
+        jobs[0][1].write_bytes(PNG + TS)
+        jobs[1][1].write_bytes(PNG + b"\0" * 3000)  # the picture only
+        jobs[2][1].write_bytes(TS)
+        (self.dir / "done.list").write_text("".join(f"{p.name}|\n" for _, p, _ in jobs), encoding="utf-8")
+        calls = []
+
+        def fake(again, *args, **kwargs):
+            calls.append([p.name for _, p, _ in again])
+            for _, path, _ in again:
+                path.write_bytes(PNG + TS)
+
+        fastdl.download_all = fake
+        still = self.runner.recheck_segments(jobs, [0, 1, 2], [], self.dir, self.emitter, {"id": "t"}, expect_ts=True, unwrap=True)
+        self.assertEqual(still, {})
+        self.assertEqual(calls, [["segment_000001.ts"]])
+        self.assertEqual(jobs[0][1].read_bytes(), TS)  # unwrapped in place
+        self.assertEqual(jobs[1][1].read_bytes(), TS)
+
+    def test_still_bad_is_left_out_and_forgotten(self) -> None:
+        jobs = self.jobs(2)
+        jobs[0][1].write_bytes(TS)
+        jobs[1][1].write_bytes(PNG)
+        (self.dir / "done.list").write_text("segment_000000.ts|\nsegment_000001.ts|\n", encoding="utf-8")
+        fastdl.download_all = lambda again, *a, **k: [p.write_bytes(PNG) for _, p, _ in again]
+        still = self.runner.recheck_segments(jobs, [0, 1], [], self.dir, self.emitter, {"id": "t"}, expect_ts=True, unwrap=True)
+        self.assertEqual(list(still), [1])
+        self.assertEqual((self.dir / "done.list").read_text(encoding="utf-8").split(), ["segment_000000.ts|"])
+
+    def test_thresholds_by_share_and_review(self) -> None:
+        self.runner.check_missing(list(range(40)), 100)  # 40 % missing: saved, the app asks
+        with self.assertRaises(self.runner.SourceIncomplete):
+            self.runner.check_missing(list(range(51)), 100)
+        item = {"id": "t"}
+        self.runner.report_missing(self.emitter, item, [(0.0, 10.0)] * 31, 100, bad=30)
+        event = [p for e, p in self.events if e == "missing_segments"][0]
+        self.assertEqual((event["count"], event["bad"], event["seconds"], event["kept_parts"]), (31, 30, 310.0, True))
+        self.assertTrue(item.get("_keep_parts"))
+        small = {"id": "u"}
+        self.runner.report_missing(self.emitter, small, [(0.0, 10.0)] * 12, 100)
+        self.assertFalse(small.get("_keep_parts"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

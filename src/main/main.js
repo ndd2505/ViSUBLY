@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard, globalShortcut } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard, globalShortcut, Tray, Menu } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -15,6 +15,7 @@ const { setupUpscale } = require("./upscale-ipc");
 const { setupVault, SCHEME: VAULT_SCHEME, SCHEME_PRIVILEGES: VAULT_SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings } = require("./vault-ipc");
 const { isVaultFolderSync } = require("./vault-store");
 const dups = require("./download-dups");
+const megaLinks = require("./mega");
 const { lowerPriority } = require("./proc-priority");
 const { createSeekPreviewStore } = require("./seek-preview");
 const { decodeSubtitleBuffer } = require("./subtitle-text");
@@ -23,6 +24,7 @@ const { LibraryIndex, libraryId } = require("./library-index");
 const { TvStreamer } = require("./tv-stream");
 const { TvPreviewStore } = require("./tv-preview");
 const { createAfterAll, powerCommand } = require("./after-all");
+const { createBackgroundTray } = require("./background-tray");
 
 // Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
 // before the app is ready; "stream" lets <video> request byte ranges (seeking).
@@ -103,6 +105,10 @@ const defaultSettings = Object.freeze({
   notifyOnComplete: true,
   // "Giữ máy chạy tới khi xong": no system sleep while downloads or vault jobs run (screen may turn off / lock).
   keepAwakeUntilDone: true,
+  // The window's X while work runs (downloads, Kho riêng, upscale): "ask" (dialog), "hide" (keep running from the
+  // notification area, background-tray.js) or "quit" (stop it; the vault queue and downloads go on at the next start).
+  // With nothing running X always quits.
+  closeAction: "ask",
   seasonalTheme: true, // logo + launch screen follow Giáng sinh / Tết Dương lịch / Tết Âm lịch (src/renderer/season.js)
   saveResume: true, // "Lưu vị trí xem tiếp" for ordinary videos (PC + iPhone); Kho riêng always keeps its own
   // Last choice of the capture dialog's “Gắn ảnh bìa” box (shown only with “Lưu thẳng vào Kho riêng”): MP4 downloads
@@ -125,6 +131,7 @@ const defaultSettings = Object.freeze({
   ...VAULT_SETTING_DEFAULTS
 });
 const themeModes = new Set(["dark", "light", "system"]);
+const closeActions = new Set(["ask", "hide", "quit"]);
 const ignoreShortVideoChoices = new Set([0, 30, 60, 120, 300]);
 const themeBackgrounds = { dark: "#0E0C12", light: "#F2EFE8" };
 // Finished items stay listed until the user clears them; keep the newest ones only.
@@ -138,6 +145,10 @@ const downloadQueue = {
   localWorkers: defaultSettings.segmentWorkers
 };
 let downloadStateFlushTimer = null;
+// MEGA "hạn mức tải": until then no MEGA row starts (one limit for the whole computer). queueWakeTimer starts
+// the queue again when the earliest waiting row may go.
+let megaQuotaUntil = 0;
+let queueWakeTimer = null;
 let downloadPersistTimer = null;
 const activeNotifications = new Set();
 
@@ -303,15 +314,20 @@ function createWindow() {
     return { action: "deny" };
   });
   // Closing while a video is being upscaled or moved into the vault asks first.
+  // While work runs: ask (dialog with "Chạy ẩn"), go to the tray or quit, per Cài đặt › Khi bấm nút đóng.
   mainWindow.on("close", (event) => {
     if (closeConfirmed) return;
     const info = closeRequestInfo();
     if (!info) return;
     event.preventDefault();
+    if (settings.closeAction === "hide") return hideToTray();
+    if (settings.closeAction === "quit") return void quitNow();
     sendToRenderer("app:close-request", info);
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   });
+  // Shown again (tray click, second launch, a notification, a link from Chrome): the tray icon goes.
+  mainWindow.on("show", () => { if (backgroundTray) backgroundTray.hide(); });
   // Hidden "Ghi từ trình phát" page windows must not keep the app running once the main window is gone.
   mainWindow.on("closed", () => { if (pageRecorder) pageRecorder.cancelAll(); setVolumeKeys(false); });
   // A reload starts the page with no video: give the volume keys back until it asks again.
@@ -626,17 +642,23 @@ afterAll = createAfterAll({
   notify: (snapshot) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("power:afterAll", snapshot);
     if (snapshot.pending && (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused()) && Notification.isSupported()) {
+      const quit = snapshot.pending.action === "quit";
       const n = new Notification({
         title: "ViSUBLY đã xong tất cả việc",
-        body: `Máy sẽ ${snapshot.pending.action === "shutdown" ? "tắt" : "ngủ"} sau 60 giây. Mở ViSUBLY để huỷ.`
+        body: quit ? "ViSUBLY sẽ thoát sau 15 giây. Mở ViSUBLY để huỷ." : `Máy sẽ ${snapshot.pending.action === "shutdown" ? "tắt" : "ngủ"} sau 60 giây. Mở ViSUBLY để huỷ.`
       });
-      n.on("click", () => { if (mainWindow && !mainWindow.isDestroyed()) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } });
+      n.on("click", () => focusMainWindow());
       n.show();
     }
   }
 });
 
 function runAfterAllAction(action) {
+  if (action === "quit") {
+    logMain("info", "Everything is done: quitting (Khi xong hết việc: Thoát ViSUBLY).");
+    quitNow();
+    return;
+  }
   const dryRun = process.env.VISUBLY_POWER_DRYRUN;
   if (dryRun) {
     try { fs.appendFileSync(dryRun, `${new Date().toISOString()} ${action}
@@ -671,14 +693,109 @@ function vaultProtectedDirs() {
 let closeConfirmed = false;
 
 function closeRequestInfo() {
-  return (upscale && upscale.closeInfo()) || (vaultApi && vaultApi.closeInfo()) || null;
+  return (upscale && upscale.closeInfo()) || (vaultApi && vaultApi.closeInfo()) || downloadCloseInfo() || null;
 }
 
-ipcMain.handle("app:confirmClose", async (_event, choice) => {
-  if (choice !== "quit") return false;
+/** Downloads running or waiting: closing would stop them (they continue at the next start). */
+function downloadCloseInfo() {
+  const busy = downloadQueue.items.filter((item) => downloadBusyStatuses.has(item.status));
+  if (!busy.length) return null;
+  const running = busy.filter((item) => item.status !== "queued");
+  const percent = running.length ? running.reduce((sum, item) => sum + (Number(item.progress) || 0), 0) / running.length : 0;
+  return { kind: "download", count: busy.length, running: running.length, percent: Math.floor(percent) };
+}
+
+/** Stops what runs (the vault keeps its queue and half-done encodes) and quits. */
+let quitting = null;
+function quitNow() {
+  if (quitting) return quitting;
   closeConfirmed = true;
-  await Promise.all([upscale ? upscale.cancelForQuit() : null, vaultApi ? vaultApi.stopForQuit() : null]);
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  if (backgroundTray) backgroundTray.hide();
+  quitting = Promise.all([upscale ? upscale.cancelForQuit() : null, vaultApi ? vaultApi.stopForQuit() : null])
+    .catch(() => {})
+    .then(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+      else app.quit();
+    });
+  return quitting;
+}
+
+// ---- "Chạy ẩn dưới khay" (background-tray.js) ----
+let backgroundTray = null;
+let trayHintShown = false;
+
+/** What the tray tooltip / menu shows: no video names. */
+function backgroundStatus() {
+  const v = vaultApi ? vaultApi.closeInfo() : null;
+  const d = downloadCloseInfo();
+  const u = upscale ? upscale.closeInfo() : null;
+  return {
+    vault: v ? { count: v.count, percent: v.percent, etaSec: v.etaSec, paused: Boolean(vaultApi.jobsPaused && vaultApi.jobsPaused()) } : null,
+    downloads: d ? { active: d.running, queued: d.count - d.running, percent: d.percent } : null,
+    upscale: u ? { percent: u.percent, etaSec: u.etaSec } : null
+  };
+}
+
+/** The window's icon (seasonal logo too), as a nativeImage: also works from inside app.asar. */
+function trayIcon() {
+  const season = currentSeason();
+  const seasonal = path.join(projectRoot, "build", `icon-${season}.png`);
+  if (season !== "normal" && fs.existsSync(seasonal)) {
+    const image = nativeImage.createFromPath(seasonal);
+    if (!image.isEmpty()) return image.resize({ width: 32, height: 32, quality: "best" });
+  }
+  return nativeImage.createFromPath(appIconPath);
+}
+
+function hideToTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!backgroundTray) {
+    backgroundTray = createBackgroundTray({
+      Tray,
+      Menu,
+      iconPath: trayIcon,
+      getStatus: backgroundStatus,
+      getAfterAll: () => afterAll.get().action,
+      onOpen: () => focusMainWindow(),
+      onPauseVault: (pause) => {
+        if (!vaultApi) return;
+        if (pause) vaultApi.pauseJobs();
+        else vaultApi.resumeJobs();
+      },
+      onAfterAll: (action) => afterAll.set(action),
+      onQuit: () => { quitNow(); }
+    });
+  }
+  sendToRenderer("app:hidden", {});
+  mainWindow.hide();
+  backgroundTray.show();
+  logMain("info", "Window hidden: running in the notification area.");
+  // Once per launch: where ViSUBLY went (Windows 11 may put new icons behind the ^ of the notification area).
+  if (!trayHintShown && Notification.isSupported()) {
+    trayHintShown = true;
+    try {
+      const n = new Notification({
+        title: "ViSUBLY vẫn đang chạy",
+        body: "Việc đang làm chạy tiếp khi cửa sổ đóng. Bấm biểu tượng ViSUBLY ở góc phải thanh tác vụ (có thể nằm sau dấu ^) để mở lại.",
+        icon: fs.existsSync(notificationIconPath) ? notificationIconPath : undefined
+      });
+      n.on("click", () => focusMainWindow());
+      n.show();
+    } catch {}
+  }
+}
+
+ipcMain.handle("app:confirmClose", async (_event, choice, options = {}) => {
+  if (choice === "hide") {
+    // "Lần sau tự chạy ẩn": X goes to the tray whenever something runs (Cài đặt › Khi bấm nút đóng).
+    if (options && options.remember && settings.closeAction !== "hide") {
+      await updateSettings({ closeAction: "hide" });
+    }
+    hideToTray();
+    return true;
+  }
+  if (choice !== "quit") return false;
+  await quitNow();
   return true;
 });
 
@@ -718,6 +835,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  if (backgroundTray) backgroundTray.hide();
   watchState.flush();
   setVolumeKeys(false);
   if (afterAll) afterAll.dispose();
@@ -1655,6 +1773,7 @@ ipcMain.handle("download:retry", async (_event, itemId) => {
   item.error = "";
   item.cancelRequested = false;
   delete item.missing;
+  delete item.notBefore;
   appendDownloadLog(item, "Queued for retry.");
   persistAndBroadcastDownloadState();
   pumpDownloadQueue();
@@ -1665,6 +1784,7 @@ ipcMain.handle("download:remove", async (_event, itemId) => {
   const item = getDownloadItem(itemId);
   if (!item) return { ok: false, error: "Download item not found." };
   if (vaultHandoffPending(item)) return { ok: false, error: "Video đang được chuyển vào Kho riêng. Nếu cần, huỷ việc đó trong mục Kho riêng." };
+  if (missingReviewPending(item)) return { ok: false, error: "Video này thiếu nhiều đoạn: chọn Vẫn lưu hoặc Xoá video trước." };
   if (item.kind === "recording" && item.status === "recording") { if (pageRecorder) pageRecorder.cancel(item.id); recorder.cancel(item.id); }
   const child = downloadQueue.processes.get(item.id);
   if (child) killProcessTree(child);
@@ -1686,8 +1806,12 @@ ipcMain.handle("download:stopRecording", async (_event, itemId) => {
   return { ok: true };
 });
 
+// "Vẫn lưu" / "Xoá video" on a row saved with over 5 minutes missing (resolveMissingReview).
+ipcMain.handle("download:resolveMissing", async (_event, itemId, choice) =>
+  resolveMissingReview(String(itemId || ""), choice === "delete" ? "delete" : "keep"));
+
 ipcMain.handle("download:clearCompleted", async () => {
-  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || vaultHandoffPending(item));
+  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || vaultHandoffPending(item) || missingReviewPending(item));
   persistAndBroadcastDownloadState({ immediate: true });
   return { ok: true, state: downloadSnapshot() };
 });
@@ -1812,6 +1936,8 @@ function startDownloadProcess(item) {
   // Vault downloads: no title in the log file name (the file is deleted once the video is in the vault).
   const eventLogPath = path.join(runtimePaths.logs, item.toVault ? `download-vault-${item.id}.jsonl` : `download-${safeFilePart(item.name)}-${item.id}.jsonl`);
   delete item.missing; // this run reports its own missing segments
+  delete item.notBefore;
+  delete item.quotaSec;
   try {
     // Re-check the target right before starting: another item or an older file may now own the name.
     const desired = item.output || "";
@@ -1822,9 +1948,13 @@ function startDownloadProcess(item) {
     outputExistedAtStart = fs.existsSync(item.output);
     item.outputClaimed = !outputExistedAtStart;
     fs.writeFileSync(itemPath, JSON.stringify(itemToRunnerJson(item), null, 2), "utf8");
-    const args = ["download", "--item-file", itemPath, "--event-log-file", eventLogPath, "-o", item.output];
-    pushFfmpegArg(args);
-    child = lowerPriority(spawnEngine(args, ["ignore", "pipe", "pipe"]));
+    if (item.type === "mega") {
+      child = lowerPriority(spawnMegaRunner(["download", "--item-file", itemPath, "--event-log-file", eventLogPath]));
+    } else {
+      const args = ["download", "--item-file", itemPath, "--event-log-file", eventLogPath, "-o", item.output];
+      pushFfmpegArg(args);
+      child = lowerPriority(spawnEngine(args, ["ignore", "pipe", "pipe"]));
+    }
   } catch (error) {
     item.status = "failed";
     item.phase = "failed";
@@ -1890,6 +2020,8 @@ function startDownloadProcess(item) {
       appendDownloadLog(item, "Runner stopped after cancel.");
       removePartialOutput(item);
       removeDownloadWorkDirs(item);
+    } else if (item.type === "mega" && code === 3 && item.quotaSec) {
+      waitForMegaQuota(item);
     } else if (stoppedFor) {
       setDownloadBlocked(item, stoppedFor);
       removePartialOutput(item);
@@ -1928,7 +2060,7 @@ function startDownloadProcess(item) {
 // stay in the engine's work folder (named by the item id, fastdl ledger): "Chuyển phần đã tải sang ổ F: rồi tải
 // tiếp" moves that folder to another drive of the Kho, a drive that comes back downloads again by itself.
 const DL_LOW_SPACE = 5 * 1024 ** 3;
-const DL_WORK_PREFIXES = ["hls_", "hlsfast_", "mp4fast_"];
+const DL_WORK_PREFIXES = ["hls_", "hlsfast_", "mp4fast_", "mega_"];
 let downloadDriveTimer = null;
 let downloadDriveBusy = false;
 // Tests only: a file whose lines "full <folder>" / "gone <folder>" make that folder look full or unplugged.
@@ -2292,12 +2424,8 @@ function finishDownloadSuccess(item, { afterCover = false } = {}) {
   }
   markDownloadDone(item);
   if (!afterCover) appendDownloadLog(item, "Download completed.");
-  if (item.toVault) handOffToVault(item);
-  else {
-    notifyDownloadFinished(item, true);
-    if (item.replaces) finishReplacing(item);
-    checkDownloadAudio(item).catch((error) => logMain("warn", `Audio check: ${error.message}`));
-  }
+  if (startMissingReview(item)) notifyDownloadFinished(item, true);
+  else afterDownloadKept(item, { notify: true });
   if (afterCover) {
     item.updatedAt = new Date().toISOString();
     persistAndBroadcastDownloadState();
@@ -2376,13 +2504,84 @@ async function embedDownloadCover(item) {
   }
 }
 
+/** The file is kept (as it is, or after "Vẫn lưu"): on to the vault, or the usual after-steps. */
+function afterDownloadKept(item, { notify = false, gapsConfirmed = false } = {}) {
+  if (item.toVault) {
+    handOffToVault(item, { gapsConfirmed });
+    return;
+  }
+  if (notify) notifyDownloadFinished(item, true);
+  if (item.replaces) finishReplacing(item);
+  checkDownloadAudio(item).catch((error) => logMain("warn", `Audio check: ${error.message}`));
+}
+
+// ---- Missing parts (14/12, the user's call): under 2 minutes a note, 2 to 5 minutes a yellow warning, over
+// 5 minutes the row asks "Vẫn lưu" (the default, applied on its own after a minute) or "Xoá video". Until
+// then the engine keeps the parts (REVIEW_SECONDS in hls2mp4_runner.py), a vault download waits, and an
+// older copy it replaces stays. Only a click on "Vẫn lưu" counts as the confirmation the Kho asks for too;
+// kept on its own, the Kho asks again in Tiến trình (vault-jobs CONFIRM).
+const MISSING_WARN_SEC = 120;
+const MISSING_RED_SEC = 300;
+const MISSING_REVIEW_MS = 60 * 1000;
+const missingReviewTimers = new Map();
+
+function missingLevel(seconds) {
+  const value = Number(seconds) || 0;
+  return value > MISSING_RED_SEC ? "red" : value >= MISSING_WARN_SEC ? "warn" : value > 0 ? "note" : "none";
+}
+
+function missingReviewPending(item) {
+  return Boolean(item && item.status === "done" && item.missing && item.missing.review === "pending");
+}
+
+function startMissingReview(item) {
+  const missing = item.missing;
+  if (!missing || missing.level !== "red" || missing.review) return false;
+  missing.review = "pending";
+  missing.reviewUntil = Date.now() + MISSING_REVIEW_MS;
+  clearTimeout(missingReviewTimers.get(item.id));
+  missingReviewTimers.set(item.id, setTimeout(() => resolveMissingReview(item.id, "auto"), MISSING_REVIEW_MS));
+  appendDownloadLog(item, "Over 5 minutes missing: waiting for Vẫn lưu or Xoá video (Vẫn lưu on its own in a minute).");
+  return true;
+}
+
+/** choice: "keep" (clicked Vẫn lưu), "auto" (a minute passed, or the app was closed) or "delete". */
+function resolveMissingReview(id, choice) {
+  clearTimeout(missingReviewTimers.get(id));
+  missingReviewTimers.delete(id);
+  const item = getDownloadItem(id);
+  if (!missingReviewPending(item)) return { ok: false, error: "Video này không còn chờ bạn chọn." };
+  if (choice === "delete") {
+    item.missing.review = "deleted";
+    const file = item.output;
+    if (file && /[\\/]\.incoming[\\/]/.test(file)) removeFileWithRetry(file); // vault staging: unencrypted, no bin
+    else if (file) shell.trashItem(file).catch(() => removeFileWithRetry(file));
+    item.status = "failed";
+    item.phase = "failed";
+    item.error = "Missing parts: the video was deleted (Xoá video).";
+    item.fileSize = 0;
+    appendDownloadLog(item, "Missing parts: the video was deleted (Xoá video); the parts stay, Thử lại fetches only what is missing.");
+  } else {
+    item.missing.review = choice === "keep" ? "kept" : "auto";
+    appendDownloadLog(item, choice === "keep" ? "Missing parts: kept (Vẫn lưu)." : "Missing parts: kept on its own (Vẫn lưu).");
+    removeDownloadWorkDirs(item);
+    afterDownloadKept(item, { gapsConfirmed: choice === "keep" });
+  }
+  persistAndBroadcastDownloadState({ immediate: true });
+  return { ok: true, state: downloadSnapshot() };
+}
+
 /** "Thiếu 10 giây (máy chủ đã xoá 1 đoạn)" for a video saved without segments gone from the server. */
 function missingSegmentsNote(missing) {
   if (!missing || !missing.count) return "";
   const total = Math.max(1, Math.round(Number(missing.seconds) || 0));
   const minutes = Math.floor(total / 60);
   const length = minutes ? `${minutes} phút${total % 60 ? ` ${total % 60} giây` : ""}` : `${total} giây`;
-  return `Thiếu ${length} (máy chủ đã xoá ${missing.count} đoạn)`;
+  const why = missing.bad
+    ? missing.bad === missing.count ? `${missing.count} đoạn tải về không có hình` : `${missing.count} đoạn bị xoá hoặc không có hình`
+    : `máy chủ đã xoá ${missing.count} đoạn`;
+  const ask = missing.review === "pending" ? "\nMở ViSUBLY để chọn Vẫn lưu hoặc Xoá video (tự lưu sau 1 phút)." : "";
+  return `Thiếu ${length} (${why})${ask}`;
 }
 
 function notifyDownloadFinished(item, ok) {
@@ -2392,7 +2591,7 @@ function notifyDownloadFinished(item, ok) {
     const notification = new Notification({
       title: ok ? "Tải xong" : "Tải không thành công",
       body: [
-        item.toVault ? (ok ? "Đang chuyển vào Kho riêng." : "Video cho Kho riêng chưa tải được.") : ok ? item.name : `${item.name}: ${item.error || "Lỗi không rõ"}`.slice(0, 240),
+        item.toVault ? (ok ? (missingReviewPending(item) ? "Video cho Kho riêng đã tải xong." : "Đang chuyển vào Kho riêng.") : "Video cho Kho riêng chưa tải được.") : ok ? item.name : `${item.name}: ${item.error || "Lỗi không rõ"}`.slice(0, 240),
         ok ? missingSegmentsNote(item.missing) : ""
       ].filter(Boolean).join("\n"),
       icon: fs.existsSync(notificationIconPath) ? notificationIconPath : undefined
@@ -2415,12 +2614,153 @@ function notifyDownloadFinished(item, ok) {
 }
 
 function pumpDownloadQueue() {
+  const now = Date.now();
   while (downloadQueue.activeIds.size < downloadQueue.parallelItems) {
-    const next = downloadQueue.items.find((item) => item.status === "queued" && !downloadDriveGone(item));
-    if (!next) return;
+    const next = downloadQueue.items.find((item) => item.status === "queued" && !downloadDriveGone(item) && !downloadWaitsUntil(item, now));
+    if (!next) break;
     startDownloadProcess(next);
   }
+  scheduleQueueWake(now);
 }
+
+/** When a queued row may start (a MEGA row while the MEGA quota is used up), or 0 when it may start now. */
+function downloadWaitsUntil(item, now = Date.now()) {
+  const until = Math.max(Number(item.notBefore) || 0, item.type === "mega" ? megaQuotaUntil : 0);
+  return until > now ? until : 0;
+}
+
+function scheduleQueueWake(now = Date.now()) {
+  if (queueWakeTimer) clearTimeout(queueWakeTimer);
+  queueWakeTimer = null;
+  if (appQuitting) return;
+  const times = downloadQueue.items.filter((item) => item.status === "queued").map((item) => downloadWaitsUntil(item, now)).filter(Boolean);
+  if (!times.length) return;
+  queueWakeTimer = setTimeout(() => {
+    queueWakeTimer = null;
+    pumpDownloadQueue();
+    persistAndBroadcastDownloadState();
+  }, Math.min(2 ** 31 - 1, Math.max(1000, Math.min(...times) - now + 500)));
+}
+
+// ---- MEGA links (mega.js lists and decrypts, mega-runner.js downloads) -----------------------------------------
+// The runner is this app's own exe run as plain Node (ELECTRON_RUN_AS_NODE): no window, no second app instance.
+// It speaks the engine's JSON-lines events, so cancel / retry / Kho hand-off work the same. MEGA's transfer quota
+// (exit 3, event "quota") puts the row back in the queue until the time MEGA gave (notBefore).
+function spawnMegaRunner(args) {
+  return spawn(process.execPath, [path.join(__dirname, "mega-runner.js"), ...args], {
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+  });
+}
+
+function waitForMegaQuota(item) {
+  const seconds = Math.max(60, Math.min(24 * 3600, Number(item.quotaSec) || 1800));
+  delete item.quotaSec;
+  megaQuotaUntil = Math.max(megaQuotaUntil, Date.now() + seconds * 1000);
+  item.status = "queued";
+  item.phase = "queued";
+  item.notBefore = megaQuotaUntil;
+  item.speed = "";
+  item.eta = null;
+  appendDownloadLog(item, `MEGA transfer quota used up; continuing at ${new Date(megaQuotaUntil).toLocaleTimeString("vi-VN")}.`);
+}
+
+const MEGA_EXTS = new Set([".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp"]);
+// Files of a listed link, kept here with their keys for "mega:enqueue" (the window only gets names and sizes).
+const megaListings = new Map();
+
+function megaPublicUrl(parsed) {
+  return `https://mega.nz/${parsed.kind}/${parsed.id}`;
+}
+
+/** The extension link "Tải bằng ViSUBLY" on a MEGA page: the app opens its MEGA dialog with this link. */
+function handleMegaLink(payload = {}) {
+  const parsed = megaLinks.parseLink(String(payload.url || ""));
+  if (!parsed) throw Object.assign(new Error("Link MEGA thiếu khoá giải mã (phần sau dấu #)."), { status: 400 });
+  focusMainWindow();
+  sendToRenderer("mega:incoming", { link: parsed.link });
+  return { ok: true, message: "Đã mở trong ViSUBLY" };
+}
+
+ipcMain.handle("mega:list", async (_event, link) => {
+  const parsed = megaLinks.parseLink(String(link || ""));
+  if (!parsed) return { ok: false, error: "Link MEGA không đúng hoặc thiếu khoá giải mã (phần sau dấu #).", code: "bad-link" };
+  try {
+    const result = await megaLinks.listLink(parsed);
+    const now = Date.now();
+    for (const [key, entry] of megaListings) if (now - entry.at > 3 * 3600 * 1000) megaListings.delete(key);
+    megaListings.set(parsed.link, { at: now, result });
+    const queued = new Set(downloadQueue.items.filter((item) => item.mega && item.mega.link === parsed.link && item.status !== "canceled").map((item) => item.mega.handle));
+    return {
+      ok: true,
+      link: parsed.link,
+      kind: result.kind,
+      title: result.title,
+      unreadable: result.unreadable || 0,
+      files: result.files.map((file) => ({ handle: file.handle, name: file.name, size: file.size, path: file.path, video: file.video, queued: queued.has(file.handle) }))
+    };
+  } catch (error) {
+    logMain("warn", `MEGA list failed: ${error.code || "error"} ${error.megaCode || ""}`.trim());
+    return { ok: false, error: error.message || "Không đọc được link MEGA.", code: error.code || "" };
+  }
+});
+
+ipcMain.handle("mega:enqueue", async (_event, payload = {}) => {
+  const parsed = megaLinks.parseLink(String(payload.link || ""));
+  const listing = parsed && megaListings.get(parsed.link);
+  if (!listing) return { ok: false, error: "Danh sách file đã cũ. Mở lại link MEGA." };
+  const wanted = new Set((Array.isArray(payload.handles) ? payload.handles : []).map(String));
+  const files = listing.result.files.filter((file) => file.video && wanted.has(file.handle));
+  if (!files.length) return { ok: false, error: "Chọn ít nhất một video." };
+  const toVault = Boolean(payload.toVault);
+  if (toVault && !vaultApi) return { ok: false, error: "Kho riêng không dùng được trên máy này." };
+  const group = toVault ? String(payload.vaultGroup || "").trim().slice(0, 200) : "";
+  const busy = (file) => downloadQueue.items.some((item) => item.mega && item.mega.link === parsed.link && item.mega.handle === file.handle && !["done", "failed", "canceled"].includes(item.status));
+  let added = 0;
+  let skipped = 0;
+  let failure = "";
+  for (const file of files) {
+    if (busy(file)) {
+      skipped += 1;
+      continue;
+    }
+    const ext = MEGA_EXTS.has(path.extname(file.name).toLowerCase()) ? path.extname(file.name).toLowerCase() : ".mp4";
+    const item = normalizeDownloadItem({
+      name: safeOutputStem(file.name),
+      type: "mega",
+      url: megaPublicUrl(parsed),
+      host: "mega.nz",
+      status: "queued",
+      phase: "queued",
+      workers: Math.min(6, Math.max(2, Number(settings.segmentWorkers) || 4)),
+      mega: { link: parsed.link, handle: file.handle, size: file.size, path: file.path }
+    });
+    try {
+      if (toVault) {
+        // One drive per file by the download rules (bảng P); hidden name by id while it downloads.
+        const target = await vaultApi.downloadTarget({ group, need: file.size, pick: "" });
+        item.output = path.join(target.dir, `${item.id}${ext}`);
+        item.toVault = { format: settings.vaultFormat, quality: settings.vaultQuality, cover: false, group, ...(target.letter ? { drive: { memberId: target.memberId, letter: target.letter, note: target.note } } : {}) };
+        if (item.toVault.drive) appendDownloadLog(item, `Vault drive ${item.toVault.drive.letter} (${item.toVault.drive.note}).`);
+      } else {
+        // <download folder>/<MEGA folder name>/<sub folders>/<file>; a single-file link goes straight into the folder.
+        const parts = listing.result.kind === "folder" ? [safeOutputStem(listing.result.title || "MEGA"), ...String(file.path || "").split("/").filter(Boolean).map(safeOutputStem)] : [];
+        item.output = resolveDownloadOutput({ output: path.join(ensureDownloadDir(), ...parts, `${safeOutputStem(file.name)}${ext}`) }, item.id);
+      }
+    } catch (error) {
+      failure = error.message;
+      break;
+    }
+    appendDownloadLog(item, "Added from a MEGA link.");
+    addDownloadItem(item);
+    added += 1;
+  }
+  if (added && payload.start !== false) pumpDownloadQueue();
+  if (added) persistAndBroadcastDownloadState({ immediate: true });
+  if (failure && !added) return { ok: false, error: failure };
+  return { ok: true, added, skipped, error: failure, state: downloadSnapshot() };
+});
 
 function applyRunnerEvent(itemId, event) {
   const item = getDownloadItem(itemId);
@@ -2446,14 +2786,21 @@ function applyRunnerEvent(itemId, event) {
     item.totalSegments = event.total_segments ?? item.totalSegments;
   } else if (event.event === "log") {
     appendDownloadLog(item, event.message || "");
+  } else if (event.event === "quota") {
+    item.quotaSec = Number(event.seconds) || 1800; // MEGA: the runner exits 3 next (waitForMegaQuota)
   } else if (event.event === "warning") {
     appendDownloadLog(item, `Warning: ${event.message || ""}`);
   } else if (event.event === "missing_segments") {
-    // Segments deleted on the server (404 on every try): the video is saved without them; the row says so.
+    // Segments deleted on the server (404 on every try) or that came back without video: the video is
+    // saved without them (picture still, sound silent there); the row says so, colored by how much.
+    const seconds = Number(event.seconds) || 0;
     item.missing = {
       count: Number(event.count) || 0,
+      bad: Number(event.bad) || 0,
       total: Number(event.total) || 0,
-      seconds: Number(event.seconds) || 0,
+      seconds,
+      level: missingLevel(seconds),
+      keptParts: Boolean(event.kept_parts),
       at: Array.isArray(event.at) ? event.at.slice(0, 50).map(Number).filter(Number.isFinite) : []
     };
   } else if (event.event === "ffmpeg_output") {
@@ -2502,21 +2849,23 @@ function markDownloadDone(item) {
 // ---- "Lưu thẳng vào Kho riêng": finished downloads go to a vault import job (vault-ipc.js importDownload) ----
 // While the job runs the row says so; done -> the row and its log file are removed (no trace of the title in
 // "Tải xuống" or logs/); error / cancel -> the file moves to the download folder and the row shows why.
-const vaultPendingStates = new Set(["handing-off", "queued", "running", "paused", "waiting-unlock", "moving-out"]);
+// "confirm": the Kho found over 5 minutes missing and waits for "Vẫn chuyển" in Tiến trình (vault-jobs CONFIRM).
+const vaultPendingStates = new Set(["handing-off", "queued", "running", "paused", "waiting-unlock", "moving-out", "confirm"]);
 
 function vaultHandoffPending(item) {
   return Boolean(item && item.toVault && item.status === "done" && item.vault && vaultPendingStates.has(item.vault.state));
 }
 
-function handOffToVault(item) {
+function handOffToVault(item, { gapsConfirmed = false } = {}) {
   if (!item.toVault || !item.output) return;
+  if (missingReviewPending(item)) return; // resolveMissingReview hands it over
   if (!vaultApi) {
     vaultHandOffFailed(item, "Kho riêng không dùng được trên máy này.");
     return;
   }
   item.vault = { state: "handing-off", jobId: "", error: "" };
   try {
-    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, group: item.toVault.group || "", srcKeys: item.srcKeys || null, downloadId: item.id, memberNote: (item.toVault.drive && item.toVault.drive.note) || "" });
+    const { jobId } = vaultApi.importDownload({ file: item.output, title: item.name, format: item.toVault.format, quality: item.toVault.quality, group: item.toVault.group || "", srcKeys: item.srcKeys || null, downloadId: item.id, memberNote: (item.toVault.drive && item.toVault.drive.note) || "", gapsConfirmed: Boolean(gapsConfirmed || (item.missing && item.missing.review === "kept")) });
     if (item.vault && item.vault.state === "handing-off") item.vault.state = "queued"; // the callback may have run already
     if (item.vault) item.vault.jobId = jobId;
     appendDownloadLog(item, "Handed over to the vault.");
@@ -2797,7 +3146,7 @@ function resumeVaultHandoffs() {
 }
 
 function trimDoneItems() {
-  const done = downloadQueue.items.filter((item) => item.status === "done" && !vaultHandoffPending(item));
+  const done = downloadQueue.items.filter((item) => item.status === "done" && !vaultHandoffPending(item) && !missingReviewPending(item));
   if (done.length <= maxKeptDoneItems) return;
   const keep = new Set(
     done
@@ -2805,7 +3154,7 @@ function trimDoneItems() {
       .slice(0, maxKeptDoneItems)
       .map((item) => item.id)
   );
-  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || keep.has(item.id) || vaultHandoffPending(item));
+  downloadQueue.items = downloadQueue.items.filter((item) => item.status !== "done" || keep.has(item.id) || vaultHandoffPending(item) || missingReviewPending(item));
 }
 
 function guessSourceType(source) {
@@ -2886,9 +3235,30 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     // "Thêm bản tiếng" (AAC track for Dolby/DTS sound): addAudio = the dialog's box; audioFix = what happened after.
     addAudio: typeof raw.addAudio === "boolean" ? raw.addAudio : null,
     audioFix: normalizeAudioFix(raw.audioFix),
+    // Segments the engine saved without (missing_segments) and the Vẫn lưu / Xoá video ask: kept across restarts.
+    missing: normalizeMissing(raw.missing),
+    // MEGA file: link = the shared link with its key (never logged, never sent to the window), handle = the file.
+    mega: raw.mega && typeof raw.mega === "object" && typeof raw.mega.link === "string" && raw.mega.handle ? { link: raw.mega.link.slice(0, 600), handle: String(raw.mega.handle).slice(0, 16), size: Number(raw.mega.size) || 0, path: String(raw.mega.path || "").slice(0, 500) } : null,
+    // A MEGA row waiting for the transfer quota: not started before this time (ms).
+    notBefore: Number(raw.notBefore) || 0,
     finishedAt: raw.finishedAt || "",
     createdAt: raw.createdAt || now,
     updatedAt: raw.updatedAt || now
+  };
+}
+
+function normalizeMissing(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const seconds = Number(raw.seconds) || 0;
+  return {
+    count: Number(raw.count) || 0,
+    bad: Number(raw.bad) || 0,
+    total: Number(raw.total) || 0,
+    seconds,
+    level: missingLevel(seconds),
+    keptParts: Boolean(raw.keptParts),
+    at: Array.isArray(raw.at) ? raw.at.slice(0, 50).map(Number).filter(Number.isFinite) : [],
+    ...(["pending", "kept", "auto", "deleted"].includes(raw.review) ? { review: raw.review, reviewUntil: Number(raw.reviewUntil) || 0 } : {})
   };
 }
 
@@ -2910,12 +3280,14 @@ function normalizeProgress(phase, percent, current) {
   if (phase === "download_segments") return Math.max(current || 0, Math.min(80, value * 0.8));
   if (phase === "combine_segments") return Math.max(current || 0, 82);
   if (phase === "mux_ts_to_mp4") return Math.max(current || 0, Math.min(100, 80 + value * 0.2));
+  if (phase === "mega_download") return Math.max(current || 0, Math.min(97, value * 0.97));
+  if (phase === "mega_verify") return Math.max(current || 0, Math.min(100, 97 + value * 0.03));
   return Math.max(0, Math.min(100, value));
 }
 
 function statusForPhase(phase) {
   if (phase === "preflight" || phase === "starting") return "preparing";
-  if (phase === "mux_ts_to_mp4" || phase === "combine_segments") return "muxing";
+  if (phase === "mux_ts_to_mp4" || phase === "combine_segments" || phase === "mega_verify") return "muxing";
   if (phase === "done") return "done";
   if (phase === "failed") return "failed";
   return "active";
@@ -2963,6 +3335,7 @@ function downloadSnapshot() {
       const copy = { ...item };
       delete copy.cancelRequested;
       delete copy.headers;
+      if (copy.mega) copy.mega = { handle: copy.mega.handle, size: copy.mega.size, path: copy.mega.path }; // no key
       if (copy.status !== "failed" && copy.status !== "canceled") delete copy.logs;
       return copy;
     }),
@@ -3052,6 +3425,12 @@ function loadDownloadQueue() {
             for (const ext of [".cover.img", ".cover.jpg", ".cover.part"]) fs.rmSync(`${normalized.output}${ext}`, { force: true });
             appendDownloadLog(normalized, "Recovered: the download was complete (cover art skipped).");
           }
+          if (missingReviewPending(normalized)) {
+            // Closed while the row asked about missing parts: Vẫn lưu, as it would have after a minute.
+            normalized.missing.review = "auto";
+            removeDownloadWorkDirs(normalized);
+            appendDownloadLog(normalized, "Missing parts: kept on its own (Vẫn lưu) after a restart.");
+          }
           if (normalized.status === "blocked" && !normalized.blocked) {
             normalized.status = "queued";
             normalized.phase = "queued";
@@ -3067,6 +3446,7 @@ function loadDownloadQueue() {
           return normalized;
         })
       : [];
+    megaQuotaUntil = Math.max(0, ...downloadQueue.items.filter((item) => item.type === "mega" && item.status === "queued").map((item) => Number(item.notBefore) || 0));
   } catch (error) {
     logMain("warn", `Could not load download queue: ${error.message}`);
     downloadQueue.items = [];
@@ -3107,7 +3487,8 @@ function itemToRunnerJson(item) {
     selected_quality: item.selectedQuality,
     output: item.output,
     workers: item.workers,
-    overwrite: item.overwrite
+    overwrite: item.overwrite,
+    ...(item.type === "mega" && item.mega ? { mega: { link: item.mega.link, handle: item.mega.handle, size: item.mega.size } } : {})
   };
 }
 
@@ -3364,6 +3745,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   next.segmentWorkers = clampInt(input.segmentWorkers, 1, 32, next.segmentWorkers);
   if (typeof input.notifyOnComplete === "boolean") next.notifyOnComplete = input.notifyOnComplete;
   if (typeof input.keepAwakeUntilDone === "boolean") next.keepAwakeUntilDone = input.keepAwakeUntilDone;
+  if (closeActions.has(input.closeAction)) next.closeAction = input.closeAction;
   if (typeof input.saveResume === "boolean") next.saveResume = input.saveResume;
   if (typeof input.seasonalTheme === "boolean") next.seasonalTheme = input.seasonalTheme;
   if (typeof input.coverOnDownload === "boolean") next.coverOnDownload = input.coverOnDownload;
@@ -3489,6 +3871,7 @@ function startCaptureBridge() {
         port: settings.captureBridgePort,
         dataDir: runtimePaths.userData,
         onCapture: handleCapturedMedia,
+        onMega: handleMegaLink,
         onProbe: probeMedia,
         onRecord: recordHandlers,
         logger: captureBridgeLogger

@@ -41,6 +41,7 @@ const downloadApi = {
   cancelItem: (itemId) => ipcRenderer.invoke("download:cancel", itemId),
   stopRecording: (itemId) => ipcRenderer.invoke("download:stopRecording", itemId),
   retryItem: (itemId) => ipcRenderer.invoke("download:retry", itemId),
+  resolveMissing: (itemId, choice) => ipcRenderer.invoke("download:resolveMissing", itemId, choice),
   unblockItem: (itemId, options) => ipcRenderer.invoke("download:unblock", itemId, options),
   removeItem: (itemId) => ipcRenderer.invoke("download:remove", itemId),
   clearCompleted: () => ipcRenderer.invoke("download:clearCompleted"),
@@ -89,7 +90,7 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
   },
   fileKinds: (paths) => ipcRenderer.invoke("file:kinds", paths),
   findMatchingSubtitle: (videoPath) => ipcRenderer.invoke("media:findMatchingSubtitle", videoPath),
-  // "Khi xong tất cả" (session only): none | sleep | shutdown, with a 60 s countdown that can be cancelled.
+  // "Khi xong tất cả" (session only): none | quit | sleep | shutdown, with a countdown (15 s / 60 s) that can be cancelled.
   power: {
     getAfterAll: () => ipcRenderer.invoke("power:getAfterAll"),
     setAfterAll: (action) => ipcRenderer.invoke("power:setAfterAll", action),
@@ -160,12 +161,15 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     compare: (options) => ipcRenderer.invoke("upscale:compare", options),
     compareCancel: () => ipcRenderer.invoke("upscale:compareCancel"),
     compareClose: () => ipcRenderer.invoke("upscale:compareClose"),
-    confirmClose: (choice) => ipcRenderer.invoke("app:confirmClose", choice),
+    // "quit" | "hide" (to the tray; options.remember: from now on whenever something runs)
+    confirmClose: (choice, options) => ipcRenderer.invoke("app:confirmClose", choice, options),
     onDevice: subscribe("upscale:device"),
     onStats: subscribe("upscale:stats"),
     onJob: subscribe("upscale:job"),
     onCompareProgress: subscribe("upscale:compare-progress"),
-    onCloseRequest: subscribe("app:close-request")
+    onCloseRequest: subscribe("app:close-request"),
+    // The window went to the tray: the player pauses.
+    onHidden: subscribe("app:hidden")
   },
   // Vault / "Kho riêng" (vault-ipc.js). Every call resolves to { ok, ...result } or { ok: false, error }.
   // Media: <video src="visubly-vault://media/<id>">, thumbnails: <img src="visubly-vault://thumb/<id>">.
@@ -199,6 +203,7 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     removeMember: (id, forget = false) => ipcRenderer.invoke("vault:removeMember", { id, forget }),
     setPrimary: (id) => ipcRenderer.invoke("vault:setPrimary", { id }),
     makePreviews: (ids) => ipcRenderer.invoke("vault:makePreviews", { ids: ids || null }),
+    rescan: () => ipcRenderer.invoke("vault:rescan"),
     setFolder: (dir, mode) => ipcRenderer.invoke("vault:setFolder", { dir, mode }),
     forgetKnown: (dir) => ipcRenderer.invoke("vault:forgetKnown", { dir }),
     updatePrefs: (prefs) => ipcRenderer.invoke("vault:updatePrefs", prefs),
@@ -232,6 +237,8 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     jobs: () => ipcRenderer.invoke("vault:jobs"),
     cancelJob: (id) => ipcRenderer.invoke("vault:cancelJob", { id }),
     retryJob: (id) => ipcRenderer.invoke("vault:retryJob", { id }),
+    confirmJob: (id) => ipcRenderer.invoke("vault:confirmJob", { id }),
+    scanGaps: (file) => ipcRenderer.invoke("vault:scanGaps", { path: file }),
     removeJob: (id) => ipcRenderer.invoke("vault:removeJob", { id }),
     clearFinishedJobs: () => ipcRenderer.invoke("vault:clearFinishedJobs"),
     pauseJobs: () => ipcRenderer.invoke("vault:pauseJobs"),
@@ -260,5 +267,11 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     takeOpenFiles: () => ipcRenderer.invoke("app:takeOpenFiles"),
     onOpenFiles: subscribe("app:open-files")
   },
-  capture: captureApi
+  capture: captureApi,
+  // MEGA links: list the files of a shared link, queue the chosen videos; onIncoming = a link sent from Chrome.
+  mega: {
+    list: (link) => ipcRenderer.invoke("mega:list", link),
+    enqueue: (payload) => ipcRenderer.invoke("mega:enqueue", payload),
+    onIncoming: subscribe("mega:incoming")
+  }
 });

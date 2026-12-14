@@ -349,12 +349,13 @@ class EncryptedFileWriter {
     return { plainSize: this.plainSize, sha256: this.hash.digest("hex") };
   }
 
-  async abort() {
+  /** keep: leave what was written (whole chunks) for "Nén tiếp" (vault-resume.js); otherwise the file goes. */
+  async abort({ keep = false } = {}) {
     if (!this.closed) {
       this.closed = true;
       try { await this.handle.close(); } catch {}
     }
-    try { await fs.promises.unlink(this.filePath); } catch {}
+    if (!keep) try { await fs.promises.unlink(this.filePath); } catch {}
   }
 }
 
@@ -387,12 +388,13 @@ class PlainFileWriter {
     return { plainSize: this.position, sha256: this.hash.digest("hex") };
   }
 
-  async abort() {
+  /** keep: leave what was written (whole chunks) for "Nén tiếp" (vault-resume.js); otherwise the file goes. */
+  async abort({ keep = false } = {}) {
     if (!this.closed) {
       this.closed = true;
       try { await this.handle.close(); } catch {}
     }
-    try { await fs.promises.unlink(this.filePath); } catch {}
+    if (!keep) try { await fs.promises.unlink(this.filePath); } catch {}
   }
 }
 
@@ -421,6 +423,30 @@ class EncryptedFileReader {
     }
   }
 
+  /**
+   * A file whose writer never finished (the app stopped mid-encode, vault-resume.js): the header has no size and
+   * the last chunk is missing. Only the whole chunks already written are read (all sealed with last = false).
+   */
+  static async openPartial(filePath, fileKey) {
+    const handle = await fs.promises.open(filePath, "r");
+    try {
+      const header = Buffer.alloc(FILE_HEADER_BYTES);
+      const { bytesRead } = await handle.read(header, 0, FILE_HEADER_BYTES, 0);
+      if (bytesRead !== FILE_HEADER_BYTES || !header.subarray(0, 4).equals(FILE_MAGIC)) throw vaultError("corrupt", "Phần nén dở bị hỏng.");
+      const chunkLog2 = header.readUInt8(5);
+      if (header.readUInt8(4) !== FILE_VERSION || chunkLog2 < 12 || chunkLog2 > 24) throw vaultError("corrupt", "Phần nén dở bị hỏng.");
+      const chunkSize = 2 ** chunkLog2;
+      const { size } = await handle.stat();
+      const chunkCount = Math.max(0, Math.floor((size - FILE_HEADER_BYTES) / (chunkSize + TAG_BYTES)));
+      const reader = new EncryptedFileReader(handle, fileKey, header, chunkCount * chunkSize, chunkSize, chunkCount);
+      reader.partial = true;
+      return reader;
+    } catch (error) {
+      await handle.close().catch(() => {});
+      throw error;
+    }
+  }
+
   constructor(handle, fileKey, header, plainSize, chunkSize, chunkCount) {
     this.handle = handle;
     this.key = fileKey;
@@ -429,6 +455,7 @@ class EncryptedFileReader {
     this.size = plainSize;
     this.chunkSize = chunkSize;
     this.chunkCount = chunkCount;
+    this.partial = false;
     this.closed = false;
   }
 
@@ -455,7 +482,7 @@ class EncryptedFileReader {
       for (let i = batchStart; i <= batchEnd; i += 1) {
         const sealedChunk = buffer.subarray(cursor, cursor + sizes[i - batchStart]);
         cursor += sizes[i - batchStart];
-        const plain = decryptChunk(this.key, this.fileNonce, this.headerPrefix, i, sealedChunk, i === this.chunkCount - 1);
+        const plain = decryptChunk(this.key, this.fileNonce, this.headerPrefix, i, sealedChunk, !this.partial && i === this.chunkCount - 1);
         const chunkStart = i * this.chunkSize;
         const from = Math.max(start, chunkStart) - chunkStart;
         const to = Math.min(end, chunkStart + plain.length - 1) - chunkStart + 1;

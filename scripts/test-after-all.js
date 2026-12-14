@@ -11,11 +11,27 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function harness() {
   const h = { busy: false, runs: [], events: [] };
-  h.ctl = createAfterAll({ isBusy: () => h.busy, run: (a) => h.runs.push(a), notify: (s) => h.events.push(s), countdownMs: 120, pollMs: 20 });
+  h.ctl = createAfterAll({ isBusy: () => h.busy, run: (a) => h.runs.push(a), notify: (s) => h.events.push(s), countdownMs: 120, quitCountdownMs: 60, pollMs: 20 });
   return h;
 }
 
 (async () => {
+  {
+    // "Thoát khi xong hết việc" (tray): its own, shorter countdown, then run("quit") once.
+    const h = harness();
+    h.busy = true;
+    h.ctl.set("quit");
+    await sleep(50);
+    ok("quit: waits while work runs", h.ctl.get().action === "quit" && !h.ctl.get().pending && h.runs.length === 0, h.ctl.get());
+    h.busy = false;
+    await sleep(45);
+    const p = h.ctl.get().pending;
+    ok("quit: work finished -> a short countdown", p && p.action === "quit" && p.at - Date.now() <= 60, h.ctl.get());
+    await sleep(120);
+    ok("quit: runs once after its countdown", h.runs.join() === "quit" && h.ctl.get().action === "none", { runs: h.runs, s: h.ctl.get() });
+    ok("quit: no power command", powerCommand("quit") === null);
+    h.ctl.dispose();
+  }
   {
     const h = harness();
     const s = h.ctl.set("sleep");

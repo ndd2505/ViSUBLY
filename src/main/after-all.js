@@ -1,8 +1,9 @@
-// "Khi xong tất cả": sleep or shut down the PC once every download, Kho riêng job and upscale has finished.
+// "Khi xong tất cả": sleep or shut down the PC, or just quit ViSUBLY (the tray icon's "Thoát khi xong hết việc"), once
+// every download, Kho riêng job and upscale has finished.
 // Session only (each launch starts at "none"), fires once, and always after a visible countdown that can be cancelled.
 "use strict";
 
-const ACTIONS = new Set(["none", "sleep", "shutdown"]);
+const ACTIONS = new Set(["none", "quit", "sleep", "shutdown"]);
 
 /**
  * @param {object} o
@@ -10,9 +11,10 @@ const ACTIONS = new Set(["none", "sleep", "shutdown"]);
  * @param {(action: string) => void} o.run  puts the PC to sleep / shuts it down
  * @param {(state: object) => void} [o.notify]  called on every change (renderer + notification)
  * @param {number} [o.countdownMs]
+ * @param {number} [o.quitCountdownMs]  shorter: quitting only closes the app
  * @param {number} [o.pollMs]
  */
-function createAfterAll({ isBusy, run, notify = () => {}, countdownMs = 60000, pollMs = 3000, now = () => Date.now() }) {
+function createAfterAll({ isBusy, run, notify = () => {}, countdownMs = 60000, quitCountdownMs = 15000, pollMs = 3000, now = () => Date.now() }) {
   let action = "none";
   let sawWork = false; // only act after work that ran while the option was on, never on an idle app
   let pending = null; // { action, at }
@@ -55,8 +57,9 @@ function createAfterAll({ isBusy, run, notify = () => {}, countdownMs = 60000, p
       return;
     }
     if (sawWork && !pending) {
-      pending = { action, at: now() + countdownMs };
-      timer = setTimeout(fire, countdownMs);
+      const wait = action === "quit" ? quitCountdownMs : countdownMs;
+      pending = { action, at: now() + wait };
+      timer = setTimeout(fire, wait);
       emit();
     }
   }

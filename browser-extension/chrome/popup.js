@@ -140,6 +140,16 @@ function render(state) {
       ? 'Trang này mã hoá hoặc giấu video nên không có link tải. ViSUBLY có thể tự mở trang và tải video từ trình phát của trang. Bấm xong là đóng tab được.'
       : 'Không thấy link video trên trang này. ViSUBLY có thể tự mở trang và tải video từ trình phát của trang. Bấm xong là đóng tab được.';
   }
+  // A MEGA file or folder tab: the app lists its videos (the link's key never leaves this computer).
+  const megaOffer = Boolean(state.mega && state.running && state.paired);
+  $('megaBox').hidden = !megaOffer;
+  if (megaOffer) {
+    $('empty').hidden = true;
+    $('recBox').hidden = true;
+    $('megaText').textContent = state.mega === 'folder'
+      ? 'Thư mục MEGA: ViSUBLY đọc danh sách video trong thư mục này để bạn chọn video cần tải (vào thư mục tải hoặc Kho riêng).'
+      : 'File MEGA: ViSUBLY tải và giải mã file này, tải tiếp được khi bị ngắt.';
+  }
   $('shortBox').hidden = !short.length;
   $('shortCount').textContent = String(short.length);
   const sl = $('shortList');
@@ -206,6 +216,18 @@ $('recBtn').addEventListener('click', async () => {
   btn.disabled = true;
   status.hidden = true;
   const r = tabId == null ? null : await send({ type: 'recordPage', tabId });
+  btn.disabled = false;
+  status.className = `status ${r && r.ok ? 'ok' : 'bad'}`;
+  status.textContent = r && r.ok ? `✓ ${r.message || 'Đã gửi tới ViSUBLY'}` : (r && r.error) || 'Gửi thất bại';
+  status.hidden = false;
+});
+
+$('megaBtn').addEventListener('click', async () => {
+  const btn = $('megaBtn');
+  const status = $('megaStatus');
+  btn.disabled = true;
+  status.hidden = true;
+  const r = tabId == null ? null : await send({ type: 'sendMega', tabId });
   btn.disabled = false;
   status.className = `status ${r && r.ok ? 'ok' : 'bad'}`;
   status.textContent = r && r.ok ? `✓ ${r.message || 'Đã gửi tới ViSUBLY'}` : (r && r.error) || 'Gửi thất bại';

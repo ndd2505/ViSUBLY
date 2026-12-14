@@ -18,6 +18,8 @@ const path = require("node:path");
 const vc = require("./vault-crypto");
 const store = require("./vault-store");
 const { MOVED_MARK } = require("./vault-set");
+const mediaGaps = require("./media-gaps");
+const vresume = require("./vault-resume");
 
 const { vaultError } = vc;
 const GiB = 1024 ** 3;
@@ -28,8 +30,18 @@ const EMIT_INTERVAL_MS = 200;
 const SPACE_CHECK_BYTES = 256 * MiB;
 const MAX_SUBTITLE_BYTES = 20 * MiB;
 const MAX_FINISHED = 200;
+const PREVIEW_TRIES = 2; // a hover preview is tried twice before the video counts as failed
+const MAX_LISTED_FAILURES = 200; // failures kept on a finished job's card
 const SUBTITLE_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa"]); // ASS / SSA are stored as SRT
 const ACTIVE = new Set(["queued", "running", "paused", "waiting-unlock"]);
+// "Cần xác nhận": an import that found more than 5 minutes missing in its video (media-gaps.js) and was not
+// confirmed when it was added (a download handed over unattended, or the dialog's scan had not finished). It waits
+// off the lanes, does not keep the PC awake, and goes back to the queue with "Vẫn chuyển".
+const CONFIRM = "confirm";
+const PENDING = (status) => ACTIVE.has(status) || status === CONFIRM;
+// Keep format, but the sound needs its holes back: the video is copied (not re-encoded) into a fragmented MP4 with
+// the sound re-encoded around the holes. Codecs an MP4 carries and both players read.
+const REMUX_CODECS = new Map([["h264", "avc1"], ["hevc", "hvc1"], ["av1", "av01"]]);
 const FINISHED = new Set(["done", "error", "cancelled"]);
 const KEY_TYPES = new Set(["import", "export", "encrypt-all", "decrypt-all", "check", "repair"]);
 // "Chạy ngay" may stop these and run them again later: an import commits in one rename at the very end, encrypt /
@@ -71,6 +83,8 @@ const STAGE_LABELS = {
   commit: "Đổi sang thư mục mới",
   cleanup: "Dọn dẹp",
   preview: "Tạo video xem trước",
+  fix: "Lấp chỗ thiếu",
+  scan: "Quét video",
   "move-drive": "Chuyển sang ổ khác",
   check: "Giải mã lại và so mã kiểm tra"
 };
@@ -97,6 +111,106 @@ function friendlyError(error) {
   };
   const [mapped, message] = map[code] || ["failed", (error && error.message) || "Đã xảy ra lỗi."];
   return vaultError(mapped, message);
+}
+
+/** "khoảng 12 phút" / "khoảng 40 giây" / "khoảng 1 giờ 5 phút". */
+function spanText(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  if (s < 60) return `khoảng ${Math.max(1, Math.round(s))} giây`;
+  const min = Math.round(s / 60);
+  if (min < 60) return `khoảng ${min} phút`;
+  return `khoảng ${Math.floor(min / 60)} giờ${min % 60 ? ` ${min % 60} phút` : ""}`;
+}
+
+/** The line on a finished import whose original had holes (media-gaps.js). level: note | warn | red. */
+function gapWarning(gaps, { fixApplied = false, keep = false } = {}) {
+  const where = gaps.holes > 1 ? `${gaps.holes} chỗ` : "1 chỗ";
+  let message;
+  if (gaps.kind === "mismatch") {
+    message = `Video gốc thiếu ${spanText(gaps.missingSec)} và tiếng lệch hình ${spanText(Math.abs(gaps.driftSec))}; không tự chỉnh được nên video được giữ như bản gốc.`;
+  } else {
+    message = `Video gốc thiếu ${spanText(gaps.missingSec)} (${where}): ở đó hình đứng yên, tiếng im.`;
+    if (gaps.kind === "audio-squeezed" || gaps.kind === "video-squeezed") {
+      message += fixApplied
+        ? " Tiếng đã được chỉnh khớp lại với hình."
+        : ` Bản gốc lệch tiếng ${spanText(Math.abs(gaps.driftSec))} và chưa chỉnh được${keep ? ": chuyển lại với định dạng HEVC hoặc AV1 để sửa" : ""}.`;
+    }
+  }
+  return { code: "gaps", level: gaps.level, message };
+}
+
+/**
+ * Where FFmpeg's progress (out_time) must get to: it stops at the end of the shorter output stream. With holes put
+ * back both streams reach the longer one's end; otherwise the shorter one counts (a download whose sound is shorter
+ * than its picture used to fail at the very end of every encode as "encode-incomplete", 13/12).
+ */
+function expectedEnd(probe, gaps, fixApplied) {
+  if (gaps) {
+    if (fixApplied) return gaps.refEnd;
+    return gaps.audioEnd > 0 ? Math.min(gaps.videoEnd, gaps.audioEnd) : gaps.videoEnd;
+  }
+  const v = Number(probe && probe.videoDuration) || 0;
+  const a = Number(probe && probe.audioDuration) || 0;
+  if (v > 0 && a > 0) return Math.min(v, a);
+  return Number(probe && probe.duration) || 0;
+}
+
+// ---- "Nén tiếp" (R1–R4, 14/12): an encode cut off by a quit goes on where it stopped ---------------------------
+// job.resume = { format, quality, plan, src: { size, mtimeMs }, encrypted, memberId, audioFilter, doneSec, duration,
+//   file, key, prev: { file, key } | null }: the analysis result (never done twice) and, for an encoder whose key
+// frames start closed GOPs (vault-encode canResume), the half-written output in <drive>/.resume (file, key = its
+// file key) plus the one it was continuing (prev) until the new one has passed it. Kept in the queue file (sealed
+// with the vault key when there is a lock: the keys stay as private as the videos).
+
+const RESUME_FILE_RE = /^[0-9a-f]{32}\.(vsv|mp4)$/;
+
+function resumeFileOk(file) {
+  return typeof file === "string" && path.isAbsolute(file) && RESUME_FILE_RE.test(path.basename(file)) && path.basename(path.dirname(file)) === store.RESUME_DIR;
+}
+
+function resumeToJson(r) {
+  if (!r) return null;
+  const part = (file, key) => (file ? { file, key: key ? key.toString("hex") : "" } : null);
+  return {
+    v: 1, format: r.format, quality: r.quality, plan: r.plan, src: r.src, encrypted: r.encrypted, memberId: r.memberId || "",
+    // doneSec only tells the screen how far it got: in 30 s steps, so the queue file is not rewritten all the time.
+    audioFilter: r.audioFilter || "", doneSec: Math.floor((r.doneSec || 0) / 30) * 30, duration: r.duration || 0,
+    ...(part(r.file, r.key) || {}), prev: r.prev ? part(r.prev.file, r.prev.key) : null
+  };
+}
+
+/** A kept job.resume back, checked (a damaged or foreign one is dropped: the job then starts from the beginning). */
+function resumeFromJson(d) {
+  if (!d || d.v !== 1 || !FORMATS.has(d.format) || d.format === "keep" || !d.plan || !d.plan.info || !d.plan.analysis) return null;
+  if (typeof d.plan.info.name !== "string" || !Number.isFinite(Number(d.plan.analysis.q)) || !d.src || !(Number(d.src.size) > 0)) return null;
+  const key = (hex, encrypted) => (encrypted && /^[0-9a-f]{64}$/.test(String(hex || "")) ? Buffer.from(hex, "hex") : null);
+  const part = (p) => (p && resumeFileOk(p.file) && (!d.encrypted || key(p.key, true)) ? { file: p.file, key: key(p.key, d.encrypted) } : null);
+  const file = part(d);
+  return {
+    format: d.format,
+    quality: QUALITIES.has(d.quality) ? d.quality : "visual",
+    plan: { format: d.format, info: { ...d.plan.info }, analysis: { ...d.plan.analysis, keepOriginal: false } },
+    src: { size: Number(d.src.size), mtimeMs: Number(d.src.mtimeMs) },
+    encrypted: Boolean(d.encrypted),
+    memberId: /^[0-9a-f]{32}$/.test(String(d.memberId || "")) ? d.memberId : "",
+    audioFilter: String(d.audioFilter || ""),
+    doneSec: Number(d.doneSec) || 0,
+    duration: Number(d.duration) || 0,
+    file: file ? file.file : "",
+    key: file ? file.key : null,
+    prev: part(d.prev)
+  };
+}
+
+/** Deletes the half-written outputs of job.resume (and wipes their keys); plan: keep the analysis result. */
+async function dropResumeFiles(r, { plan = false } = {}) {
+  if (!r) return;
+  const files = [r.file, r.prev && r.prev.file].filter(Boolean);
+  vc.wipe(r.key);
+  if (r.prev) vc.wipe(r.prev.key);
+  Object.assign(r, { file: "", key: null, prev: null });
+  if (!plan) r.plan = null;
+  for (const file of files) await fsp.rm(file, { force: true }).catch(() => {});
 }
 
 async function quickFingerprint(file, size) {
@@ -193,7 +307,7 @@ class VaultJobs extends EventEmitter {
     this.paused = false;
     this.lastEmit = 0;
     this.emitTimer = null;
-    this.finishedSinceIdle = { done: 0, failed: 0 };
+    this.finishedSinceIdle = { done: 0, failed: 0, waiting: 0 };
   }
 
   /** The first running job (the one most screens talk about); see runningList for all of them. */
@@ -209,11 +323,13 @@ class VaultJobs extends EventEmitter {
 
   list() {
     return this.jobs.map((job) => {
-      const { ctl, ahead, ...rest } = job;
+      const { ctl, ahead, resume, ...rest } = job;
       // pauseWanted: "Tạm dừng" was pressed (this card or "tất cả") and the job stops at its next step.
       const pauseWanted = (job.status === "running" || job.status === "paused") && Boolean(ctl && ctl.paused);
       const out = { ...rest, pauseWanted, stages: job.stages.map((key) => ({ key, label: STAGE_LABELS[key] || key })) };
       if (ACTIVE.has(job.status)) out.lanes = this._lanesOf(job);
+      // "Nén tiếp": kept from before (the analysis is skipped; at: seconds already encoded, of: the length).
+      if (resume && resume.plan) out.resume = { at: resume.file ? resume.doneSec || 0 : 0, of: resume.duration || 0 };
       // "Phân tích trước": { status: running | done | failed, percent, stage, encode, keptOriginal }
       if (ahead) out.ahead = { status: ahead.status, percent: ahead.percent || 0, stage: ahead.stage || null, encode: ahead.encode || null, keptOriginal: ahead.status === "done" && ahead.plan === null };
       return out;
@@ -313,7 +429,7 @@ class VaultJobs extends EventEmitter {
     if (format !== "keep" && !this.o.encoder) throw vaultError("format-soon", "Định dạng này chưa dùng được.");
     if (!QUALITIES.has(quality)) quality = "visual";
     if (this.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
-    const queuedPaths = new Set(this.jobs.filter((j) => j.type === "import" && ACTIVE.has(j.status)).map((j) => path.resolve(j.source.path).toLowerCase()));
+    const queuedPaths = new Set(this.jobs.filter((j) => j.type === "import" && PENDING(j.status)).map((j) => path.resolve(j.source.path).toLowerCase()));
     const jobs = [];
     for (const file of files || []) {
       if (!file || !file.path) continue;
@@ -333,6 +449,8 @@ class VaultJobs extends EventEmitter {
         memberNote: typeof file.memberNote === "string" ? file.memberNote.slice(0, 300) : "",
         source: {
           path: file.path, subtitles: (file.subtitles || []).filter(Boolean), group: file.group || "", title: file.title || "",
+          // Seen and accepted in the dialog (or on the download): a video missing over 5 minutes goes in without asking again.
+          ...(file.gapsConfirmed ? { gapsConfirmed: true } : {}),
           ...(file.srcKeys && typeof file.srcKeys === "object" ? { srcKeys: { page: String(file.srcKeys.page || ""), media: String(file.srcKeys.media || "") } } : {})
         },
         ...(file.origin ? { origin: String(file.origin) } : {})
@@ -347,23 +465,26 @@ class VaultJobs extends EventEmitter {
   /**
    * The jobs still to do, in queue order, for vault-ipc to keep (sealed with the vault key when there is a lock).
    * Not kept: downloads into the Kho (main.js hands them over again) and the whole-Kho move (its own journal).
-   * interrupted: it was running; it starts again from scratch (partPaths: files it left half-written).
+   * interrupted: it was running; it starts again from scratch (partPaths: files it left half-written), except an
+   * encode with resume (its analysis result and half-written output: "Nén tiếp", resumeToJson).
    */
   snapshot() {
     return this.jobs
-      .filter((j) => ACTIVE.has(j.status) && (RESTORABLE.has(j.type) || j.type === "move-drive") && !(j.type === "import" && j.options.discardSource))
+      // A job waiting for "Vẫn chuyển" comes back queued and asks again when it gets to run.
+      .filter((j) => PENDING(j.status) && (RESTORABLE.has(j.type) || j.type === "move-drive") && !(j.type === "import" && j.options.discardSource))
       .sort((a, b) => a.order - b.order)
       .map((j) => ({
         qid: j.id, type: j.type, name: j.name, detail: j.detail || "", size: j.size || 0, duration: j.duration || 0, fps: j.fps || 0, height: j.height || 0,
         options: j.options || {}, source: j.source || null, memberId: j.memberId || "", memberNote: j.memberNote || "", itemId: j.itemId || "",
         origin: j.origin || "", createdAt: j.createdAt || 0, interrupted: j.status === "running" || j.status === "paused", partPaths: j.partPaths || [],
+        ...(j.type === "import" && j.resume && j.resume.plan ? { resume: resumeToJson(j.resume) } : {}),
         ...(j.type === "move-drive" ? { moved: j.doneCount || 0, total: j.count || 0, items: j.items.filter((it) => it.st !== "done").map((it) => ({ id: it.id, title: it.title })) } : {})
       }));
   }
 
   /** Puts kept jobs back in their old order (after anything already queued). Returns the new job ids. */
   restore(list) {
-    const have = new Set(this.jobs.filter((j) => ACTIVE.has(j.status) && j.type === "import").map((j) => path.resolve(j.source.path).toLowerCase()));
+    const have = new Set(this.jobs.filter((j) => PENDING(j.status) && j.type === "import").map((j) => path.resolve(j.source.path).toLowerCase()));
     const out = [];
     for (const d of Array.isArray(list) ? list : []) {
       if (!d || !RESTORABLE.has(d.type)) continue;
@@ -391,6 +512,7 @@ class VaultJobs extends EventEmitter {
         ...(d.type === "import" ? { source: { ...d.source, subtitles: (d.source.subtitles || []).filter((p) => typeof p === "string") }, memberId: /^[0-9a-f]{32}$/.test(String(d.memberId || "")) ? d.memberId : "", memberNote: String(d.memberNote || "") } : {}),
         ...(d.type === "export" ? { itemId: d.itemId } : {}),
         ...(d.origin ? { origin: String(d.origin) } : {}),
+        ...(d.type === "import" && d.resume ? { resume: resumeFromJson(d.resume) } : {}),
         restored: true,
         restarted: Boolean(d.interrupted)
       }));
@@ -442,7 +564,7 @@ class VaultJobs extends EventEmitter {
     if (this.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
     const list = [...new Set((ids || []).filter((id) => store.ITEM_ID_RE.test(String(id))))];
     if (!list.length) return [];
-    const waiting = this.jobs.find((j) => j.type === "previews" && j.status === "queued" && j.options.sec === sec);
+    const waiting = this.jobs.find((j) => j.type === "previews" && j.status === "queued" && j.options.sec === sec && !j.options.scan);
     if (waiting) {
       for (const id of list) if (!waiting.options.ids.includes(id)) waiting.options.ids.push(id);
       waiting.name = `Tạo video xem trước cho ${waiting.options.ids.length} video`;
@@ -451,6 +573,20 @@ class VaultJobs extends EventEmitter {
       return [waiting.id];
     }
     return this._add([this._newJob("previews", { name: `Tạo video xem trước cho ${list.length} video`, options: { ids: list, sec } })]);
+  }
+
+  /**
+   * "Quét lại Kho": every video checked for holes and sound out of step (media-gaps.js), and the missing hover
+   * previews made (previews: the setting is on). One at a time: a second press while it is queued or runs is the same job.
+   */
+  enqueueRescan(ids, { sec = 15, previews = true } = {}) {
+    if (this.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
+    const busy = this.jobs.find((j) => j.type === "previews" && j.options.scan && PENDING(j.status));
+    if (busy) return [busy.id];
+    const list = [...new Set((ids || []).filter((id) => store.ITEM_ID_RE.test(String(id))))];
+    if (!list.length) return [];
+    const makes = Boolean(previews && this.o.encoder && this.o.encoder.makePreview);
+    return this._add([this._newJob("previews", { name: "Quét lại Kho", options: { ids: list, sec, scan: true, previews: makes } })]);
   }
 
   /**
@@ -521,7 +657,7 @@ class VaultJobs extends EventEmitter {
 
   cancel(id) {
     const job = this.jobs.find((j) => j.id === id);
-    if (!job || !ACTIVE.has(job.status)) return false;
+    if (!job || !PENDING(job.status)) return false;
     if (this._runOf(job)) {
       job.ctl.cancelled = true;
       job.ctl.abort.abort();
@@ -562,7 +698,18 @@ class VaultJobs extends EventEmitter {
   }
 
   cancelAll() {
-    for (const job of this.jobs) if (ACTIVE.has(job.status)) this.cancel(job.id);
+    for (const job of this.jobs) if (PENDING(job.status)) this.cancel(job.id);
+  }
+
+  /** "Vẫn chuyển" on a job waiting for confirmation: back to its place in the queue, not asked again. */
+  confirm(id) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job || job.status !== CONFIRM) return false;
+    if (job.source) job.source.gapsConfirmed = true;
+    Object.assign(job, { status: "queued", confirm: null });
+    this._emit(true);
+    this._pump();
+    return true;
   }
 
   retry(id) {
@@ -792,7 +939,7 @@ class VaultJobs extends EventEmitter {
     if (this.paused || this.aheadRun || !this.o.encoder) return;
     if (!this.runningList.some((r) => this._lanesOf(r.job)[0] === "enc")) return;
     const waiting = this.jobs.filter((j) => j.status === "queued" && this._wantsEncode(j)).sort((a, b) => a.order - b.order);
-    const next = waiting.slice(0, this._encSlots(waiting[0] || {})).find((j) => !j.ahead);
+    const next = waiting.slice(0, this._encSlots(waiting[0] || {})).find((j) => !j.ahead && !(j.resume && j.resume.plan));
     if (!next) return;
     const run = this._runAhead(next);
     this.aheadRun = run;
@@ -878,15 +1025,23 @@ class VaultJobs extends EventEmitter {
       if (job.ctl.preempted && !job.ctl.cancelled) outcome = "preempted";
       else if (error.code === "cancelled") outcome = "cancelled";
       else if (error.code === "locked") outcome = "waiting-unlock";
-      else {
+      else if (error.code === "needs-confirm") {
+        outcome = CONFIRM;
+        job.confirm = error.confirm || null;
+      } else {
         outcome = "error";
         job.error = { code: error.code || "failed", message: error.message };
+        this._logFailure(job, rawError, error);
       }
     }
     delete job.ctl;
     this.runningList = this.runningList.filter((r) => r.job !== job);
     if (outcome === "waiting-unlock") {
+      if (job.resume) await dropResumeFiles(job.resume, { plan: true });
       Object.assign(job, { status: "waiting-unlock", bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null });
+    } else if (outcome === CONFIRM) {
+      Object.assign(job, { status: CONFIRM, bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, startedAt: null });
+      this.finishedSinceIdle.waiting = (this.finishedSinceIdle.waiting || 0) + 1;
     } else if (outcome === "preempted") {
       // Back in the queue, keeping its (low) order: it runs again right after the job that took its place.
       Object.assign(job, { status: "queued", bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, encode: null, startedAt: null, warning: null });
@@ -896,7 +1051,7 @@ class VaultJobs extends EventEmitter {
     this._emit(true);
     if (!this.isActive()) {
       const counts = this.finishedSinceIdle;
-      this.finishedSinceIdle = { done: 0, failed: 0 };
+      this.finishedSinceIdle = { done: 0, failed: 0, waiting: 0 };
       this.emit("idle", counts);
     }
     this._pump();
@@ -910,6 +1065,11 @@ class VaultJobs extends EventEmitter {
   }
 
   _finish(job, status) {
+    // "Nén tiếp": the kept output goes with the job, except when the app is quitting (it is in the kept queue).
+    if (job.resume && !(this.stopping && status === "cancelled")) {
+      dropResumeFiles(job.resume).catch(() => {});
+      job.resume = null;
+    }
     job.status = status;
     job.finishedAt = this.o.now();
     if (status !== "done") this._importState(job, false);
@@ -1048,8 +1208,16 @@ class VaultJobs extends EventEmitter {
     }
     const probe = await Promise.resolve(this.o.probe(src.path)).catch(() => null);
     if (probe && probe.error === "no-video") throw vaultError("not-video", "File này không có hình video.");
+    const gaps = await this._gapCheck(job, src.path, probe);
     const encrypted = vault.hasLock;
     if (encrypted) vault.requireKey();
+    // "Nén tiếp": what the last run of this job left still fits only the same source, choices and kind of Kho.
+    const quality = job.options.quality || "visual";
+    const r0 = job.resume;
+    if (r0 && (r0.src.size !== stat0.size || r0.src.mtimeMs !== stat0.mtimeMs || r0.format !== wantFormat || r0.quality !== quality || r0.encrypted !== encrypted)) {
+      await dropResumeFiles(r0);
+      job.resume = null;
+    }
     const target = await this._importTarget(job, vault, wantFormat === "keep" ? stat0.size : Math.round(stat0.size * 0.6));
     const quick = await quickFingerprint(src.path, stat0.size);
     const id = vc.randomId();
@@ -1062,18 +1230,44 @@ class VaultJobs extends EventEmitter {
     let plan = null;
     if (wantFormat !== "keep") {
       if (!(probe && probe.duration > 0)) throw vaultError("no-duration", "Không đọc được thời lượng video nên không nén được. Hãy chọn Giữ nguyên.");
-      plan = await this._aheadPlan(job, stat0);
+      plan = await this._keptPlan(job, probe, deleteOriginal);
+      if (plan === undefined) plan = await this._aheadPlan(job, stat0);
       if (plan === undefined) plan = await this._planEncode(job, src.path, probe, wantFormat, deleteOriginal);
     }
     const encodeIt = Boolean(plan);
-    const ext = encodeIt ? ".mp4" : (path.extname(src.path) || ".mp4").toLowerCase();
-    const fileKey = encrypted ? vc.randomKey() : null;
-    const fastMove = !encodeIt && !encrypted && deleteOriginal && !this.o.forceCopy && (await store.sameVolume(src.path, target.dir));
+    // Holes to put back (media-gaps.js): a re-encode moves either stream; kept as it is, only the sound can be
+    // fixed (the picture is copied untouched into an MP4, the sound re-encoded around the holes).
+    const fix = gaps && gaps.fix ? gaps.fix : null;
+    const remux = !encodeIt && Boolean(this.o.encoder && fix && fix.stream === "audio" && probe && REMUX_CODECS.has(probe.videoCodec) && (probe.audio || []).length);
+    const fixApplied = Boolean(fix && (encodeIt || remux));
+    const filters = fixApplied ? { audioFilter: fix.stream === "audio" ? mediaGaps.audioFixFilter(fix.inserts) : "", videoFilter: fix.stream === "video" ? mediaGaps.videoFixFilter(fix.inserts) : "" } : {};
+    // Where the output's progress must get to: FFmpeg's out_time stops at the end of the shorter stream.
+    const expectEnd = expectedEnd(probe, gaps, fixApplied);
+    // From here job.resume holds this plan (kept with the queue: a restart skips the analysis) and, for an encoder
+    // that can continue, the half-written output (_resumePoint), when it was made on this drive with the same fix.
+    if (encodeIt) {
+      const r = job.resume;
+      const filesFit = Boolean(r && r.plan === plan && r.memberId === target.memberId && r.audioFilter === (filters.audioFilter || "") && !filters.videoFilter);
+      if (r && !filesFit) await dropResumeFiles(r, { plan: true });
+      job.resume = {
+        format: wantFormat, quality, plan, src: { size: stat0.size, mtimeMs: stat0.mtimeMs }, encrypted, memberId: target.memberId,
+        audioFilter: filters.audioFilter || "", doneSec: filesFit ? r.doneSec : 0, duration: expectEnd || probe.duration,
+        file: filesFit ? r.file : "", key: filesFit ? r.key : null, prev: filesFit ? r.prev : null
+      };
+      this._emit(true);
+    } else if (job.resume) {
+      await dropResumeFiles(job.resume);
+      job.resume = null;
+    }
+    const ext = encodeIt || remux ? ".mp4" : (path.extname(src.path) || ".mp4").toLowerCase();
+    let fileKey = encrypted ? vc.randomKey() : null;
+    const fastMove = !encodeIt && !remux && !encrypted && deleteOriginal && !this.o.forceCopy && (await store.sameVolume(src.path, target.dir));
     const analyzed = wantFormat !== "keep" ? ["analyze"] : [];
     if (encodeIt) job.stages = ["prepare", "analyze", "encode", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];
+    else if (remux) job.stages = ["prepare", ...analyzed, "fix", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];
     else if (fastMove) job.stages = ["prepare", ...analyzed, "move", "finalize", ...(deleteOriginal && subtitleSources.length ? ["trash"] : [])];
     else job.stages = ["prepare", ...analyzed, encrypted ? "encrypt" : "copy", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];
-    job.bytesTotal = encodeIt ? 0 : fastMove ? stat0.size : stat0.size * 2;
+    job.bytesTotal = encodeIt || remux ? 0 : fastMove ? stat0.size : stat0.size * 2;
     job.bytesDone = 0;
     const needBytes = encodeIt ? Math.round(Math.max(plan.analysis.predictedVideoBytes, stat0.size * 0.2) * 1.3) : stat0.size;
     if (!fastMove) await this._checkSpace(target.dir, this.o.reserveBytes + needBytes);
@@ -1094,22 +1288,63 @@ class VaultJobs extends EventEmitter {
         await store.renameRetry(src.path, videoPath);
         moved.push([src.path, videoPath]);
         this._advance(job, stat0.size);
-      } else if (encodeIt) {
-        const writer = encrypted ? await vc.EncryptedFileWriter.create(videoPath, fileKey) : await vc.PlainFileWriter.create(videoPath);
-        const done = await this._encodeInto(job, src.path, probe, plan, writer, target.dir);
-        if (this.o.hooks.afterCopy) await this.o.hooks.afterCopy(job, { videoPath, fileKey });
+      } else if (encodeIt || remux) {
+        // An encoder that can continue writes into <drive>/.resume, where the output stays when the app stops
+        // (dropResumeFiles otherwise), and is moved into the staging folder once it has been read back.
+        const r = encodeIt ? job.resume : null;
+        const resumable = Boolean(r && this.o.encoder.canResume && this.o.encoder.canResume(plan.info.name) && !filters.videoFilter);
+        let outPath = videoPath;
+        let from = resumable ? await this._resumePoint(job, r, src.path) : null;
+        const startOutput = async () => {
+          if (resumable) {
+            const dir = path.join(target.dir, store.RESUME_DIR);
+            await fsp.mkdir(dir, { recursive: true });
+            outPath = path.join(dir, `${vc.randomId()}${encrypted ? ".vsv" : ".mp4"}`);
+            // The old output stays (prev) until the new one is done: if the app stops again before, the next start
+            // continues whichever got further.
+            r.prev = from ? { file: from.file, key: from.key } : null;
+            r.file = outPath;
+            r.key = fileKey ? Buffer.from(fileKey) : null;
+            this._emit(true);
+          }
+          return encrypted ? vc.EncryptedFileWriter.create(outPath, fileKey) : vc.PlainFileWriter.create(outPath);
+        };
+        let done;
+        try {
+          done = await this._encodeInto(job, src.path, probe, plan, await startOutput(), target.dir, { ...filters, copyVideo: remux, expectEnd, resumable, from });
+        } catch (error) {
+          if (!from || !error || error.code !== "encoder-failed" || job.ctl.cancelled || job.ctl.preempted || job.ctl.lockedAbort) throw error;
+          // Continuing did not work (the old part unreadable?): once more from the beginning, with a new key.
+          this._log("warn", `import ${job.id}: continuing the encode failed, starting it again: ${String(error.detail || error.message).slice(-400)}`);
+          await from.partial.close().catch(() => {});
+          from = null;
+          await dropResumeFiles(r, { plan: true });
+          if (fileKey) {
+            vc.wipe(fileKey);
+            fileKey = vc.randomKey();
+          }
+          done = await this._encodeInto(job, src.path, probe, plan, await startOutput(), target.dir, { ...filters, copyVideo: remux, expectEnd, resumable });
+        } finally {
+          if (from) await from.partial.close().catch(() => {});
+        }
+        if (this.o.hooks.afterCopy) await this.o.hooks.afterCopy(job, { videoPath: outPath, fileKey });
         await this._checkSourceUnchanged(src.path, stat0);
-        tenBit = done.tenBit;
+        if (encodeIt) tenBit = done.tenBit;
         sha256 = done.sha256;
         storedSize = done.plainSize;
         this._stage(job, "verify");
-        const reader = encrypted ? await vc.EncryptedFileReader.open(videoPath, fileKey) : await vc.PlainFileReader.open(videoPath);
+        const reader = encrypted ? await vc.EncryptedFileReader.open(outPath, fileKey) : await vc.PlainFileReader.open(outPath);
         let verified = 0;
+        const doneWeight = encodeIt ? ANALYZE_WEIGHT + ENCODE_WEIGHT : 100 - VERIFY_WEIGHT;
         const hash = await this._hashReader(job, reader, storedSize, (n) => {
           verified += n;
-          this._setPercent(job, ANALYZE_WEIGHT + ENCODE_WEIGHT + (verified / Math.max(1, storedSize)) * VERIFY_WEIGHT);
+          this._setPercent(job, doneWeight + (verified / Math.max(1, storedSize)) * VERIFY_WEIGHT);
         });
         if (hash !== sha256) throw vaultError("verify-failed", "Bản trong Kho không đọc lại được đúng nên đã bị huỷ. Bản gốc vẫn được giữ nguyên.");
+        if (outPath !== videoPath) {
+          await store.renameRetry(outPath, videoPath);
+          await dropResumeFiles(r, { plan: true }); // the old part it continued (the new one is in the staging folder now)
+        }
       } else {
         this._stage(job, encrypted ? "encrypt" : "copy");
         const writer = encrypted ? await vc.EncryptedFileWriter.create(videoPath, fileKey) : await vc.PlainFileWriter.create(videoPath);
@@ -1137,7 +1372,7 @@ class VaultJobs extends EventEmitter {
       const previewWant = this._previewSettings();
       if (previewWant.enabled && this.o.inlinePreview) {
         await this._checkpoint(job);
-        const clip = await this._buildPreview(job, fastMove ? videoPath : src.path, probe, previewWant.sec).catch(() => null);
+        const clip = await this._buildPreview(job, fastMove ? videoPath : src.path, probe, previewWant.sec, /^\.(mp4|m4v|mov)$/i.test(path.extname(src.path))).catch(() => null);
         if (clip) {
           preview = { file: encrypted ? "preview.vsb" : "preview.mp4", sec: previewWant.sec, at: this.o.now() };
           await vault.writeItemBlob(stage, preview.file, clip, { fileKey, aad: `preview:${id}` });
@@ -1192,8 +1427,12 @@ class VaultJobs extends EventEmitter {
         videoCodec: encodeIt ? plan.format : (probe && probe.videoCodec) || "",
         tenBit,
         media: encodeIt
-          ? { container: "mp4", fragmented: true, videoTag: plan.format === "hevc" ? "hvc1" : "av01", audio: audio.map((a) => (a.codec === "mp3" ? "mp3" : "aac")) }
-          : { container: (probe && probe.container) || "", fragmented: false, videoTag: (probe && probe.videoTag) || "", audio: audio.map((a) => a.codec) },
+          ? { container: "mp4", fragmented: true, videoTag: plan.format === "hevc" ? "hvc1" : "av01", audio: audio.map((a) => (a.codec === "mp3" && !filters.audioFilter ? "mp3" : "aac")) }
+          : remux
+            ? { container: "mp4", fragmented: true, videoTag: REMUX_CODECS.get(probe.videoCodec), audio: audio.map(() => "aac") }
+            : { container: (probe && probe.container) || "", fragmented: false, videoTag: (probe && probe.videoTag) || "", audio: audio.map((a) => a.codec) },
+        // What media-gaps.js found in the original (kept for the Kho's own check and the item's info).
+        ...(gaps ? { gaps: { kind: gaps.kind, missingSec: gaps.missingSec, holes: gaps.holes, level: gaps.level, driftSec: gaps.driftSec, fixed: fixApplied, checkedAt: this.o.now() } } : {}),
         addedAt: new Date(this.o.now()).toISOString(),
         group: src.group || "",
         ...(src.srcKeys && (src.srcKeys.page || src.srcKeys.media) ? { srcKeys: src.srcKeys } : {}),
@@ -1242,8 +1481,10 @@ class VaultJobs extends EventEmitter {
       encrypted,
       format: encodeIt ? plan.format : "keep",
       keptOriginal: Boolean(job.encode && job.encode.keptOriginal),
-      saved: Math.max(0, stat0.size - sizeAfter)
+      saved: Math.max(0, stat0.size - sizeAfter),
+      ...(fixApplied ? { gapsFixed: true } : {})
     };
+    if (gaps && gaps.level !== "none") job.warning = gapWarning(gaps, { fixApplied, keep: !encodeIt });
     if (deleteOriginal) {
       const targets = [...(fastMove ? [] : [src.path]), ...subtitles.map((s) => s.source).filter(Boolean)];
       if (targets.length) {
@@ -1268,7 +1509,8 @@ class VaultJobs extends EventEmitter {
           }
         }
         if (failed.length) {
-          job.warning = { code: "trash-failed", message: "Đã chuyển vào Kho nhưng không xoá được bản gốc (ổ chỉ đọc, ổ mạng hoặc file đang mở).", paths: failed };
+          const note = job.warning && job.warning.code === "gaps" ? ` ${job.warning.message}` : "";
+          job.warning = { code: "trash-failed", message: `Đã chuyển vào Kho nhưng không xoá được bản gốc (ổ chỉ đọc, ổ mạng hoặc file đang mở).${note}`, paths: failed };
         }
       }
     }
@@ -1298,8 +1540,90 @@ class VaultJobs extends EventEmitter {
     this._emit(false);
   }
 
+  /**
+   * Holes in the video (media-gaps.js; an MP4 is read from its sample table, instantly). Over 5 minutes missing and
+   * not accepted when it was added: the job waits for "Vẫn chuyển" (status confirm). Returns the report or null.
+   */
+  async _gapCheck(job, file, probe) {
+    if (!this.o.scanGaps) return null;
+    const report = await Promise.resolve(this.o.scanGaps({ file, probe, signal: job.ctl.abort.signal })).catch(() => null);
+    await this._checkpoint(job);
+    if (!report) return null;
+    if (report.kind !== "none") this._log("info", `import ${job.id}: ${report.kind}, ${report.missingSec} s missing in ${report.holes} holes, drift ${report.driftSec} s (${report.source})`);
+    job.gaps = { kind: report.kind, missingSec: report.missingSec, holes: report.holes, level: report.level, driftSec: report.driftSec, fixable: Boolean(report.fix) };
+    if (report.level === "red" && !(job.source && job.source.gapsConfirmed)) {
+      throw Object.assign(vaultError("needs-confirm", "Video thiếu nhiều đoạn, chờ xác nhận."), { confirm: { kind: "gaps", ...job.gaps } });
+    }
+    return report;
+  }
+
   _abortError(job) {
     return job.ctl && job.ctl.lockedAbort ? vaultError("locked", "Kho riêng đã khoá.") : vaultError("cancelled", "Đã huỷ.");
+  }
+
+  /**
+   * The plan kept from the run before a restart (job.resume): the analysis is not done twice. undefined when there
+   * is none, or its encoder is not the one this PC picks now (new driver or card: analysed again).
+   */
+  async _keptPlan(job, probe, deleteOriginal) {
+    const r = job.resume;
+    if (!r || !r.plan) return undefined;
+    const info = this.o.encoder ? await this.o.encoder.pick(r.format).catch(() => null) : null;
+    if (!info || info.name !== r.plan.info.name) {
+      await dropResumeFiles(r);
+      job.resume = null;
+      return undefined;
+    }
+    const { plan } = r;
+    const a = plan.analysis;
+    job.stages = ["prepare", "analyze", "encode", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];
+    job.encode = {
+      format: plan.format, encoder: plan.info.name, label: plan.info.label, hw: plan.info.hw, profile: plan.info.profile || "", quality: r.quality, duration: probe.duration,
+      q: a.q, vmaf: a.score, minVmaf: a.minScore, target: a.targetVmaf, reachedTarget: a.reachedTarget, predictedBytes: a.predictedVideoBytes, sourceVideoBytes: a.sourceVideoBytes,
+      predictedTotal: a.predictedVideoBytes && job.size ? Math.round(a.predictedVideoBytes + Math.max(0, job.size - (a.sourceVideoBytes || job.size))) : 0,
+      fps: a.fps, keptOriginal: false, reason: "", kept: true
+    };
+    this._setPercent(job, ANALYZE_WEIGHT);
+    this._emit(true);
+    return plan;
+  }
+
+  /**
+   * Where a kept output can be continued (vault-resume.js): of r.file and r.prev, the one that got further.
+   * The other one goes. -> { partial (open), cut, source, file, key } or null (nothing usable: from the beginning).
+   */
+  async _resumePoint(job, r, srcPath) {
+    const kept = [r.file ? { file: r.file, key: r.key } : null, r.prev].filter(Boolean);
+    let best = null;
+    for (const t of kept) {
+      let partial = null;
+      try {
+        partial = await vresume.openPartial(t.file, r.encrypted ? t.key : null);
+        const cut = await vresume.fmp4Cut((pos, len) => partial.readAt(pos, len), partial.size);
+        if (cut && (!best || cut.k > best.cut.k)) {
+          if (best) await best.partial.close().catch(() => {});
+          best = { ...t, partial, cut };
+          partial = null;
+        }
+      } catch (error) {
+        this._log("info", `import ${job.id}: kept part not usable: ${error.message}`);
+      } finally {
+        if (partial) await partial.close().catch(() => {});
+      }
+    }
+    const source = best && this.o.encoder.sourceFrames ? await this.o.encoder.sourceFrames(srcPath).catch(() => null) : null;
+    if (best && !source) {
+      await best.partial.close().catch(() => {});
+      best = null;
+    }
+    for (const t of kept) {
+      if (best && t.file === best.file) continue;
+      await fsp.rm(t.file, { force: true }).catch(() => {});
+      vc.wipe(t.key);
+    }
+    Object.assign(r, { file: "", key: null, prev: null });
+    if (!best) return null;
+    return { partial: best.partial, cut: best.cut, source, file: best.file, key: best.key };
   }
 
   /** Picks the encoder and the quality value. Returns null when the original should be kept as it is. */
@@ -1373,30 +1697,53 @@ class VaultJobs extends EventEmitter {
   }
 
   /** Full encode piped into `writer` (encrypting on the fly). Pausing stops reading, which pauses FFmpeg. */
-  async _encodeInto(job, srcPath, probe, plan, writer, spaceDir) {
+  /**
+   * plan: the encode plan, or null with copyVideo (keep format, sound fixed: "Lấp chỗ thiếu"). audioFilter /
+   * videoFilter put holes back (media-gaps.js). expectEnd: where FFmpeg's progress must reach (expectedEnd).
+   * resumable: the output is kept when the app quits or another job takes the lane ("Nén tiếp"); from: continue a
+   * kept one ({ partial, cut, source } from _resumePoint).
+   */
+  async _encodeInto(job, srcPath, probe, plan, writer, spaceDir, { audioFilter = "", videoFilter = "", copyVideo = false, expectEnd = 0, resumable = false, from = null } = {}) {
     const enc = this.o.encoder;
-    const duration = Number(probe.duration) || 0;
-    this._stage(job, "encode");
+    if (!enc) throw vaultError("format-soon", "Định dạng này chưa dùng được.");
+    const duration = Number(expectEnd) > 0 ? Number(expectEnd) : Number(probe.duration) || 0;
+    this._stage(job, copyVideo ? "fix" : "encode");
+    if (!job.encode) job.encode = {};
+    const [base, span] = copyVideo ? [0, 100 - VERIFY_WEIGHT] : [ANALYZE_WEIGHT, ENCODE_WEIGHT];
     let activeMs = 0;
     let lastTick = this.o.now();
-    const run = enc.encode({
+    // Continuing: the part before startSec is copied in seconds; the time left is measured on the new part only.
+    const startSec = from ? Math.max(0, from.cut.k) : 0;
+    if (from) {
+      job.encode.resumedAt = Math.max(0, from.cut.k - from.cut.firstPts);
+      this._log("info", `import ${job.id}: continuing the encode at ${job.encode.resumedAt.toFixed(1)} s of ${duration.toFixed(1)} s (${from.cut.fragments} fragments kept)`);
+    } else {
+      delete job.encode.resumedAt;
+    }
+    const opts = {
       src: srcPath,
       probe,
-      encoder: plan.info.name,
-      q: plan.analysis.q,
-      tenBitOk: plan.info.tenBit,
-      profile: plan.info.profile || "",
+      encoder: copyVideo ? "" : plan.info.name,
+      q: copyVideo ? 0 : plan.analysis.q,
+      tenBitOk: copyVideo ? true : plan.info.tenBit,
+      profile: copyVideo ? "" : plan.info.profile || "",
+      audioFilter,
       onProgress: ({ outTimeSec, fps, speed }) => {
         const now = this.o.now();
-        if (job.status === "running") activeMs += now - lastTick;
+        if (job.status === "running" && outTimeSec > startSec) activeMs += now - lastTick;
         lastTick = now;
         const frac = duration ? Math.min(1, outTimeSec / duration) : 0;
+        const fresh = duration > startSec ? Math.min(1, Math.max(0, (outTimeSec - startSec) / (duration - startSec))) : 0;
         Object.assign(job.encode, { outTimeSec, liveFps: fps, speedX: speed });
-        job.percent = Math.min(99.9, ANALYZE_WEIGHT + frac * ENCODE_WEIGHT);
-        job.etaSec = frac > 0.01 && activeMs > 3000 ? Math.round((activeMs / 1000 / frac) * (1 - frac)) : null;
+        if (resumable && job.resume) job.resume.doneSec = Math.max(0, outTimeSec);
+        job.percent = Math.min(99.9, base + frac * span);
+        job.etaSec = fresh > 0.01 && activeMs > 3000 ? Math.round((activeMs / 1000 / fresh) * (1 - fresh)) : null;
         this._emit(false);
       }
-    });
+    };
+    const run = from
+      ? enc.encodeResume({ ...opts, partial: from.partial, cut: from.cut, source: from.source })
+      : enc.encode({ ...opts, copyVideo, videoFilter });
     const onAbort = () => run.kill();
     job.ctl.abort.signal.addEventListener("abort", onAbort);
     let sinceCheck = 0;
@@ -1413,24 +1760,28 @@ class VaultJobs extends EventEmitter {
       }
       const { outTimeSec } = await run.wait();
       if (duration > 2 && outTimeSec > 0 && outTimeSec < duration * 0.97 - 1) {
-        throw vaultError("encode-incomplete", "Video nén ra bị thiếu đoạn cuối nên đã bị huỷ. Bản gốc vẫn được giữ nguyên.");
+        throw Object.assign(vaultError("encode-incomplete", "Video nén ra bị thiếu đoạn cuối nên đã bị huỷ. Bản gốc vẫn được giữ nguyên."),
+          { detail: `out_time ${outTimeSec.toFixed(1)} s of ${duration.toFixed(1)} s expected (format ${(Number(probe.duration) || 0).toFixed(1)} s, video ${(Number(probe.videoDuration) || 0).toFixed(1)} s, audio ${(Number(probe.audioDuration) || 0).toFixed(1)} s)` });
       }
       // This PC's real speed (frames per second of encoding) and analysis time: the next estimates use them.
       const fpsIn = Number(probe.fps) > 0 && Number(probe.fps) < 300 ? Number(probe.fps) : 30;
-      if (this.o.onEncodeStats && activeMs > 5000 && outTimeSec > 5) {
+      if (!copyVideo && this.o.onEncodeStats && activeMs > 5000 && outTimeSec - startSec > 5) {
         try {
+          // A plan kept from before a restart has no analysis time of its own (undefined: the old figure stays).
           this.o.onEncodeStats({ encoder: plan.info.name, profile: plan.info.profile || "", height: Number(probe.height) || 0,
-            fps: (outTimeSec * fpsIn) / (activeMs / 1000), analyzeSec: job.encode && job.encode.analyzeSec });
+            fps: ((outTimeSec - startSec) * fpsIn) / (activeMs / 1000), analyzeSec: job.encode && !job.encode.kept ? job.encode.analyzeSec : undefined });
         } catch {}
       }
       const done = await writer.finish();
       return { ...done, tenBit: run.tenBit };
     } catch (error) {
       run.kill();
-      await writer.abort();
+      // Kept for "Nén tiếp": the app is quitting, or "Chạy ngay" put another job in this lane (never on a cancel,
+      // a lock or an error).
+      await writer.abort({ keep: resumable && (job.ctl.preempted || (this.stopping && job.ctl.cancelled)) && !job.ctl.lockedAbort });
       if (job.ctl.cancelled || job.ctl.lockedAbort || job.ctl.preempted) throw this._abortError(job);
       if (error && error.code === "encoder-failed") {
-        throw vaultError("encoder-failed", "Bộ nén dừng giữa chừng. Bản gốc vẫn được giữ nguyên.");
+        throw Object.assign(vaultError("encoder-failed", "Bộ nén dừng giữa chừng. Bản gốc vẫn được giữ nguyên."), { detail: error.detail || "" });
       }
       throw error;
     } finally {
@@ -1530,8 +1881,8 @@ class VaultJobs extends EventEmitter {
   }
 
   /** MP4 bytes of a preview made from input (a path or a loopback URL), or throws. Never touches the disk. */
-  _buildPreview(job, input, probe, sec) {
-    return this.o.encoder.makePreview({ src: input, duration: probe && probe.duration, height: probe && probe.height, sec, signal: job.ctl.abort.signal });
+  _buildPreview(job, input, probe, sec, mp4 = false) {
+    return this.o.encoder.makePreview({ src: input, duration: probe && probe.duration, height: probe && probe.height, sec, mp4, signal: job.ctl.abort.signal });
   }
 
   async _runPreviews(job) {
@@ -1541,38 +1892,74 @@ class VaultJobs extends EventEmitter {
     const sec = Math.max(5, Math.min(60, Number(job.options.sec) || 15));
     const all = await vault.listItems();
     const items = all.filter((item) => !item.broken && job.options.ids.includes(item.id));
-    job.stages = ["prepare", "preview", "finalize"];
+    // "Quét lại Kho" (options.scan): every video is also checked for holes (media-gaps.js, from its index: a few
+    // small reads), and previews are made only where missing (options.previews: the setting is on).
+    const scan = Boolean(job.options.scan);
+    const wantPreviews = !scan || job.options.previews !== false;
+    job.stages = scan ? ["prepare", "scan", "finalize"] : ["prepare", "preview", "finalize"];
     job.count = items.length;
     job.doneCount = job.doneCount && job.doneCount <= items.length ? job.doneCount : 0;
-    this._stage(job, "preview");
-    let failed = 0;
-    {
-      for (const item of items) {
-        await this._checkpoint(job);
-        if (item.previewSec === sec) {
-          job.doneCount += 1;
-          continue;
+    this._stage(job, scan ? "scan" : "preview");
+    // failures: [{ id, title, reason }] for the card ("Thử lại N video" makes just these again). Each video gets a
+    // second try before it counts as failed (a busy disk or both encode lanes at work can slow the first one down).
+    const failures = [];
+    const gapItems = [];
+    let made = 0;
+    let scanned = 0;
+    for (const item of items) {
+      await this._checkpoint(job);
+      job.currentName = item.title;
+      job.percent = Math.min(99, (job.doneCount / Math.max(1, items.length)) * 100);
+      this._emit(false);
+      if (scan) {
+        let gaps = item.gaps && item.gaps.checkedAt ? item.gaps : null;
+        if (!gaps && this.o.itemGaps) {
+          const report = await Promise.resolve(this.o.itemGaps(item.id)).catch(() => null);
+          if (report) {
+            gaps = { kind: report.kind, missingSec: report.missingSec, holes: report.holes, level: report.level, driftSec: report.driftSec, fixed: false, checkedAt: this.o.now() };
+            await vault.updateMeta(item.id, { gaps }).catch(() => {});
+          }
+          scanned += 1;
         }
-        job.currentName = item.title;
-        job.percent = Math.min(99, (job.doneCount / Math.max(1, items.length)) * 100);
-        this._emit(false);
+        if (gaps && (gaps.level !== "none" || (Math.abs(gaps.driftSec) > 2 && !gaps.fixed))) {
+          gapItems.push({ id: item.id, title: item.title || "Video", kind: gaps.kind, missingSec: gaps.missingSec, holes: gaps.holes, level: gaps.level, driftSec: gaps.driftSec, fixed: Boolean(gaps.fixed) });
+        }
+      }
+      if (!wantPreviews || item.previewSec === sec) {
+        job.doneCount += 1;
+        continue;
+      }
+      let lastError = null;
+      for (let attempt = 0; attempt < PREVIEW_TRIES; attempt += 1) {
         let source = null;
         try {
           source = await this.o.previewSource(item.id);
-          const clip = await this._buildPreview(job, source.input, { duration: item.duration, height: item.height }, sec);
+          const clip = await this._buildPreview(job, source.input, { duration: item.duration, height: item.height }, sec, Boolean(source.mp4));
           await vault.setPreview(item.id, clip, sec);
+          lastError = null;
+          made += 1;
+          break;
         } catch (error) {
           if (job.ctl.cancelled || job.ctl.preempted || job.ctl.lockedAbort) throw error;
-          failed += 1;
+          if (error && error.code === "locked") throw error;
+          lastError = error || new Error("");
         } finally {
           if (source && source.close) await source.close().catch(() => {});
         }
-        job.doneCount += 1;
       }
+      if (lastError) {
+        const reason = String(lastError.message || "Không rõ lý do.").replace(/^Không tạo được video xem trước:\s*/, "").slice(0, 300);
+        failures.push({ id: item.id, title: item.title || "Video", reason });
+        this._log("warn", `hover preview failed for ${item.id} after ${PREVIEW_TRIES} tries: ${reason}`);
+      }
+      job.doneCount += 1;
     }
     this._stage(job, "finalize");
-    job.result = { made: items.length - failed, failed };
-    if (failed) job.warning = { code: "preview-failed", message: `${failed} video không tạo được video xem trước (file lạ hoặc hỏng); khi rê chuột sẽ phát thẳng video.` };
+    const failed = failures.length;
+    const order = { red: 3, warn: 2, note: 1, none: 0 };
+    gapItems.sort((a, b) => (order[b.level] || 0) - (order[a.level] || 0) || b.missingSec - a.missingSec);
+    job.result = { made, failed, failures: failures.slice(0, MAX_LISTED_FAILURES), ...(scan ? { scan: true, checked: items.length, scanned, gapItems: gapItems.slice(0, MAX_LISTED_FAILURES) } : {}) };
+    if (failed) job.warning = { code: "preview-failed", message: `${failed} video không tạo được video xem trước; khi rê chuột sẽ phát thẳng video. Bấm "Thử lại" để làm lại riêng các video này.` };
   }
 
   // ---- Kiểm tra Kho (bảng N) ----------------------------------------------------------------------------
@@ -2070,6 +2457,28 @@ class VaultJobs extends EventEmitter {
     if (this.o.log) this.o.log(level, message);
   }
 
+  /**
+   * main.log line for a failed job: type, id, stage, error codes and the end of FFmpeg's output (detail). The card
+   * only shows a friendly sentence, so this is the only trace of why it failed. Video names and paths are cut out.
+   */
+  _logFailure(job, raw, error) {
+    const src = job.source && typeof job.source.path === "string" ? job.source.path : "";
+    const names = [src, src && path.basename(src), src && path.basename(src, path.extname(src)), job.name, job.detail]
+      .filter((x) => typeof x === "string" && x.length >= 3)
+      .sort((a, b) => b.length - a.length);
+    const scrub = (text) => {
+      let t = String(text || "");
+      for (const n of names) t = t.split(n).join("<video>");
+      return t.replace(/\s+/g, " ").trim();
+    };
+    const parts = [`${job.type} ${job.id} failed at ${job.stage || "start"}: ${error.code || "failed"}`];
+    if (raw && raw.code && raw.code !== error.code) parts.push(`(${raw.code})`);
+    const detail = (error && error.detail) || (raw && raw.detail);
+    if (detail) parts.push(`· ${scrub(detail).slice(-600)}`);
+    else if (raw && raw.message && (error.code === "failed" || raw.code !== error.code)) parts.push(`· ${scrub(raw.message).slice(0, 300)}`);
+    this._log("error", parts.join(" "));
+  }
+
   async _runMove(job) {
     const vault = this._vault();
     // Kho trên nhiều ổ: the whole Kho never moves at once (videos move drive to drive instead).
@@ -2153,4 +2562,4 @@ class VaultJobs extends EventEmitter {
   }
 }
 
-module.exports = { VaultJobs, quickFingerprint, formatBytes, STAGE_LABELS, DEFAULT_RESERVE, FORMATS, QUALITIES, PREEMPTABLE, MAX_ENCODES };
+module.exports = { VaultJobs, quickFingerprint, formatBytes, STAGE_LABELS, DEFAULT_RESERVE, FORMATS, QUALITIES, PREEMPTABLE, MAX_ENCODES, expectedEnd, gapWarning };

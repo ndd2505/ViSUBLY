@@ -150,6 +150,26 @@ function req(port, method, p, { headers = {}, body } = {}) {
     r = await req(port, 'POST', '/v1/record/page', { headers: T, body: { pageUrl: 'https://a.com/v' } });
     assert.equal(r.status, 404); ok('no onRecord -> record endpoint 404 (old flow untouched)');
 
+    // MEGA: /v1/mega takes only a mega.nz link, paired, and only with onMega.
+    const megas = [];
+    const onMega = async (m) => { megas.push(m); if (m.url.includes('XXXXXXXX')) { const e = new Error('Link MEGA thiếu khoá giải mã'); e.status = 400; throw e; } return { ok: true }; };
+    const b5 = createCaptureBridge({ port: port + 9, dataDir: dir, onCapture: async () => {}, onMega, logger: quiet });
+    const s5 = await b5.start();
+    r = await req(s5.port, 'GET', '/v1/ping', { headers: T });
+    assert.equal(r.json.mega, true); ok('ping says MEGA links are supported');
+    const megaUrl = 'https://mega.nz/folder/W3YgBCBL#FgmwxVjhKEtrrKRaFq23lA/folder/f6YXxRaL';
+    r = await req(s5.port, 'POST', '/v1/mega', { headers: { Origin: EXT }, body: { url: megaUrl } });
+    assert.equal(r.status, 401); ok('MEGA without token 401');
+    r = await req(s5.port, 'POST', '/v1/mega', { headers: T, body: { url: 'https://evil.com/folder/W3YgBCBL#x' } });
+    assert.equal(r.status, 400); assert.equal(megas.length, 0); ok('MEGA: other sites 400');
+    r = await req(s5.port, 'POST', '/v1/mega', { headers: T, body: { url: megaUrl, pageTitle: 'x' } });
+    assert.equal(r.status, 202); assert.deepEqual(megas[0], { url: megaUrl }); ok('MEGA 202: only the link is passed on');
+    r = await req(s5.port, 'POST', '/v1/mega', { headers: T, body: { url: 'https://mega.nz/folder/XXXXXXXX' } });
+    assert.equal(r.status, 400); assert.match(r.json.error, /khoá/); ok('MEGA: handler refusal passed on (400 + message)');
+    await b5.stop();
+    r = await req(port, 'POST', '/v1/mega', { headers: T, body: { url: megaUrl } });
+    assert.equal(r.status, 404); ok('no onMega -> 404');
+
     const b2 = createCaptureBridge({ port, dataDir: dir, onCapture: async () => {}, logger: quiet });
     const s2 = await b2.start();
     assert.equal(s2.port, port + 1); assert.equal(b2.info().port, port + 1); await b2.stop(); ok('port fallback');

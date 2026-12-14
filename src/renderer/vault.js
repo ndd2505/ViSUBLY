@@ -1640,8 +1640,34 @@ async function openVaultImport(paths, options = {}) {
     m.drive = {}; // Kho trên nhiều ổ: folder key -> drive id picked in its "Ổ" box
     m.rowDrive = {}; // file index -> drive id picked at the end of its row
     m.exclude = r.files.map((f, i) => (f.duplicateOf ? i : -1)).filter((i) => i >= 0);
+    vImpScanPending(m);
   }
   render();
+}
+
+/**
+ * Rows the quick check could not settle (not MP4, but the stream lengths disagree): the whole file is scanned in
+ * the background, one at a time; the tag updates when each finishes. Submitting earlier is fine: the job scans
+ * again (the result is shared) and asks in Tiến trình if over 5 minutes are missing.
+ */
+async function vImpScanPending(m) {
+  for (const f of m.prep.files) {
+    if (!f.gaps || !f.gaps.pending) continue;
+    if (vs.modal !== m) return;
+    const r = await vaultApi.scanGaps(f.path).catch(() => null);
+    f.gaps = r && r.ok && r.gaps ? r.gaps : null;
+    if (vs.modal === m && !m.busy) render();
+  }
+}
+
+/** Tag (and the line under a row) for a video with holes: grey under 2 min, yellow 2–5 min, red over 5 min. */
+function vImpGapTag(g) {
+  if (!g) return "";
+  if (g.pending) return `<span class="vault-tag">Đang kiểm tra chỗ thiếu…</span>`;
+  if (g.level === "none") return "";
+  const cls = g.level === "red" ? "is-danger" : g.level === "warn" ? "is-warn" : "";
+  const squeezed = g.kind === "audio-squeezed" || g.kind === "video-squeezed" || g.kind === "mismatch";
+  return `<span class="vault-tag ${cls}" title="${escapeAttr(vGapText(g))}">Thiếu ${escapeHtml(vSpanText(g.missingSec))}${squeezed ? " · lệch tiếng" : ""}</span>`;
 }
 
 // ---- subtitles in the transfer dialog ----------------------------------------------------------------------
@@ -1787,6 +1813,19 @@ async function submitVaultImport() {
     .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, fps: f.fps || 0, height: f.height || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path), ...vImpTarget(m, f) }));
   if (!files.length) return;
   if (vImpDrives(m) && vImpOver(m, vaultImportEstimate(m)).length) return;
+  // Over 5 minutes missing: asked once more here; the answer goes with the files, so the jobs do not ask again.
+  const red = m.prep.files.map((f, i) => ({ f, i })).filter(({ f, i }) => !f.error && !m.exclude.includes(i) && f.gaps && f.gaps.level === "red").map(({ i }) => i);
+  if (red.length && !m.gapOk) {
+    m.gapAsk = red;
+    render();
+    const go = root.querySelector("[data-vault='import-gap-go']");
+    if (go) go.focus();
+    return;
+  }
+  for (const file of files) {
+    const f = m.prep.files.find((x) => x.path === file.path);
+    if (m.gapOk && f && f.gaps && f.gaps.level === "red") file.gapsConfirmed = true;
+  }
   m.busy = true;
   render();
   const r = await vaultApi.importFiles(files, { deleteOriginal: m.deleteOriginal, format: m.format, quality: m.quality });
@@ -2107,6 +2146,19 @@ async function handleVaultAction(action, el) {
       return render();
     case "import-submit":
       return submitVaultImport();
+    case "import-gap-go":
+      if (m && m.type === "import") {
+        m.gapOk = true;
+        m.gapAsk = null;
+        return submitVaultImport();
+      }
+      return undefined;
+    case "import-gap-back":
+      if (m && m.type === "import") {
+        m.gapAsk = null;
+        return render();
+      }
+      return undefined;
     case "modal-close":
       return vaultCloseTopDialog();
     case "play":
@@ -2318,6 +2370,17 @@ async function handleVaultAction(action, el) {
       return vaultApi.resumeJob(id);
     case "job-retry":
       return vaultApi.retryJob(id);
+    case "job-confirm":
+      return vaultApi.confirmJob(id);
+    case "previews-retry": {
+      const job = vs.jobs.find((j) => j.id === id);
+      const ids = job && job.result && Array.isArray(job.result.failures) ? job.result.failures.map((x) => x.id).filter((x) => findVaultItem(x)) : [];
+      if (!ids.length) return undefined;
+      const r = await vaultApi.makePreviews(ids);
+      if (!r.ok) return showToast(vError(r, "Không bắt đầu được."));
+      await vaultApi.removeJob(id);
+      return showToast(`Đang tạo lại video xem trước cho ${r.count || ids.length} video (xem trong Tiến trình).`);
+    }
     case "job-top":
       return vaultPrioritize(id, false);
     case "job-now": {
@@ -2481,6 +2544,12 @@ async function handleVaultAction(action, el) {
       return vaultApi.updatePrefs({ remoteUnlock: !(vs.st && vs.st.prefs && vs.st.prefs.remoteUnlock !== false) });
     case "pref-preview":
       return vaultApi.updatePrefs({ preview: !(vs.st && vs.st.prefs && vs.st.prefs.preview !== false) });
+    case "vault-rescan": {
+      const r = await vaultApi.rescan();
+      if (!r.ok) return showToast(vError(r, "Không bắt đầu được."));
+      showToast(`Đang quét ${r.count || 0} video trong Kho (xem trong Tiến trình).`);
+      return render();
+    }
     case "make-previews": {
       const r = await vaultApi.makePreviews();
       if (!r.ok) return showToast(vError(r, "Không bắt đầu được."));
@@ -2529,7 +2598,7 @@ async function submitVaultRename() {
 const V_DRAG_TYPE = "application/x-visubly-vault-items";
 // Buttons whose action starts work or waits on the main process: disabled while it runs.
 const V_ONE_SHOT = new Set([
-  "encrypt-existing", "make-previews", "job-cancel", "job-pause", "job-resume", "job-retry", "job-top", "job-now", "job-remove", "jobs-clear",
+  "encrypt-existing", "make-previews", "job-cancel", "job-pause", "job-resume", "job-retry", "job-confirm", "previews-retry", "vault-rescan", "job-top", "job-now", "job-remove", "jobs-clear",
   "jobs-pause", "jobs-resume", "lock-now", "drive-move", "folder-remove", "add", "add-folder", "folder-import", "reload", "cover-now",
   "member-add", "member-remove-yes", "member-forget-yes", "member-primary", "setup-open", "setup-create"
 ]);
@@ -4061,7 +4130,8 @@ function renderVaultNowCard(j, withMeters = true) {
     return `<li class="vault-step ${cls}" ${i === now ? 'aria-current="step"' : ""}>${cls === "is-done" ? icon("check", { size: 13, stroke: 2.6 }) : ""}<span>${escapeHtml(s.label)}</span></li>`;
   }).join("")}</ol>` : "";
   const e = j.encode;
-  const encLine = e ? [`${e.format === "av1" ? "AV1" : "HEVC"} · ${e.label || e.encoder || ""}`, e.quality === "compact" ? "Nhỏ gọn hơn" : "Như bản gốc", e.fallbackFrom ? `đã chuyển từ ${e.fallbackFrom} vì lỗi` : ""].filter(Boolean).join(" · ") : "";
+  const encLine = e ? [`${e.format === "av1" ? "AV1" : "HEVC"} · ${e.label || e.encoder || ""}`, e.quality === "compact" ? "Nhỏ gọn hơn" : "Như bản gốc", e.fallbackFrom ? `đã chuyển từ ${e.fallbackFrom} vì lỗi` : "",
+    e.resumedAt > 0 ? `nén tiếp từ phút ${formatClock(e.resumedAt)}: phần trước đã nén xong ở lần mở app trước` : e.kept ? "dùng kết quả phân tích của lần trước" : ""].filter(Boolean).join(" · ") : "";
   return `
     <section class="vault-now ${paused ? "is-paused" : ""}" data-vault-job="${escapeAttr(j.id)}" aria-label="Việc đang chạy">
       <div class="vault-now-head">
@@ -4123,8 +4193,46 @@ function vaultJobDoneText(j) {
   if (j.type === "move") return `Kho đã chuyển sang ${r.dir || ""}`;
   if (j.type === "check") return r.problems ? `${r.good}/${r.total} video tốt · ${r.problems} vấn đề, xem trong Cài đặt › Kho riêng` : `${r.good}/${r.total} video tốt`;
   if (j.type === "repair") return r.kept === false ? "Đã thay bằng bản gốc (giữ nguyên định dạng gốc)" : "Đã thay bằng bản gốc";
+  if (j.type === "previews" && r.scan) {
+    const parts = [`Đã quét ${r.checked || 0} video`];
+    const gaps = r.gapItems || [];
+    parts.push(gaps.length ? `${gaps.length} video thiếu đoạn hoặc lệch tiếng` : "không video nào thiếu đoạn");
+    if (r.made) parts.push(`tạo ${r.made} video xem trước`);
+    if (r.failed) parts.push(`${r.failed} video không tạo được video xem trước`);
+    return parts.join(" · ");
+  }
   if (j.type === "previews") return `Đã tạo video xem trước cho ${r.made || 0} video${r.failed ? ` · ${r.failed} video không tạo được` : ""}`;
   return "Xong.";
+}
+
+/** "Quét lại Kho": the videos with holes or sound out of step, worst first (the first few), coloured by level. */
+function vaultGapItemsText(j) {
+  const list = j.type === "previews" && j.result && Array.isArray(j.result.gapItems) ? j.result.gapItems : [];
+  if (!list.length) return "";
+  const rows = list.slice(0, 8).map((g) => {
+    const item = findVaultItem(g.id);
+    const title = (item && item.title) || g.title || "Video";
+    let what = `thiếu khoảng ${vSpanText(g.missingSec)}${g.holes > 1 ? ` (${g.holes} chỗ)` : ""}`;
+    if (Math.abs(g.driftSec) > 2) what += g.fixed ? ", tiếng đã chỉnh khớp" : `, tiếng lệch hình ${vSpanText(Math.abs(g.driftSec))}`;
+    const cls = g.level === "red" ? "is-danger" : g.level === "warn" ? "is-warn" : "muted";
+    return `<span class="vault-row-note ${cls}">${escapeHtml(`${title}: ${what}`)}</span>`;
+  });
+  if (list.length > 8) rows.push(`<span class="muted up-small">và ${list.length - 8} video khác</span>`);
+  const unfixed = list.some((g) => Math.abs(g.driftSec) > 2 && !g.fixed);
+  if (unfixed) rows.push(`<span class="muted up-small">Video lệch tiếng vào Kho trước khi có bản sửa này. Bản gốc trên máy (nếu còn) chuyển lại vào Kho sẽ được chỉnh khớp.</span>`);
+  return `<span class="vault-gap-list">${rows.join("")}</span>`;
+}
+
+/** The reasons previews failed, one line per video (the first few), under a finished previews job. */
+function vaultPreviewFailuresText(j) {
+  const list = j.type === "previews" && j.result && Array.isArray(j.result.failures) ? j.result.failures : [];
+  if (!list.length) return "";
+  const lines = list.slice(0, 4).map((x) => {
+    const item = findVaultItem(x.id);
+    return `${(item && item.title) || x.title || "Video"}: ${x.reason}`;
+  });
+  if (list.length > 4) lines.push(`và ${list.length - 4} video khác`);
+  return `<span class="muted up-small vault-fail-list">${lines.map((l) => escapeHtml(l)).join("<br>")}</span>`;
 }
 
 /** "Cách sửa" line under an error. */
@@ -4167,13 +4275,18 @@ function renderVaultDoneFold(finished) {
     if (j.status === "cancelled") actions += `<button type="button" class="btn small" data-vault="job-retry" data-id="${escapeAttr(j.id)}">${icon("retry", { size: 14 })}<span>Thử lại</span></button>`;
     if (j.status === "done" && j.type === "import" && j.result && j.result.itemId) actions += `<button type="button" class="btn small" data-vault="job-play" data-id="${escapeAttr(j.result.itemId)}">${icon("play", { size: 14 })}<span>Xem</span></button>`;
     if (j.status === "done" && j.type === "export" && j.result && j.result.path) actions += `<button type="button" class="btn small" data-vault="job-reveal" data-value="${escapeAttr(j.result.path)}">${icon("folder", { size: 14 })}<span>Mở thư mục</span></button>`;
+    // Previews that failed (twice): make just those again.
+    const failedIds = j.type === "previews" && j.result && Array.isArray(j.result.failures) ? j.result.failures.map((x) => x.id).filter((id) => findVaultItem(id)) : [];
+    if (j.status === "done" && failedIds.length) actions += `<button type="button" class="btn small" data-vault="previews-retry" data-id="${escapeAttr(j.id)}">${icon("retry", { size: 14 })}<span>Thử lại ${failedIds.length} video</span></button>`;
     return `
       <div class="vault-drow is-${j.status}" data-vault-job="${escapeAttr(j.id)}">
         <span class="vault-drow-icon" aria-hidden="true">${icon(j.status === "done" ? "check" : "x", { size: 14, stroke: 2.4 })}</span>
         <span class="vault-drow-text">
           <strong title="${escapeAttr(j.detail || j.name)}">${escapeHtml(j.name)}</strong>
           <span class="muted up-small">${escapeHtml(vaultJobDoneText(j))}</span>
-          ${j.warning ? `<span class="vault-row-note is-warn">${escapeHtml(j.warning.message)}</span>` : ""}
+          ${j.warning ? `<span class="vault-row-note ${j.warning.level === "note" ? "muted" : j.warning.level === "red" ? "is-danger" : "is-warn"}">${escapeHtml(j.warning.message)}</span>` : ""}
+          ${vaultGapItemsText(j)}
+          ${vaultPreviewFailuresText(j)}
         </span>
         <span class="vault-drow-actions">${actions}<button type="button" class="vault-icon-btn" data-vault="job-remove" data-id="${escapeAttr(j.id)}" aria-label="Xoá khỏi danh sách" title="Xoá khỏi danh sách">${icon("x", { size: 15 })}</button></span>
       </div>`;
@@ -4231,12 +4344,60 @@ function renderVaultJobs() {
   if (!vs.jobs.length) {
     return `${runOpts}<div class="vault-empty"><strong>Chưa có việc nào</strong><span class="muted">Khi chuyển video vào Kho, lấy ra hoặc đổi thư mục, tiến trình hiện ở đây. Vẫn dùng app bình thường được trong lúc chạy.</span></div>`;
   }
+  const waiting = vs.jobs.filter((j) => j.status === "confirm");
   return `
     ${renderVaultRestoredBanner()}
+    ${waiting.length ? renderVaultConfirmCards(waiting) : ""}
     ${runOpts}
     ${runningAll.length ? renderVaultLanes(runningAll) : ""}
     ${queue.length ? renderVaultQueue(queue) : ""}
     ${finished.length ? renderVaultDoneFold(finished) : ""}`;
+}
+
+/** "18 phút" / "45 giây" / "1 giờ 5 phút" (missing parts of a video). */
+function vSpanText(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  if (s < 60) return `${Math.max(1, Math.round(s))} giây`;
+  const min = Math.round(s / 60);
+  return min < 60 ? `${min} phút` : `${Math.floor(min / 60)} giờ${min % 60 ? ` ${min % 60} phút` : ""}`;
+}
+
+/** What a gap report (media-gaps.js summary) means, in one sentence for the dialog / cards. */
+function vGapText(g) {
+  if (!g || g.pending) return "";
+  const where = g.holes > 1 ? `${g.holes} chỗ` : "1 chỗ";
+  let text = `Thiếu khoảng ${vSpanText(g.missingSec)} (${where}): ở đó hình đứng yên, tiếng im.`;
+  if (g.kind === "audio-squeezed" || g.kind === "video-squeezed") {
+    text += g.fixable ? ` Tiếng đang lệch hình ${vSpanText(Math.abs(g.driftSec))}; Kho sẽ chỉnh lại cho khớp.` : ` Tiếng lệch hình ${vSpanText(Math.abs(g.driftSec))}.`;
+  } else if (g.kind === "mismatch") {
+    text = `Thiếu khoảng ${vSpanText(g.missingSec)}, tiếng lệch hình ${vSpanText(Math.abs(g.driftSec))} và không tự chỉnh được.`;
+  }
+  return text;
+}
+
+/** "Cần xác nhận": imports that found over 5 minutes missing and were not confirmed when they were added. */
+function renderVaultConfirmCards(list) {
+  const cards = list.map((j) => {
+    const g = j.confirm || j.gaps || {};
+    return `
+    <div class="vault-errcard vault-confirmcard is-${escapeAttr(g.level || "red")}" data-vault-job="${escapeAttr(j.id)}" role="group" aria-label="Cần xác nhận: ${escapeAttr(j.name)}">
+      <span class="vault-err-icon" aria-hidden="true">${icon("warn", { size: 18 })}</span>
+      <span class="vault-err-text">
+        <strong title="${escapeAttr(j.detail || j.name)}">${escapeHtml(j.name)}</strong>
+        <span>${escapeHtml(vGapText(g) || "Video thiếu nhiều đoạn.")}</span>
+        <span class="muted up-small">Video gốc đã bị thiếu khi tải về. Vẫn chuyển thì Kho giữ đúng như vậy; huỷ thì video gốc vẫn còn nguyên.</span>
+      </span>
+      <span class="vault-err-actions">
+        <button type="button" class="btn small primary" data-vault="job-confirm" data-id="${escapeAttr(j.id)}">Vẫn chuyển</button>
+        <button type="button" class="btn small ghost danger-text" data-vault="job-cancel" data-id="${escapeAttr(j.id)}">Huỷ</button>
+      </span>
+    </div>`;
+  }).join("");
+  return `
+    <section class="vault-qsec" aria-label="Cần xác nhận">
+      <h2 class="vault-qhead">Cần xác nhận <span class="muted">${list.length}</span></h2>
+      <div class="vault-queue">${cards}</div>
+    </section>`;
 }
 
 /** "Đã nhớ hàng đợi từ lần trước": the queue kept at the last quit came back (bảng L). */
@@ -4246,6 +4407,7 @@ function renderVaultRestoredBanner() {
   const at = r.at ? new Date(r.at) : null;
   const when = at ? `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}${new Date().toDateString() === at.toDateString() ? "" : ` ngày ${at.getDate()}/${at.getMonth() + 1}`}` : "";
   const parts = [`App tắt${when ? ` lúc ${when}` : ""} khi còn ${r.count} việc. Hàng đợi chạy tiếp đúng thứ tự cũ.`];
+  if (r.continued && r.continued.length) parts.push(`${r.continued.join(", ")} đang nén dở nên sẽ nén tiếp từ chỗ đã dừng, không phải làm lại từ đầu.`);
   if (r.restarted && r.restarted.length) parts.push(`${r.restarted.join(", ")} đang chạy dở nên được làm lại từ đầu: phần làm dở đã dọn, bản gốc vẫn nguyên.`);
   if (r.waited) parts.push("Lúc mở app Kho đang khoá nên hàng đợi đã chờ tới khi bạn mở khoá.");
   const paused = vaultQueuePaused();
@@ -5433,6 +5595,11 @@ function renderVaultAheadDetail(owner) {
 
 /** A waiting video already analysed ahead: what it found. */
 function vaultAheadNote(j) {
+  // "Nén tiếp": kept from before the app was closed (vault-jobs job.resume)
+  if (j.resume) {
+    const pct = j.resume.at > 0 && j.resume.of > 0 ? Math.min(99, Math.floor((j.resume.at / j.resume.of) * 100)) : 0;
+    return pct > 0 ? `nén tiếp từ khoảng ${pct} % video` : "đã phân tích lần trước, không phải phân tích lại";
+  }
   const a = j.ahead;
   if (!a) return "";
   if (a.status === "running" || a.status === "paused") return "đang phân tích trước";
@@ -5935,6 +6102,12 @@ function renderVaultPreviewSetting(prefs, open) {
   const clips = Math.max(3, Math.min(10, Math.round(sec / 3)));
   const missing = open ? vaultPreviewMissing(sec) : [];
   const running = vs.jobs.some((j) => j.type === "previews" && V_ACTIVE.has(j.status));
+  const scanning = vs.jobs.some((j) => j.type === "previews" && j.options && j.options.scan && V_ACTIVE.has(j.status));
+  const rescan = open ? `
+        <div class="vault-prev-batch">
+          <span class="setting-hint">Quét lại Kho: tìm video bị thiếu đoạn hoặc tiếng lệch hình (chỉ đọc phần mục lục của từng video, nhanh)${on ? ", tạo lại video xem trước còn thiếu hoặc bị lỗi" : ""}. Kết quả hiện trong Tiến trình.</span>
+          <button type="button" class="btn small" data-vault="vault-rescan" ${scanning ? "disabled" : ""}>${scanning ? "Đang quét…" : "Quét lại Kho"}</button>
+        </div>` : "";
   const other = missing.filter((i) => i.previewSec).length;
   return `
     <div class="setting-stack is-divided vault-prev">
@@ -5954,6 +6127,7 @@ function renderVaultPreviewSetting(prefs, open) {
             <span class="setting-hint">${missing.length} video chưa có video xem trước${other ? ` (${other} video có bản dài khác)` : ""} · ước tính ${missing.length * 4 < 60 ? "dưới 1 phút" : `khoảng ${vDuration(missing.length * 4)}`}, chạy trong Tiến trình</span>
             <button type="button" class="btn small" data-vault="make-previews" ${running ? "disabled" : ""}>${running ? "Đang tạo…" : `Tạo cho ${missing.length} video`}</button>
           </div>` : ""}` : ""}
+      ${rescan}
     </div>`;
 }
 
@@ -6388,8 +6562,12 @@ function renderVaultImportDialog(m) {
       subs,
       f.embeddedSubtitles ? `<span class="vault-tag">phụ đề trong file</span>` : "",
       f.duplicateOf ? `<span class="vault-tag is-warn" title="${escapeAttr(f.duplicateOf)}">Đã có trong Kho</span>` : "",
+      f.error ? "" : vImpGapTag(f.gaps),
       f.error ? `<span class="vault-tag is-danger">${escapeHtml(f.error.message)}</span>` : ""
     ].join("");
+    const gapNote = !f.error && f.gaps && (f.gaps.level === "warn" || f.gaps.level === "red")
+      ? `<span class="vault-row-note ${f.gaps.level === "red" ? "is-danger" : "is-warn"}">${escapeHtml(vGapText(f.gaps))}</span>`
+      : "";
     return `
       <label class="vault-import-row ${f.error ? "is-error" : ""} ${checked ? "" : "is-off"}" ${f.error ? "" : `data-vault-imp-row="${i}"`}>
         <input type="checkbox" data-vault-include="${i}" ${checked ? "checked" : ""} ${f.error ? "disabled" : ""} aria-label="${escapeAttr(f.name)}">
@@ -6397,6 +6575,7 @@ function renderVaultImportDialog(m) {
           <strong title="${escapeAttr(f.path)}">${escapeHtml(f.name)}</strong>
           <span class="muted up-small">${escapeHtml(info)}</span>
           ${tags || subAdd ? `<span class="vault-imp-tags">${tags}${subAdd}</span>` : ""}
+          ${gapNote}
         </span>
         ${rDrive ? `<select class="input vault-imp-drv is-row ${diff ? "is-diff" : "is-quiet"}" data-vault-rowdrive="${i}" aria-label="Ổ lưu ${escapeAttr(f.name)}">${vImpDriveOptions(m, rDrive)}</select>` : ""}
       </label>`;
@@ -6494,13 +6673,29 @@ function renderVaultImportDialog(m) {
     <div class="vault-import-foot">
       ${drives ? renderVaultImportOver(m, est, overs) : short ? `<div class="up-warn is-over" role="alert">${icon("warn", { size: 16 })}<span>Ổ chứa Kho có thể không đủ chỗ (ViSUBLY luôn chừa ${vBytes(p.reserveBytes)} dự phòng và tự dừng khi ổ sắp đầy).</span></div>` : ""}
       ${m.error ? `<div class="inline-error">${escapeHtml(m.error)}</div>` : ""}
-      <div class="up-dialog-actions">
+      ${m.gapAsk ? renderVaultImportGapAsk(m) : `<div class="up-dialog-actions">
         <span class="muted up-small vault-imp-note">${drives && est.seconds && chosen ? `Xong khoảng ${vClockAt(est.seconds)} (${est.seconds < 60 ? "dưới 1 phút" : vDuration(est.seconds)})${est.byDrive.size > 1 ? ` · ${est.byDrive.size} ổ chép song song` : ""}. ` : ""}${p.encrypted ? `${icon("lock", { size: 13 })} Video được mã hoá trong Kho.` : "Kho chưa bật khoá: video được chép nguyên."} Chạy nền trong Tiến trình, vẫn dùng app bình thường.</span>
         <button type="button" class="btn ghost" data-vault="modal-close">Huỷ</button>
         <button type="button" class="btn primary" data-vault="import-submit" ${!chosen || m.busy || formatBlocked || overs.length ? "disabled" : ""}>${m.busy ? "Đang bắt đầu…" : overs.length ? "Không đủ chỗ trên ổ" : `Chuyển ${chosen} video vào Kho`}</button>
-      </div>
+      </div>`}
     </div>
   `, { cls: "vault-import" });
+}
+
+/** Asked once more before submitting when a chosen video misses over 5 minutes ("Vẫn chuyển" is the default). */
+function renderVaultImportGapAsk(m) {
+  const list = m.gapAsk.map((i) => m.prep.files[i]).filter(Boolean);
+  const names = list.slice(0, 4).map((f) => `<li><strong>${escapeHtml(f.name)}</strong>: ${escapeHtml(vGapText(f.gaps))}</li>`).join("");
+  return `
+      <div class="vault-imp-gapask" role="alertdialog" aria-labelledby="vaultGapAskTitle">
+        <div class="vault-imp-gapask-head">${icon("warn", { size: 18 })}<strong id="vaultGapAskTitle">${list.length} video thiếu hơn 5 phút</strong></div>
+        <ul class="vault-imp-gapask-list">${names}${list.length > 4 ? `<li class="muted">và ${list.length - 4} video khác</li>` : ""}</ul>
+        <span class="muted up-small">Các đoạn này đã thiếu từ lúc tải về. Vẫn chuyển thì Kho giữ video như vậy (hình đứng yên, tiếng im ở chỗ thiếu; tiếng lệch sẽ được chỉnh khớp nếu được).</span>
+        <div class="up-dialog-actions">
+          <button type="button" class="btn ghost" data-vault="import-gap-back">Xem lại</button>
+          <button type="button" class="btn primary" data-vault="import-gap-go">${m.busy ? "Đang bắt đầu…" : "Vẫn chuyển"}</button>
+        </div>
+      </div>`;
 }
 
 /** "Lưu vào": one card per drive getting videos (count, need, free after), bảng K. */
@@ -7279,6 +7474,7 @@ function vaultDownloadStatus(item) {
     case "waiting-unlock": return { text: "Chờ mở khoá Kho riêng", cls: "is-warn", pending: true };
     case "paused": return { text: "Kho riêng đang tạm dừng", cls: "is-warn", pending: true };
     case "moving-out": return { text: "Đang lưu về thư mục tải…", cls: "is-warn", pending: true };
+    case "confirm": return { text: "Thiếu nhiều · chờ bạn xác nhận trong Kho riêng", cls: "is-danger", pending: true };
     case "failed": return { text: "Xong · chưa vào Kho riêng", cls: "is-danger", pending: false, error: v.error || "" };
     default: return { text: "Chờ chuyển vào Kho riêng", cls: "is-warn", pending: true };
   }

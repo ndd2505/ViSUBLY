@@ -1414,6 +1414,11 @@ img {
   white-space: normal;
 }
 
+/* Missing parts, 2 to 5 minutes (missingSegmentsLine) */
+.row-meta.is-gap-warn {
+  color: var(--warn);
+}
+
 .dl-actions {
   flex: 0 0 auto;
   display: flex;
@@ -4114,6 +4119,9 @@ body.is-dropping .drop-overlay {
 .up-nav-badge.is-running { background: var(--warn); color: #14111a; font-family: var(--font-mono); }
 .dialog.up-close { gap: 14px; }
 .up-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+/* "Lần sau tự chạy ẩn" in the close dialog (Chạy ẩn dưới khay) */
+.up-close-remember { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; cursor: pointer; }
+.up-close-remember input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .dialog.up-compare { max-width: 1180px; }
 .up-compare-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .up-compare-wait { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 16px 0; }
@@ -4581,6 +4589,14 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .vault-errcard { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border: 1px solid var(--danger); border-radius: 12px; background: var(--danger-soft); }
 .vault-err-icon { flex: none; display: inline-flex; color: var(--danger); margin-top: 1px; }
 .vault-err-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; font-size: 13.5px; }
+/* "Cần xác nhận" (video missing over 5 minutes): red; yellow when a smaller gap is shown the same way. */
+.vault-confirmcard.is-warn { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.vault-confirmcard.is-warn .vault-err-icon { color: var(--warn); }
+.vault-confirmcard .vault-err-actions { align-self: center; }
+.vault-fail-list { white-space: normal !important; overflow-wrap: anywhere; }
+.vault-gap-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.vault-gap-list .vault-row-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-drow-text .vault-gap-list .muted { white-space: normal; }
 .vault-drow { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; }
 .vault-drow:hover { background: var(--hover); }
 .vault-drow-icon { flex: none; width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--hover); color: var(--muted); }
@@ -4626,6 +4642,12 @@ body.is-dropping:has(.vault-screen) .drop-overlay-card > span { display: none; }
 .vault-tag { padding: 1px 7px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 .vault-tag.is-warn { background: var(--warn); color: #14111a; font-weight: 600; }
 .vault-tag.is-danger { background: rgba(255, 99, 99, 0.14); color: var(--danger); }
+/* "Chuyển vào Kho": asked once more when a chosen video misses over 5 minutes (media-gaps.js). */
+.vault-imp-gapask { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--danger); border-radius: 12px; background: var(--danger-soft); }
+.vault-imp-gapask-head { display: flex; align-items: center; gap: 8px; color: var(--danger); }
+.vault-imp-gapask-head strong { color: var(--text); }
+.vault-imp-gapask-list { margin: 0; padding-left: 20px; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
+.vault-imp-gapask-list li { overflow-wrap: anywhere; }
 /* Subtitles going in with a video (transfer dialog): one chip each with ×, "+ Phụ đề", "Phụ đề chưa gắn". */
 .vault-imp-sub { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding-right: 2px; color: var(--text); }
 .vault-imp-sub svg { flex: none; color: var(--muted); }
@@ -5536,3 +5558,21 @@ body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
 
 /* Remote iPhone: HTTPS row (status + "Thử lại" + switch) */
 .setting-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+/* "Tải video từ MEGA" (mega.js): the videos of a mega.nz file or folder link, ticked to download */
+.dialog.mega-dialog { max-width: 640px; }
+.mega-thumb { display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
+.mega-state { display: flex; align-items: center; gap: 10px; padding: 18px 4px; color: var(--muted); font-size: 13px; }
+.mega-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+.mega-all { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; }
+.mega-all input, .mega-row input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; }
+.mega-list { display: flex; flex-direction: column; gap: 4px; max-height: min(42vh, 380px); overflow: auto; padding-right: 2px; }
+.mega-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); cursor: pointer; }
+.mega-row:hover { background: var(--hover); }
+.mega-row.is-on { border-color: var(--select-border); }
+.mega-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.mega-row-text strong, .mega-row-text .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mega-row-text strong { font-size: 13px; font-weight: 600; }
+.mega-row-text .muted { font-size: 11.5px; }
+.mega-row-size { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.mega-hint { margin: 0; font-size: 12px; line-height: 1.45; }

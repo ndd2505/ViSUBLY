@@ -67,7 +67,16 @@ function normalizeRecordPage(p) {
   };
 }
 
-function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, onRecord, logger = console } = {}) {
+// MEGA (/v1/mega): the tab's own link, key included (the part after #); the app lists and downloads the files.
+function normalizeMegaPayload(p) {
+  const url = p && typeof p.url === 'string' ? p.url : '';
+  if (!isHttpUrl(url)) throw new Error('URL không hợp lệ');
+  const host = new URL(url).hostname.toLowerCase();
+  if (!/^(www\.)?mega\.(nz|co\.nz|io)$/.test(host)) throw new Error('Không phải link MEGA');
+  return { url };
+}
+
+function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, onRecord, onMega, logger = console } = {}) {
   let server = null;
   let actualPort = null;
   let tokens = []; // [{hash, clientName, createdAt}]
@@ -163,7 +172,7 @@ function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, onReco
     const token = req.headers['x-visubly-token'];
 
     if (req.method === 'GET' && url.pathname === '/v1/ping') {
-      return send(res, 200, { ok: true, app: 'visubly', version: 1, paired: isPaired(token), record: Boolean(onRecord) }, cors);
+      return send(res, 200, { ok: true, app: 'visubly', version: 1, paired: isPaired(token), record: Boolean(onRecord), mega: Boolean(onMega) }, cors);
     }
 
     if (req.method === 'POST' && url.pathname === '/v1/pair') {
@@ -226,6 +235,20 @@ function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, onReco
     }
 
     if (req.method === 'POST' && url.pathname === '/v1/record/page' && onRecord) return handleRecordPage(req, res, token, cors);
+
+    if (req.method === 'POST' && url.pathname === '/v1/mega' && typeof onMega === 'function') {
+      if (!isPaired(token)) return send(res, 401, { ok: false, error: 'Chưa ghép nối' }, cors);
+      let payload;
+      try { payload = normalizeMegaPayload(await readBody(req)); } catch (e) { return send(res, 400, { ok: false, error: e.message }, cors); }
+      try {
+        const r = await onMega(payload);
+        return send(res, 202, { ok: true, message: (r && r.message) || 'Đã mở trong ViSUBLY' }, cors);
+      } catch (e) {
+        const status = e && e.status >= 400 && e.status < 500 ? e.status : 500;
+        if (status === 500) logger.error && logger.error('[capture-bridge] onMega failed:', e && e.message);
+        return send(res, status, { ok: false, error: status === 500 ? 'ViSUBLY không mở được link này' : e.message }, cors);
+      }
+    }
 
     return send(res, 404, { ok: false, error: 'not found' }, cors);
   }

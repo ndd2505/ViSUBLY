@@ -278,6 +278,39 @@ def download_all(
             book.close()
 
 
+def bad_segment(data: bytes, expect_ts: bool) -> str | None:
+    """Visubly: why a downloaded media segment holds no video, or None when it looks fine. Some CDNs
+    answer 200 with something else for a share of the segments (13/12: about 10 % of three PNG-wrapped
+    downloads had no MPEG-TS after the picture); joined in, each became a hole and the sound slid out
+    of step with the picture. expect_ts: the playlist is plain MPEG-TS (no key, no init map), so every
+    segment must start with TS packets (sync byte 0x47 every 188 bytes); otherwise (fMP4, AES-128)
+    only an error page or an empty answer is recognised."""
+    if len(data) < 188:
+        return "empty"
+    head = data[:64].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"<?xml", b"{")):
+        return "error page"
+    if expect_ts:
+        packets = min(20, len(data) // 188)
+        if packets < 2 or any(data[i * 188] != 0x47 for i in range(packets)):
+            return "no MPEG-TS"
+    return None
+
+
+def forget_pieces(ledger: Path, jobs: list[tuple[str, Path, str | None]]) -> None:
+    """Visubly: takes pieces off the ledger and deletes their files, so the next download_all (or
+    Thử lại) fetches them again (a segment that came back without video)."""
+    keys = {f"{path.name}|{rng or ''}" for _, path, rng in jobs}
+    try:
+        lines = ledger.read_text(encoding="utf-8").split()
+    except OSError:
+        lines = []
+    ledger.write_text("".join(f"{line}\n" for line in lines if line not in keys), encoding="utf-8")
+    for _, path, _ in jobs:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
 # ---------- HLS: local playlist ----------
 
 URI_ATTR = re.compile(r'URI="([^"]*)"')

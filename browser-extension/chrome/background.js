@@ -1,4 +1,4 @@
-import { probe, pair, sendCapture, setToken, probeStream, recordPage } from './app-client.js';
+import { probe, pair, sendCapture, setToken, probeStream, recordPage, sendMega } from './app-client.js';
 import {
   MIN_MP4_BYTES, NOISE_EXT, classifyUrl, classifyContentType, upsertStream, markPlaybackStart,
   buildGroups, needsProbe, pickBestGroup, describeGroups, splitGroups, mainVideoFrame, streamKey,
@@ -517,6 +517,23 @@ async function diagnose(tabId) {
   return { ok: true, reasons, unknown: g.unknown, report };
 }
 
+// ---------- MEGA ----------
+// MEGA plays its videos from encrypted pieces (blob), so there is no link to sniff: the tab's own address, with the
+// key after #, is what the app needs ("folder" | "file", or "" when the tab is not a MEGA link with its key).
+function megaLinkOf(url) {
+  const u = String(url || '');
+  if (/^https:\/\/(www\.)?mega\.(nz|io)\/(file|folder|embed)\/[0-9A-Za-z_-]{8}#[0-9A-Za-z_-]{22,}/.test(u)) return /\/folder\//.test(u) ? 'folder' : 'file';
+  if (/^https:\/\/(www\.)?mega\.(nz|co\.nz)\/#F?![0-9A-Za-z_-]{8}![0-9A-Za-z_-]{22,}/.test(u)) return u.includes('#F!') ? 'folder' : 'file';
+  return '';
+}
+
+async function megaFor(tabId) {
+  let tab = null;
+  try { tab = await chrome.tabs.get(tabId); } catch { /* ignore */ }
+  if (!tab || !megaLinkOf(tab.url)) return { ok: false, error: 'Tab này không phải link MEGA có khoá giải mã' };
+  return sendMega({ url: tab.url, pageTitle: tab.title || '' });
+}
+
 // ---------- messaging ----------
 async function getState(tabId) {
   const tabs = await load();
@@ -547,10 +564,11 @@ async function getState(tabId) {
   // No link to offer: ViSUBLY can open the page itself and record its player (pages that hide their video, or
   // players fed by other means). Never on YouTube or DRM pages.
   const host = originOf((tab && tab.url) || '').replace(/^https?:\/\//, '');
-  const offer = !groups.length && canRecordHost(host) && /^https?:/i.test((tab && tab.url) || '') && !(d && d.drm) &&
+  const mega = megaLinkOf(tab && tab.url);
+  const offer = !mega && !groups.length && canRecordHost(host) && /^https?:/i.test((tab && tab.url) || '') && !(d && d.drm) &&
     (hiddenSignals(d) || Boolean(d && d.mse && d.video && d.video.srcKind === 'blob'));
   const record = { offer, why: hiddenSignals(d) ? 'hidden' : 'player' };
-  return { ...view, running: st.running, paired: st.paired, note, drm: d ? d.drm : '', sniff: await sniffEnabled(), record };
+  return { ...view, running: st.running, paired: st.paired, note, drm: d ? d.drm : '', sniff: await sniffEnabled(), record, mega };
 }
 
 /** "Tải bằng ViSUBLY" for a page without a downloadable link: the app opens the page itself. */
@@ -691,6 +709,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true };
       case 'recordPage':
         return recordPageFor(msg.tabId != null ? msg.tabId : senderTab);
+      case 'sendMega':
+        return megaFor(msg.tabId != null ? msg.tabId : senderTab);
       case 'diag':
         return diagnose(msg.tabId);
       case 'setSniff':

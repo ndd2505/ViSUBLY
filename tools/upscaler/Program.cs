@@ -2,6 +2,7 @@
 //   probe                 adapters + whether NVIDIA / Intel driver super resolution is accepted AND changes pixels
 //   bench [--seconds 1.5] super resolution speed (854x480 -> 1920x1080 frames per second) per working vendor
 //   run --input ... --output ... --ffmpeg ... --mode ffmpeg|nvidia|intel ...   one upscale job (see Pipeline.cs)
+//   keep-awake [--parent <pid>]   the PC does not go to sleep while it runs (KeepAwake.cs)
 // Every message is one JSON object per line on stdout. While "run" works, stdin takes: pause, resume, cancel.
 using System.Diagnostics;
 using System.Globalization;
@@ -25,6 +26,7 @@ public static class App
         "probe" => Probe(),
         "bench" => Bench(opts.Double("seconds", 1.5)),
         "run" => new Pipeline(opts).Run(),
+        "keep-awake" => KeepAwake.Run(opts.Int("parent", 0)),
         "version" => Version(),
         _ => Usage()
       };
@@ -38,7 +40,7 @@ public static class App
 
   static int Usage()
   {
-    Console.Error.WriteLine("usage: visubly-upscaler probe | bench [--seconds 1.5] | run --input <file> --output <file> --ffmpeg <exe> --mode ffmpeg|nvidia|intel ...");
+    Console.Error.WriteLine("usage: visubly-upscaler probe | bench [--seconds 1.5] | run --input <file> --output <file> --ffmpeg <exe> --mode ffmpeg|nvidia|intel ... | keep-awake [--parent <pid>]");
     return 1;
   }
 

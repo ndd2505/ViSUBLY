@@ -122,7 +122,8 @@ if (upscaleApi) {
     if (el) el.textContent = upCompareProgressText(p);
   });
   upscaleApi.onCloseRequest((info) => {
-    up.closeRequest = info || {};
+    // X pressed again while it is open: the new numbers, the tick kept.
+    up.closeRequest = { ...(info || {}), remember: Boolean(up.closeRequest && up.closeRequest.remember) };
     render();
     // Enter = Chạy ẩn (autofocus does nothing in HTML put in by render()).
     document.querySelector('.up-close [data-up="close-hide"]')?.focus({ preventScroll: true });
@@ -301,7 +302,7 @@ async function handleUpscaleAction(action, el) {
       render();
       return upscaleApi.confirmClose("quit");
     case "close-hide": {
-      const remember = Boolean(document.querySelector("[data-up-close-remember]")?.checked);
+      const remember = Boolean(up.closeRequest && up.closeRequest.remember);
       up.closeRequest = null;
       render();
       return upscaleApi.confirmClose("hide", { remember });
@@ -329,6 +330,12 @@ document.addEventListener("click", (event) => {
   const el = event.target.closest("[data-up]");
   if (!el || el.disabled) return;
   handleUpscaleAction(el.dataset.up, el).catch((error) => showToast(error.message || String(error)));
+});
+
+// "Lần sau tự chạy ẩn…" lives in the state: an update of the close dialog (its percent) redraws it without losing it.
+document.addEventListener("change", (event) => {
+  if (!event.target.matches("[data-up-close-remember]") || !up.closeRequest) return;
+  up.closeRequest.remember = event.target.checked;
 });
 
 document.addEventListener("input", (event) => {
@@ -739,7 +746,7 @@ function renderUpscaleCloseDialog() {
         <span class="up-tag is-warn">${tag}</span>
         <h2 class="h2" id="upCloseTitle">Đóng cửa sổ ViSUBLY?</h2>
         <p class="muted" id="upCloseText">${text}</p>
-        <label class="up-close-remember"><input type="checkbox" data-up-close-remember> <span>Lần sau tự chạy ẩn khi đang có việc, không hỏi</span></label>
+        <label class="up-close-remember"><input type="checkbox" data-up-close-remember ${up.closeRequest && up.closeRequest.remember ? "checked" : ""}> <span>Lần sau tự chạy ẩn khi đang có việc, không hỏi</span></label>
         <div class="up-dialog-actions">
           <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Dừng và thoát</button>
           <button type="button" class="btn" data-up="close-stay">Ở lại</button>
@@ -767,7 +774,7 @@ function renderVaultMoveCloseDialog(mv) {
           <li>Video đang chép dở được dọn ở lần mở sau, rồi app hỏi có chuyển tiếp không</li>
         </ul>
         <p class="muted up-small">Tắt máy hay mất điện lúc này cũng giống như thoát: không mất video nào. Chạy ẩn thì cửa sổ đóng còn việc chuyển vẫn chạy tiếp.</p>
-        <label class="up-close-remember"><input type="checkbox" data-up-close-remember> <span>Lần sau tự chạy ẩn khi đang có việc, không hỏi</span></label>
+        <label class="up-close-remember"><input type="checkbox" data-up-close-remember ${up.closeRequest && up.closeRequest.remember ? "checked" : ""}> <span>Lần sau tự chạy ẩn khi đang có việc, không hỏi</span></label>
         <div class="up-dialog-actions">
           <button type="button" class="btn danger-text up-over-btn" data-up="close-quit">Thoát và dừng chuyển</button>
           <button type="button" class="btn" data-up="close-stay">Ở lại</button>

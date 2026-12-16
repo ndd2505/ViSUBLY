@@ -18,14 +18,17 @@ function etaText(sec) {
 }
 
 /**
- * status: { vault: { count, percent, etaSec, paused } | null, downloads: { active, queued, percent } | null,
+ * status: { vault: { count, percent, etaSec, paused, locked } | null, downloads: { active, queued, percent } | null,
  *           upscale: { percent, etaSec } | null }
  * -> the lines the menu shows (one per kind of work), never a video name (the screen may be shared).
  */
 function statusLines(status = {}) {
   const lines = [];
   const v = status.vault;
-  if (v && v.count > 0) {
+  if (v && v.count > 0 && v.locked) {
+    // Windows slept: the Kho locked and waits for the PIN (nothing moves, no percent to show).
+    lines.push(`Kho riêng: ${v.count} việc chờ nhập PIN`);
+  } else if (v && v.count > 0) {
     lines.push(["Kho riêng:", `${v.count} việc`, v.paused ? "đang tạm dừng" : `${Math.floor(v.percent || 0)} %`, v.paused ? "" : etaText(v.etaSec)].filter(Boolean).join(" "));
   }
   const d = status.downloads;

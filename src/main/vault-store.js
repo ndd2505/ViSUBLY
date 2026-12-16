@@ -704,6 +704,9 @@ class Vault {
       previewSec: (meta.preview && meta.preview.sec) || 0,
       previewAt: (meta.preview && meta.preview.at) || 0,
       subtitles: (meta.subtitles || []).map((s, index) => ({ index, name: s.name, ext: s.ext })),
+      // "Có phụ đề sẵn" (thẻ Sub): set by hand (subtitles burnt into the picture), or at import for subtitle tracks
+      // inside the file that could not be kept as separate files. Subtitle files show the tag on their own.
+      subMark: Boolean(meta.subMark),
       resume: meta.resume || null,
       watched: Boolean(meta.watched),
       quick: meta.quick || "",
@@ -902,7 +905,7 @@ class Vault {
     return clean;
   }
 
-  /** Title / resume position / watched / group. */
+  /** Title / resume position / watched / group / subMark (thẻ Sub set by hand). */
   async updateMeta(id, patch = {}) {
     const meta = await this.readMeta(id);
     const next = { ...meta };
@@ -912,6 +915,10 @@ class Vault {
       next.resume = { position: Math.max(0, Number(patch.resume.position)), updatedAt: new Date().toISOString() };
     }
     if (typeof patch.watched === "boolean") next.watched = patch.watched;
+    if (typeof patch.subMark === "boolean") {
+      if (patch.subMark) next.subMark = true;
+      else delete next.subMark;
+    }
     if (typeof patch.group === "string") next.group = patch.group.trim().slice(0, 200);
     // What "Quét lại Kho" found about holes in the video (media-gaps.js): numbers only.
     if (patch.gaps === null) delete next.gaps;
@@ -972,6 +979,9 @@ class Vault {
     } catch {
       return;
     }
+    // What could not be put back stays in .tmp for the next open: never deleted with the rest (QA-03, 16/12: a
+    // failed rename used to be followed by deleting the only copy).
+    const keep = new Set();
     for (const entry of entries) {
       const match = /^([0-9a-f]{32})\.old$/.exec(entry.name);
       if (!match || !entry.isDirectory()) continue;
@@ -980,21 +990,41 @@ class Vault {
       if (await exists(target)) continue;
       const fresh = path.join(tmp, `${id}.new`);
       const freshDone = (await exists(path.join(fresh, "meta.json"))) || (await exists(path.join(fresh, "meta.vsm")));
-      await renameRetry(freshDone ? fresh : path.join(tmp, entry.name), target).catch(() => {});
+      try {
+        await renameRetry(freshDone ? fresh : path.join(tmp, entry.name), target);
+      } catch {
+        keep.add(entry.name);
+        keep.add(`${id}.new`);
+      }
     }
-    // An import that renamed the original in and stopped before its commit: the original goes back where it was.
+    // An import that renamed the original in and stopped before its commit: the original goes back where it was
+    // (next to it under another name when that place is taken now).
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
+      let journal = null;
       try {
-        const journal = JSON.parse(await fsp.readFile(path.join(tmp, entry.name, ORIGIN_FILE), "utf8"));
-        const moved = path.join(tmp, entry.name, path.basename(String(journal.file || "")));
-        if (journal.from && path.isAbsolute(journal.from) && (await exists(moved)) && !(await exists(journal.from))) {
-          await fsp.mkdir(path.dirname(journal.from), { recursive: true });
-          await renameRetry(moved, journal.from);
-        }
-      } catch {}
+        journal = JSON.parse(await fsp.readFile(path.join(tmp, entry.name, ORIGIN_FILE), "utf8"));
+      } catch {
+        continue;
+      }
+      const moved = path.join(tmp, entry.name, path.basename(String((journal && journal.file) || "")));
+      if (!journal || !journal.from || !path.isAbsolute(journal.from) || !(await exists(moved))) continue;
+      try {
+        await fsp.mkdir(path.dirname(journal.from), { recursive: true });
+        let back = journal.from;
+        const ext = path.extname(back);
+        for (let n = 2; (await exists(back)) && n < 100; n += 1) back = `${journal.from.slice(0, journal.from.length - ext.length)} (${n})${ext}`;
+        if (await exists(back)) throw new Error("no free name");
+        await renameRetry(moved, back);
+      } catch {
+        keep.add(entry.name);
+      }
     }
-    await rmRetry(tmp).catch(() => {});
+    if (!keep.size) {
+      await rmRetry(tmp).catch(() => {});
+      return;
+    }
+    for (const entry of entries) if (!keep.has(entry.name)) await rmRetry(path.join(tmp, entry.name)).catch(() => {});
   }
 }
 

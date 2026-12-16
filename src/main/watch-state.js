@@ -13,6 +13,7 @@
 const fs = require("fs");
 const path = require("path");
 const { EventEmitter } = require("events");
+const { readJsonFile, keepAside, writeJsonAtomic } = require("./safe-json");
 
 const MAX_ITEMS = 400;
 const MAX_HIDDEN = 5000;
@@ -28,29 +29,33 @@ function createWatchState({ file, log = () => {} }) {
   let items = {};
   let hidden = new Set(); // insertion order = oldest first
   let timer = null;
+  // Written only when something changed (QA-11, 16/12): the quit of a second instance, or a run that could not read
+  // the file, never writes an empty list over the positions of every device.
+  let dirty = false;
 
-  try {
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (data && data.v === 1 && data.items && typeof data.items === "object") items = data.items;
-    if (data && Array.isArray(data.hidden)) hidden = new Set(data.hidden.filter((id) => typeof id === "string"));
-  } catch {
-    items = {};
+  const read = readJsonFile(file);
+  const data = read.data;
+  if (data && data.v === 1 && data.items && typeof data.items === "object") items = data.items;
+  if (data && Array.isArray(data.hidden)) hidden = new Set(data.hidden.filter((id) => typeof id === "string"));
+  if (read.error) {
+    const kept = read.busy ? "" : keepAside(file);
+    log("warn", `"Xem tiếp" file unreadable (${read.error.code || read.error.message})${kept ? `; kept as ${path.basename(kept)}` : ""}.`);
   }
 
   function flush() {
     clearTimeout(timer);
     timer = null;
+    if (!dirty) return;
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ v: 1, items, hidden: [...hidden] }), "utf8");
-      fs.renameSync(tmp, file);
+      writeJsonAtomic(file, { v: 1, items, hidden: [...hidden] });
+      dirty = false;
     } catch (error) {
       log("warn", `Watch state not saved: ${error.message}`);
     }
   }
 
   function scheduleSave() {
+    dirty = true;
     if (!timer) timer = setTimeout(flush, SAVE_DELAY_MS);
   }
 
@@ -133,6 +138,7 @@ function createWatchState({ file, log = () => {} }) {
 
   function clear() {
     items = {};
+    dirty = true;
     flush();
     events.emit("changed", {});
   }
@@ -160,6 +166,7 @@ function createWatchState({ file, log = () => {} }) {
       added += 1;
     }
     if (added) {
+      dirty = true;
       flush();
       events.emit("changed", {});
     }

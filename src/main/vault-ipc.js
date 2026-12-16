@@ -113,6 +113,7 @@ function sanitizeVaultSettings(input, base) {
   next.vaultQuality = QUALITIES.includes(input.vaultQuality) ? input.vaultQuality : base.vaultQuality;
   next.vaultAutoLockMin = AUTO_LOCK_CHOICES.includes(Number(input.vaultAutoLockMin)) ? Number(input.vaultAutoLockMin) : base.vaultAutoLockMin;
   next.vaultLockOnScreenLock = typeof input.vaultLockOnScreenLock === "boolean" ? input.vaultLockOnScreenLock : base.vaultLockOnScreenLock;
+  next.vaultSleepKeepsWork = typeof input.vaultSleepKeepsWork === "boolean" ? input.vaultSleepKeepsWork : base.vaultSleepKeepsWork !== false;
   next.vaultDeleteOriginal = typeof input.vaultDeleteOriginal === "boolean" ? input.vaultDeleteOriginal : base.vaultDeleteOriginal;
   next.vaultRemote = typeof input.vaultRemote === "boolean" ? input.vaultRemote : base.vaultRemote;
   next.vaultRemoteUnlock = typeof input.vaultRemoteUnlock === "boolean" ? input.vaultRemoteUnlock : base.vaultRemoteUnlock;
@@ -203,6 +204,8 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultQuality: "visual",
   vaultAutoLockMin: 15,
   vaultLockOnScreenLock: true,
+  // "Máy ngủ vẫn chạy tiếp": a sleep with Kho work locks only the screens (like Win+L); the keys stay for the work.
+  vaultSleepKeepsWork: true,
   vaultDeleteOriginal: false,
   vaultRemote: true,
   // The iPhone Remote may take the PIN (HTTPS only; wrong tries count with the PC's).
@@ -631,7 +634,7 @@ function setupVault(ctx) {
       stats: null,
       free: dir ? await freeFor(dir) : null,
       knownDirs: (s.vaultKnownDirs || []).map((d) => ({ dir: d, exists: store.isVaultFolderSync(d) })),
-      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same", diskHealth: s.vaultDiskHealth !== false },
+      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, sleepKeepsWork: s.vaultSleepKeepsWork !== false, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same", diskHealth: s.vaultDiskHealth !== false },
       healthSnooze: sanitizeSnooze(s.vaultHealthSnooze, {}),
       lastCheck: readCheckSummary(),
       healthNextAt: healthNextAt || 0,
@@ -762,7 +765,7 @@ function setupVault(ctx) {
     }
     await ctx.saveSettings({ vaultDir: dir, vaultKnownDirs: known.slice(0, MAX_KNOWN_DIRS), vaultMembers: [] });
     await openCurrent({ carryKeyFrom });
-    jobs.onUnlocked();
+    jobs.onUnlocked(unsealResumeKeys);
     await broadcast();
   }
 
@@ -894,15 +897,24 @@ function setupVault(ctx) {
     return v;
   }
 
+  // "Máy ngủ vẫn chạy tiếp" (16/12, on by default): Windows sleeping with Kho work only locks the screens, like Win+L.
+  // The keys stay in memory for that work, which goes on after the wake without the PIN; they go once it is done
+  // (finishHeldLockIfDone). Off: a sleep wipes the keys and the work waits for the PIN ("Nén tiếp" keeps its part).
+  const sleepKeepsWork = () => settings().vaultSleepKeepsWork !== false;
+
   function doLock(reason) {
     if (!vault || !vault.hasLock) return;
     if (vault.isLocked) {
-      // Screens already locked with the keys kept for jobs: going to sleep wipes them now (the jobs restart after the PIN).
-      if (keyHeld && reason === "suspend") {
+      // Screens already locked with the keys kept for jobs: going to sleep keeps them ("Máy ngủ vẫn chạy tiếp"), or
+      // wipes them now when that is off (the encodes go on from their part after the PIN).
+      if (keyHeld && reason === "suspend" && sleepKeepsWork()) {
+        log("info", "the PC sleeps: the vault stays screen-locked, its work goes on after the wake");
+      } else if (keyHeld && reason === "suspend") {
         keyHeld = false;
         graceDownloads = new Set();
         clearInterval(heldTimer);
         heldTimer = null;
+        sealResumeKeysBeforeLock();
         vault.lock();
         jobs.onLocked();
         broadcast();
@@ -910,8 +922,9 @@ function setupVault(ctx) {
       return;
     }
     const pendingDl = pendingVaultDownloads();
-    // Sleep/hibernate stops the work anyway: then the keys go at once, as before.
-    const hold = reason !== "suspend" && (jobs.hasKeyWork() || (!jobs.paused && pendingDl.length > 0));
+    // Sleep keeps the keys for the work only with "Máy ngủ vẫn chạy tiếp"; without it they go at once, as before.
+    const hold = (reason !== "suspend" || sleepKeepsWork()) && (jobs.hasKeyWork() || (!jobs.paused && pendingDl.length > 0));
+    if (hold && reason === "suspend") log("info", "the PC sleeps: the vault locks its screens, its work goes on after the wake");
     if (hold) {
       graceDownloads = new Set(pendingDl);
       keyHeld = true;
@@ -919,6 +932,7 @@ function setupVault(ctx) {
     } else {
       keyHeld = false;
       graceDownloads = new Set();
+      sealResumeKeysBeforeLock();
       vault.lock();
     }
     rotateMediaKey();
@@ -935,17 +949,70 @@ function setupVault(ctx) {
     }
   }
 
+  // Windows slept with work in the Kho's queue: the Kho locked for good (the keys cannot stay in memory over a
+  // sleep). After the wake, when nobody is at the window (hidden in the tray, 15/12), a notification says the work
+  // waits for the PIN; the encodes go on from where they were (sealResumeKeysBeforeLock).
+  let sleptWithWork = false;
+
+  function tellLockedAfterSleep() {
+    if (!sleptWithWork) return;
+    sleptWithWork = false;
+    if (!vault || !vault.hasLock || vault.hasKey) return;
+    const waiting = jobs.jobs.filter((j) => j.status === "waiting-unlock" || j.status === "queued").length + pendingVaultDownloads().length;
+    if (!waiting) return;
+    log("info", `the vault locked while the PC slept: ${waiting} task(s) wait for the PIN`);
+    const w = ctx.getMainWindow && ctx.getMainWindow();
+    if (w && !w.isDestroyed() && w.isVisible() && w.isFocused()) return; // the lock screen is in front of them
+    if (!Notification || !Notification.isSupported()) return;
+    try {
+      const n = new Notification({
+        title: "Kho riêng đã khoá khi máy ngủ",
+        body: `Mở ViSUBLY và nhập PIN để chạy tiếp ${waiting} việc. Phần đã nén được giữ lại, không phải làm lại từ đầu.`,
+        icon: ctx.notificationIcon
+      });
+      if (ctx.focusWindow) n.on("click", () => ctx.focusWindow());
+      n.show();
+    } catch {}
+  }
+
+  const aadResumeKeys = (keyId) => `visubly-vault:${keyId}:resume-keys`;
+
+  /**
+   * "Nén tiếp" across a full lock (Windows sleeps): the keys of the half-written encodes are sealed with the Kho's
+   * meta key just before it is wiped, and opened again by unsealResumeKeys after the PIN (vault-jobs.js).
+   */
+  function sealResumeKeysBeforeLock() {
+    if (!vault || !vault.metaKey) return;
+    const key = Buffer.from(vault.metaKey); // a copy: the lock wipes the original right after
+    const aad = aadResumeKeys(vault.keyId);
+    try {
+      jobs.sealResumeKeys((buf) => vc.seal(key, buf, aad));
+    } catch (error) {
+      log("warn", `could not keep the half-written encodes over the lock: ${error.message}`);
+    } finally {
+      vc.wipe(key);
+    }
+  }
+
+  function unsealResumeKeys(sealed) {
+    if (!vault || !vault.metaKey) throw new Error("locked");
+    return vc.unseal(vault.metaKey, sealed, aadResumeKeys(vault.keyId));
+  }
+
   /** The work that kept the keys after a screens-only lock is over (or gone): wipe them now. */
   function finishHeldLockIfDone() {
     if (!keyHeld) { clearInterval(heldTimer); heldTimer = null; return; }
     if (!vault || !vault.isLocked) { keyHeld = false; clearInterval(heldTimer); heldTimer = null; return; }
     const stillComing = pendingVaultDownloads().some((id) => graceDownloads.has(id));
     if (jobs.hasGraceWork() || stillComing) return;
+    log("info", "the work that ran behind the lock is done: the vault's keys leave memory");
     keyHeld = false;
     graceDownloads = new Set();
     clearInterval(heldTimer);
     heldTimer = null;
+    sealResumeKeysBeforeLock();
     vault.lock();
+    jobs.onLocked(); // the keys are gone now: waiting half-written encodes keep only their sealed keys
     broadcast();
   }
 
@@ -975,7 +1042,7 @@ function setupVault(ctx) {
     heldTimer = null;
     rotateMediaKey();
     session.unlocked();
-    jobs.onUnlocked();
+    jobs.onUnlocked(unsealResumeKeys);
     statsCache = null;
     loadKnownLists();
     maybeRestoreQueue().catch((error) => log("warn", `vault queue restore failed: ${error.message}`));
@@ -1469,6 +1536,9 @@ function setupVault(ctx) {
       try { powerSaveBlocker.stop(blockerId); } catch {}
       blockerId = null;
     }
+    // The blocker above does not stop idle sleep on every PC: the app-wide SYSTEM keep-awake (keep-awake.js) does.
+    // Only for work that can move: a paused queue or jobs waiting for the PIN do not keep the PC up all night.
+    if (ctx.keepAwake) ctx.keepAwake.hold("vault", keepAwake && !jobs.paused && jobs.jobs.some((j) => j.status === "running" || j.status === "queued"));
     const w = ctx.getMainWindow();
     if (!w || w.isDestroyed() || (ctx.otherProgressActive && ctx.otherProgressActive())) return;
     try {
@@ -1709,6 +1779,27 @@ function setupVault(ctx) {
   // <userData>/vault-queue.json: { v, keyId, savedAt, jobs } or, for a Kho with a lock, { v, keyId, savedAt, sealed }
   // (titles, folder names and paths stay unreadable without the PIN; the queue then waits for the unlock).
   const queueFile = path.join(ctx.userDataDir || ".", "vault-queue.json");
+  // Another Kho opened while vault-queue.json held the queue of the one before (its drive was away, "Chọn thư mục
+  // khác"): that queue is moved to vault-queue-<keyId>.json and read back when its Kho opens again; before 16/12 it
+  // was deleted, and with it that Kho's half-done encodes (QA-06).
+  const asideQueueFile = (keyId) => path.join(ctx.userDataDir || ".", `vault-queue-${String(keyId || "").replace(/[^0-9A-Za-z_-]/g, "").slice(0, 80)}.json`);
+  let queueFileChecked = ""; // keyId for which vault-queue.json was found to be its own (or free)
+
+  function setOtherQueueAside() {
+    if (queueFileChecked === vault.keyId) return;
+    let kept = null;
+    try { kept = JSON.parse(fs.readFileSync(queueFile, "utf8")); } catch {}
+    if (kept && kept.keyId && kept.keyId !== vault.keyId) {
+      try {
+        fs.renameSync(queueFile, asideQueueFile(kept.keyId));
+        log("info", "kept queue of another Kho set aside until it opens again");
+      } catch (error) {
+        log("warn", `could not set the other Kho's queue aside: ${error.message}`);
+        return; // never written over: tried again at the next save
+      }
+    }
+    queueFileChecked = vault.keyId;
+  }
   let queueSig = "";
   let queueTimer = null;
   let restoredFor = ""; // keyId whose kept queue was looked at
@@ -1761,10 +1852,13 @@ function setupVault(ctx) {
     if (restoredFor !== (vault && vault.keyId)) return; // the kept queue of this Kho was not read back yet
     const body = queueBody();
     if (!body) return;
+    setOtherQueueAside();
+    if (queueFileChecked !== vault.keyId) return;
     try {
       if (body.empty) {
         queueSig = "";
         fs.rmSync(queueFile, { force: true });
+        fs.rmSync(asideQueueFile(vault.keyId), { force: true });
         return;
       }
       if (body.same) return;
@@ -1781,6 +1875,8 @@ function setupVault(ctx) {
       fs.writeFileSync(tmp, JSON.stringify(data));
       fs.renameSync(tmp, queueFile);
       queueSig = sig;
+      // Read back from its set-aside file (QA-06): the main file holds it from now on.
+      if (!trim) fs.rmSync(asideQueueFile(vault.keyId), { force: true });
     } catch (error) {
       log("warn", `could not keep the vault queue: ${error.message}`);
     }
@@ -1830,6 +1926,13 @@ function setupVault(ctx) {
     try {
       data = JSON.parse(fs.readFileSync(queueFile, "utf8"));
     } catch {}
+    if (!data || data.keyId !== vault.keyId) {
+      // This Kho's queue may have been set aside while another Kho was open.
+      try {
+        const aside = JSON.parse(fs.readFileSync(asideQueueFile(vault.keyId), "utf8"));
+        if (aside && aside.keyId === vault.keyId) data = aside;
+      } catch {}
+    }
     if (!data || data.keyId !== vault.keyId) {
       restoredFor = vault.keyId;
       await cleanResumeFiles();
@@ -2084,6 +2187,8 @@ function setupVault(ctx) {
 
   handle("vault:getState", async () => ({ state: await publicState() }));
   handle("vault:reload", async () => {
+    // Reopening clears .tmp, where running jobs keep their work (QA-08): not while the open Kho has jobs.
+    if (vault && status === "ready" && jobs.isActive()) throw vaultError("busy", "Hãy chờ các việc trong Tiến trình xong.");
     if (vault) await vault.release();
     vault = null;
     await openCurrent();
@@ -2188,7 +2293,7 @@ function setupVault(ctx) {
     vault = null;
     await ctx.saveSettings({ vaultDir: entry.dir, vaultMembers: others });
     await openCurrent({ carryKeyFrom: v });
-    jobs.onUnlocked();
+    jobs.onUnlocked(unsealResumeKeys);
     await broadcast();
     return {};
   });
@@ -2207,6 +2312,7 @@ function setupVault(ctx) {
     if (QUALITIES.includes(prefs.quality)) partial.vaultQuality = prefs.quality;
     if (AUTO_LOCK_CHOICES.includes(Number(prefs.autoLockMin))) partial.vaultAutoLockMin = Number(prefs.autoLockMin);
     if (typeof prefs.lockOnScreenLock === "boolean") partial.vaultLockOnScreenLock = prefs.lockOnScreenLock;
+    if (typeof prefs.sleepKeepsWork === "boolean") partial.vaultSleepKeepsWork = prefs.sleepKeepsWork;
     if (typeof prefs.deleteOriginal === "boolean") partial.vaultDeleteOriginal = prefs.deleteOriginal;
     if (typeof prefs.remote === "boolean") partial.vaultRemote = prefs.remote;
     if (typeof prefs.remoteUnlock === "boolean") partial.vaultRemoteUnlock = prefs.remoteUnlock;
@@ -2463,9 +2569,12 @@ function setupVault(ctx) {
     const found = await detectEncodersCached({ force: Boolean(force) });
     return { hevc: found.hevc, av1: found.av1 };
   });
-  handle("vault:import", async ({ files = [], deleteOriginal = false, format = "keep", quality }) => {
+  handle("vault:import", async ({ files = [], deleteOriginal = false, purgeOriginal, format = "keep", quality }) => {
     const v = requireOpen();
     session.touch();
+    // purgeOriginal: the dialog's "Xoá hẳn, không qua Thùng rác", for this transfer only; its default is the app-wide
+    // "Xoá hẳn file, không qua Thùng rác" (settings.skipRecycleBin), which the box does not change.
+    const purge = typeof purgeOriginal === "boolean" ? purgeOriginal : settings().skipRecycleBin === true;
     await ctx.saveSettings({ vaultDeleteOriginal: Boolean(deleteOriginal) });
     const clean = files
       .filter((f) => f && typeof f.path === "string" && path.isAbsolute(f.path) && !v.contains(f.path))
@@ -2482,11 +2591,13 @@ function setupVault(ctx) {
         memberId: v.isVaultSet && typeof f.memberId === "string" && v.entries.some((e) => e.id === f.memberId) ? f.memberId : "",
         memberNote: typeof f.memberNote === "string" ? f.memberNote : "",
         // The dialog showed that over 5 minutes are missing and "Vẫn chuyển" was chosen.
-        gapsConfirmed: f.gapsConfirmed === true
+        gapsConfirmed: f.gapsConfirmed === true,
+        // Thẻ Sub turned on by hand in the dialog (subtitles already in the picture).
+        subMark: f.subMark === true
       }));
     const q = QUALITIES.includes(quality) ? quality : settings().vaultQuality || "visual";
     if (FORMATS.includes(format)) await ctx.saveSettings({ vaultFormat: format, vaultQuality: q });
-    return { jobIds: jobs.enqueueImport(clean, { deleteOriginal, format, quality: q }) };
+    return { jobIds: jobs.enqueueImport(clean, { deleteOriginal, purge, format, quality: q }) };
   });
   handle("vault:selectExportDir", async () => {
     const w = ctx.getMainWindow();
@@ -2533,6 +2644,18 @@ function setupVault(ctx) {
     const item = await requireOpen().updateMeta(id, { title });
     remote.sync();
     return { item };
+  });
+  // Thẻ Sub set by hand ("Video có phụ đề sẵn"): one video (its Phụ đề dialog) or the selection.
+  handle("vault:setSubMark", async ({ ids = [], on = false }) => {
+    const v = requireOpen();
+    session.touch();
+    const done = [];
+    for (const id of [...new Set(Array.isArray(ids) ? ids : [])].filter((x) => store.ITEM_ID_RE.test(String(x)))) {
+      await v.updateMeta(id, { subMark: Boolean(on) });
+      done.push(id);
+    }
+    remote.sync();
+    return { ids: done, on: Boolean(on) };
   });
   // Cover picture: the renderer turns a video frame / picked image / clipboard image into a JPEG (canvas).
   handle("vault:setCover", async ({ id, jpeg }) => {
@@ -2735,7 +2858,16 @@ function setupVault(ctx) {
       protocol.handle(SCHEME, (request) => handleProtocol(request));
       try {
         // After a screens-only lock the session is already locked: the kept keys still go when the PC sleeps.
-        powerMonitor.on("suspend", () => { if (keyHeld) doLock("suspend"); else session.onSuspend(); });
+        powerMonitor.on("suspend", () => {
+          const before = Boolean(vault && vault.hasKey);
+          if (keyHeld) doLock("suspend");
+          else session.onSuspend();
+          if (before && vault && vault.hasLock && !vault.hasKey) sleptWithWork = jobs.isActive() || pendingVaultDownloads().length > 0;
+        });
+        powerMonitor.on("resume", () => {
+          jobs.onWake(); // an encoder that fails just after the wake continues from its part (vault-jobs.js)
+          setTimeout(tellLockedAfterSleep, 4000);
+        });
         powerMonitor.on("lock-screen", () => session.onScreenLock());
       } catch (error) {
         log("warn", `power events unavailable: ${error.message}`);
@@ -2759,8 +2891,12 @@ function setupVault(ctx) {
         moved: mv.doneCount || 0,
         total: mv.count || 0
       } : null;
-      return { kind: "vault", name: "Chuyển video vào Kho riêng", count: summary.active, percent: Math.floor(summary.percent || 0), etaSec: summary.etaSec, move };
+      // locked: the Kho is shut with its keys gone (Windows slept): nothing moves until the PIN (tray, 15/12).
+      const locked = Boolean(vault && vault.hasLock && !vault.hasKey);
+      return { kind: "vault", name: "Chuyển video vào Kho riêng", count: summary.active, percent: Math.floor(summary.percent || 0), etaSec: summary.etaSec, move, locked };
     },
+    /** Windows ends the session (main.js saveForSessionEnd): the kept queue is written now, nothing is stopped. */
+    saveNow: () => saveQueueNow(),
     stopForQuit: () => {
       saveQueueNow();
       quitting = true;

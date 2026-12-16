@@ -8,6 +8,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { readJsonFile, keepAside } = require("./safe-json");
 
 class DeviceStore {
   /**
@@ -23,6 +24,12 @@ class DeviceStore {
     this.state = null;
   }
 
+  /** The device key cannot be used right now: nothing is replaced, the PIN works again on a later try. */
+  _busy(detail) {
+    if (this.o.log) this.o.log("warn", `Vault device key not loaded: ${detail}`);
+    return Object.assign(new Error("Chưa đọc được khoá của máy này cho Kho riêng. Hãy thử lại sau ít giây (nếu vẫn lỗi, khởi động lại ViSUBLY)."), { code: "device-busy" });
+  }
+
   _protectAvailable() {
     try {
       return Boolean(this.o.canProtect && this.o.canProtect() && this.o.protect && this.o.unprotect);
@@ -31,12 +38,9 @@ class DeviceStore {
     }
   }
 
+  /** -> { data } | { missing } | { error, busy } (safe-json: a held file is read again before giving up). */
   _read() {
-    try {
-      return JSON.parse(fs.readFileSync(this.o.file, "utf8"));
-    } catch {
-      return null;
-    }
+    return readJsonFile(this.o.file, this.o.readOptions || {});
   }
 
   _write() {
@@ -49,11 +53,22 @@ class DeviceStore {
     fs.renameSync(temp, this.o.file);
   }
 
-  /** Loads (or creates) the identity. A secret that can no longer be decrypted becomes a new identity. */
+  /**
+   * Loads (or creates) the identity. Never writes over one it could not read (QA-02, 16/12: one held or unreadable
+   * read used to replace it, and the PIN stopped opening the Kho for good):
+   * - held (EBUSY…) after the retries, or protected while Windows protection is not available yet -> throws
+   *   "device-busy" (try again later), the file stays as it is;
+   * - damaged, or a secret that cannot be decrypted any more (new Windows profile) -> the file is kept as
+   *   vault-device.unreadable-<time>.json (restoring Windows' key later can still open it), then a new identity.
+   */
   load() {
     if (this.state) return this.state;
-    const raw = this._read();
+    const read = this._read();
+    if (read.error && read.busy) throw this._busy(`could not read ${path.basename(this.o.file)}: ${read.error.code || read.error.message}`);
+    const raw = read.data && typeof read.data === "object" ? read.data : null;
+    let why = read.error ? `unreadable file (${read.error.message})` : raw && !(raw.id && raw.secret) ? "incomplete file" : "";
     if (raw && raw.id && raw.secret) {
+      if (raw.protected && !this._protectAvailable()) throw this._busy("Windows protection (DPAPI) is not available yet");
       try {
         const stored = Buffer.from(raw.secret, "base64");
         const secret = raw.protected ? this.o.unprotect(stored) : stored;
@@ -66,9 +81,15 @@ class DeviceStore {
           }
           return this.state;
         }
+        why = "secret of the wrong length";
       } catch (error) {
-        if (this.o.log) this.o.log("warn", `Vault device key unreadable (new Windows profile?): ${error.message}. A new device identity is created; the recovery code opens existing vaults.`);
+        why = `secret cannot be decrypted (${error.message})`;
       }
+    }
+    if (why) {
+      const kept = keepAside(this.o.file);
+      if (this.o.log) this.o.log("warn", `Vault device key unusable: ${why}${kept ? `; kept as ${path.basename(kept)}` : ""}. A new device identity is created; the recovery code opens existing vaults.`);
+      if (!kept && fs.existsSync(this.o.file)) throw this._busy("the old device key could not be kept aside");
     }
     this.state = {
       id: crypto.randomUUID(),
@@ -88,12 +109,22 @@ class DeviceStore {
   }
 
   getAttempts(vaultId) {
-    const s = this.load();
+    let s;
+    try {
+      s = this.load();
+    } catch {
+      return { count: 0, until: 0 }; // device key held for a moment: the screen still shows; the PIN check says why
+    }
     return { count: 0, until: 0, ...(s.attempts[vaultId] || {}) };
   }
 
   setAttempts(vaultId, record) {
-    const s = this.load();
+    let s;
+    try {
+      s = this.load();
+    } catch {
+      return;
+    }
     if (!record || (!record.count && !record.until)) delete s.attempts[vaultId];
     else s.attempts[vaultId] = { count: record.count || 0, until: record.until || 0 };
     try {

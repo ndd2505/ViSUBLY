@@ -4,6 +4,7 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { readJsonFile, keepAside, writeJsonAtomic } = require('./safe-json');
 
 const MAX_BODY = 64 * 1024;
 const PAIR_TTL_MS = 5 * 60 * 1000;
@@ -86,15 +87,18 @@ function createCaptureBridge({ port = 47653, dataDir, onCapture, onProbe, onReco
   const tokenFile = () => path.join(dataDir, 'capture-tokens.json');
 
   function loadTokens() {
-    try {
-      const j = JSON.parse(fs.readFileSync(tokenFile(), 'utf8'));
-      tokens = Array.isArray(j.tokens) ? j.tokens.filter((t) => t && typeof t.hash === 'string') : [];
-    } catch { tokens = []; }
+    // A held file is read again; one that cannot be read is kept aside before the next save (QA-12, 16/12).
+    const read = readJsonFile(tokenFile());
+    const j = read.data && typeof read.data === 'object' ? read.data : null;
+    tokens = j && Array.isArray(j.tokens) ? j.tokens.filter((t) => t && typeof t.hash === 'string') : [];
+    if (read.error) {
+      const kept = read.busy ? '' : keepAside(tokenFile());
+      if (logger.warn) logger.warn('[capture-bridge] pairing file unreadable' + (kept ? ' (kept as ' + path.basename(kept) + ')' : '') + ':', read.error.message);
+    }
   }
   function saveTokens() {
     try {
-      fs.mkdirSync(dataDir, { recursive: true });
-      fs.writeFileSync(tokenFile(), JSON.stringify({ tokens }, null, 2));
+      writeJsonAtomic(tokenFile(), { tokens }, { space: 2 }); // a crash never leaves half a file (QA-12)
     } catch (e) { logger.warn && logger.warn('[capture-bridge] cannot save tokens:', e.message); }
   }
   const isPaired = (tok) => {

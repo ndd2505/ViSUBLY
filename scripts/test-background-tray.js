@@ -44,6 +44,7 @@ ok("eta: minutes / hours / under a minute / none", etaText(30) === "còn dưới
   });
   ok("status lines: one per kind of work, floored percent", lines.join("|") === "Kho riêng: 2 việc 81 % còn ~25 phút|Tải xuống: 1 video · 42 % · 3 chờ|Nâng cấp video: 9 % còn ~2 giờ", lines);
   ok("status lines: paused Kho, downloads only waiting", statusLines({ vault: { count: 1, percent: 50, etaSec: 99, paused: true }, downloads: { active: 0, queued: 2 } }).join("|") === "Kho riêng: 1 việc đang tạm dừng|Tải xuống: 2 chờ", statusLines({ vault: { count: 1, percent: 50, etaSec: 99, paused: true }, downloads: { active: 0, queued: 2 } }));
+  ok("status lines: Kho locked by a sleep -> waits for the PIN, no percent", statusLines({ vault: { count: 3, percent: 40, etaSec: 99, paused: false, locked: true } }).join("|") === "Kho riêng: 3 việc chờ nhập PIN", statusLines({ vault: { count: 3, percent: 40, locked: true } }));
   ok("status lines: nothing running -> none", statusLines({}).length === 0 && statusLines({ vault: { count: 0 }, downloads: { active: 0, queued: 0 } }).length === 0);
   ok("tooltip: idle text", tooltipOf([]) === "ViSUBLY · chạy ẩn, không có việc nào");
   const long = tooltipOf(["x".repeat(200)]);

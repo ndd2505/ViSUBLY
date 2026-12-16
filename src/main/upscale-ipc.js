@@ -139,6 +139,7 @@ function setupUpscale(ctx) {
     }
     if (active && blockerId === null) blockerId = powerSaveBlocker.start("prevent-app-suspension");
     if (!active && blockerId !== null) { try { powerSaveBlocker.stop(blockerId); } catch {} blockerId = null; }
+    if (ctx.keepAwake) ctx.keepAwake.hold("upscale", active); // the PC really stays awake (keep-awake.js)
     if (active && !safetyStats) safetyStats = monitor.subscribe((s) => { lastStats = s; job.checkSafety(s); });
     if (!active && safetyStats) { safetyStats(); safetyStats = null; }
     if (state.status === "done" && Notification.isSupported() && (!w || !w.isFocused())) {

@@ -10,6 +10,7 @@ const { rankLanAddresses, lanAddresses } = require('./lan-address');
 const REMOTE_WEB_DIR = path.join(__dirname, 'remote-web');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
+const { readJsonFile, keepAside, writeJsonAtomic } = require('./safe-json');
 
 // Trusted phones keep a long-lived token (cookie + localStorage on the phone, sha256 on the PC),
 // so pairing happens once instead of every time the Remote server restarts.
@@ -274,11 +275,13 @@ class AirplayServer extends EventEmitter {
     loadDevices() {
         const file = this.devicesFile();
         if (!file) return;
-        try {
-            const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-            this.devices = Array.isArray(data.devices) ? data.devices.filter((d) => d && d.id && d.tokenHash) : [];
-        } catch {
-            this.devices = [];
+        // A held file is read again; one that cannot be read is kept aside before the next save (QA-12, 16/12).
+        const read = readJsonFile(file);
+        const data = read.data && typeof read.data === 'object' ? read.data : null;
+        this.devices = data && Array.isArray(data.devices) ? data.devices.filter((d) => d && d.id && d.tokenHash) : [];
+        if (read.error) {
+            const kept = read.busy ? '' : keepAside(file);
+            console.error('Remote devices file unreadable' + (kept ? ' (kept as ' + path.basename(kept) + ')' : ''), read.error.message);
         }
         this.pruneIdleDevices();
     }
@@ -305,8 +308,7 @@ class AirplayServer extends EventEmitter {
         const file = this.devicesFile();
         if (!file) return;
         try {
-            fs.mkdirSync(path.dirname(file), { recursive: true });
-            fs.writeFileSync(file, JSON.stringify({ devices: this.devices }, null, 2), 'utf8');
+            writeJsonAtomic(file, { devices: this.devices }, { space: 2 }); // a crash never leaves half a file (QA-12)
         } catch (error) {
             console.error('Could not save remote devices', error);
         }

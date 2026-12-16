@@ -71,6 +71,17 @@ function vCodec(item) {
   return { av1: "AV1", hevc: "HEVC", h264: "H.264", vp9: "VP9", mpeg4: "MPEG-4" }[c] || String(c).toUpperCase();
 }
 
+/** Thẻ Sub: subtitle files kept with the video, or "Có phụ đề sẵn" (set by hand, or tracks inside the file). */
+function vHasSub(item) {
+  return Boolean(item && ((item.subtitles && item.subtitles.length) || item.subMark));
+}
+
+function vSubTitle(item) {
+  const n = (item.subtitles || []).length;
+  if (n) return `${n} phụ đề${item.subMark ? " · có phụ đề sẵn trong video" : ""}`;
+  return "Có phụ đề sẵn trong video";
+}
+
 function vFold(text) {
   return String(text || "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D").toLowerCase();
 }
@@ -1544,6 +1555,10 @@ function renderVaultSubsDialog(m) {
       </div>
     </div>
     <p class="muted up-small">Phụ đề đầu danh sách tự bật khi mở video. ASS/SSA được đổi sang SRT: giữ lời, bỏ kiểu chữ${vs.st && vs.st.hasLock ? ". Phụ đề được mã hoá như video" : ""}.</p>
+    <div class="setting-row vault-subs-mark">
+      <div class="setting-text"><span class="setting-label">Video có phụ đề sẵn</span><span class="setting-hint">Phụ đề in sẵn trong hình, hoặc nằm trong file mà ViSUBLY không tách ra được: thẻ Sub hiện cạnh định dạng video và video có trong lọc “Có phụ đề”. Có file phụ đề ở trên thì thẻ tự hiện.</span></div>
+      ${vSwitch("subs-mark", Boolean(item && item.subMark), "Video có phụ đề sẵn", Boolean(m.busy))}
+    </div>
     ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
     <div class="up-dialog-actions">
       <button type="button" class="btn primary" data-vault="modal-close" ${dis}>Xong</button>
@@ -1602,6 +1617,30 @@ function findVaultItem(id) {
   return (vs.items || []).find((i) => i.id === id) || null;
 }
 
+/** Thẻ Sub by hand ("Video có phụ đề sẵn") for one video (its Phụ đề dialog) or the ticked ones. */
+async function setVaultSubMark(ids, on) {
+  const m = vs.modal;
+  if (m && m.type === "subs") {
+    m.busy = true;
+    m.error = "";
+    render();
+  }
+  const r = await vaultApi.setSubMark(ids, on);
+  if (m && m.type === "subs") m.busy = false;
+  if (!r || !r.ok) {
+    const text = vError(r, "Không lưu được thẻ Sub.");
+    if (m && m.type === "subs" && vs.modal === m) m.error = text;
+    else showToast(text);
+    return render();
+  }
+  for (const id of r.ids || []) {
+    const item = findVaultItem(id);
+    if (item) item.subMark = Boolean(r.on);
+  }
+  if (!(m && m.type === "subs")) showToast(r.on ? `Đã gắn thẻ Sub cho ${(r.ids || []).length} video.` : `Đã bỏ thẻ Sub khỏi ${(r.ids || []).length} video.`);
+  return render();
+}
+
 async function openVaultFolderPlan(promise) {
   const r = await promise;
   if (!r || r.canceled) return;
@@ -1617,7 +1656,8 @@ async function openVaultImport(paths, options = {}) {
   vs.modal = {
     type: "import", needsOpen: true, loading: true, busy: false, prep: null, exclude: [],
     into: typeof options.into === "string" ? options.into : undefined,
-    format: prefs.format || "keep", quality: prefs.quality || "visual", deleteOriginal: Boolean(prefs.deleteOriginal), error: ""
+    format: prefs.format || "keep", quality: prefs.quality || "visual", deleteOriginal: Boolean(prefs.deleteOriginal),
+    purge: Boolean(state.settings && state.settings.skipRecycleBin === true), error: ""
   };
   render();
   if (!vs.encoders) {
@@ -1810,7 +1850,7 @@ async function submitVaultImport() {
   const files = m.prep.files
     .map((f, i) => ({ f, i }))
     .filter(({ f, i }) => !f.error && !m.exclude.includes(i))
-    .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, fps: f.fps || 0, height: f.height || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path), ...vImpTarget(m, f) }));
+    .map(({ f, i }) => ({ path: f.path, size: f.size, duration: f.duration || 0, fps: f.fps || 0, height: f.height || 0, group: groupOf.has(i) ? groupOf.get(i) : f.group, title: f.title, subtitles: (f.subtitles || []).map((x) => x.path), ...(f.subMark ? { subMark: true } : {}), ...vImpTarget(m, f) }));
   if (!files.length) return;
   if (vImpDrives(m) && vImpOver(m, vaultImportEstimate(m)).length) return;
   // Over 5 minutes missing: asked once more here; the answer goes with the files, so the jobs do not ask again.
@@ -1828,7 +1868,7 @@ async function submitVaultImport() {
   }
   m.busy = true;
   render();
-  const r = await vaultApi.importFiles(files, { deleteOriginal: m.deleteOriginal, format: m.format, quality: m.quality });
+  const r = await vaultApi.importFiles(files, { deleteOriginal: m.deleteOriginal, purgeOriginal: Boolean(m.purge), format: m.format, quality: m.quality });
   m.busy = false;
   if (!r.ok) {
     m.error = vError(r, "Không bắt đầu được.");
@@ -2019,6 +2059,16 @@ async function handleVaultAction(action, el) {
       if (r.skipped) showToast(`Bỏ qua ${r.skipped} file không phải phụ đề hoặc lớn hơn 20 MB.`);
       return addVaultItemSubs(m.id, (r.files || []).map((f) => f.path));
     }
+    case "subs-mark": {
+      const item = m && m.type === "subs" ? findVaultItem(m.id) : null;
+      if (!item || m.busy) return undefined;
+      return setVaultSubMark([item.id], !item.subMark);
+    }
+    case "sel-submark": {
+      const ids = vs.selected.slice();
+      if (!ids.length) return undefined;
+      return setVaultSubMark(ids, !ids.map(findVaultItem).filter(Boolean).every((i) => i.subMark));
+    }
     case "subs-first": {
       const item = m && m.type === "subs" ? findVaultItem(m.id) : null;
       const k = Number(value);
@@ -2123,6 +2173,11 @@ async function handleVaultAction(action, el) {
       return render();
     case "import-sub-add":
       return pickVaultImportSubs(Number(value));
+    case "import-submark": {
+      const f = m && m.type === "import" && m.prep ? m.prep.files[Number(value)] : null;
+      if (f) f.subMark = !f.subMark;
+      return render();
+    }
     case "import-sub-remove": {
       const [i, k] = value.split(":").map(Number);
       const f = m && m.type === "import" && m.prep ? m.prep.files[i] : null;
@@ -2538,6 +2593,8 @@ async function handleVaultAction(action, el) {
       return vaultApi.updatePrefs({ autoLockMin: Number(value) });
     case "pref-screenlock":
       return vaultApi.updatePrefs({ lockOnScreenLock: !(vs.st && vs.st.prefs && vs.st.prefs.lockOnScreenLock) });
+    case "pref-sleepwork":
+      return vaultApi.updatePrefs({ sleepKeepsWork: !(vs.st && vs.st.prefs && vs.st.prefs.sleepKeepsWork !== false) });
     case "pref-remote":
       return vaultApi.updatePrefs({ remote: !(vs.st && vs.st.prefs && vs.st.prefs.remote !== false) });
     case "pref-remote-unlock":
@@ -2562,6 +2619,8 @@ async function handleVaultAction(action, el) {
       return vaultApi.updatePrefs({ diskHealth: !(vs.st && vs.st.prefs && vs.st.prefs.diskHealth !== false) });
     case "pref-embed-cover":
       return vaultApi.updatePrefs({ embedCover: !(vs.st && vs.st.prefs && vs.st.prefs.embedCover !== false) });
+    case "pref-purge-original":
+      return updateSettings({ skipRecycleBin: !(state.settings && state.settings.skipRecycleBin === true) });
     default:
       return undefined;
   }
@@ -2870,6 +2929,12 @@ function vaultDragOverTarget(event) {
 }
 
 if (vaultApi) {
+  // A row of the transfer dialog is a <label>: a click on a tag in it (the automatic “SUB”, “phụ đề trong file”, a
+  // subtitle chip) looked like a control but unticked the video (QA-07, 16/12). Only the box and the text tick it.
+  document.addEventListener("click", (event) => {
+    const t = event.target instanceof Element ? event.target : null;
+    if (t && t.closest(".vault-import-row .vault-subtag.is-auto, .vault-import-row .vault-tag") && !t.closest("button, a, input, select")) event.preventDefault();
+  }, true);
   document.addEventListener("click", (event) => {
     const el = event.target.closest("[data-vault]");
     if (vs.menu && !event.target.closest(".vault-menu-wrap")) {
@@ -3571,6 +3636,11 @@ function renderVaultSelectionBar() {
       <div class="vault-toolbar vault-selbar" role="toolbar" aria-label="Thao tác với ${sel} video đã chọn" data-steady="vault-selbar">
         <span class="vault-selected">Đã chọn ${sel}${vMoveOk() ? (() => { const its = vs.selected.map(findVaultItem).filter(Boolean); const at = vLetters(its.map((i) => i.memberId)); return ` video · ${vBytes(its.reduce((a, i) => a + (i.size || 0), 0))}${at ? ` · ổ ${at}` : ""}`; })() : ""}</span>
         <button type="button" class="btn small" data-vault="move-selected">${icon("folderMove", { size: 15 })}<span>Chuyển thư mục</span></button>
+        ${(() => {
+          const all = vs.selected.map(findVaultItem).filter(Boolean);
+          const marked = all.length > 0 && all.every((i) => i.subMark);
+          return `<button type="button" class="btn small" data-vault="sel-submark" title="${marked ? "Bỏ thẻ Sub (phụ đề có sẵn) khỏi các video đã chọn" : "Đánh dấu các video đã chọn là có phụ đề sẵn (in trong hình)"}">${icon("captions", { size: 15 })}<span>${marked ? "Bỏ thẻ Sub" : "Gắn thẻ Sub"}</span></button>`;
+        })()}
         ${vMoveOk() ? `<button type="button" class="btn small primary" data-vault="mvd-selected">${icon("drive", { size: 15 })}<span>Chuyển sang ổ khác</span></button>` : ""}
         <button type="button" class="btn small" data-vault="export-selected">${icon("out", { size: 15 })}<span>Lấy ra</span></button>
         <button type="button" class="btn small danger-text" data-vault="delete-selected">${icon("trash", { size: 15 })}<span>Xoá</span></button>
@@ -3642,7 +3712,7 @@ function vaultVisibleItems() {
     if (q && !vFold(`${i.title} ${i.originalName || ""} ${i.group || ""}`).includes(q)) return false;
     if (f === "resume") return vIsResume(i);
     if (f === "hevc" || f === "av1") return !i.broken && vCodec(i) === (f === "hevc" ? "HEVC" : "AV1");
-    if (f === "sub") return Boolean(i.subtitles && i.subtitles.length);
+    if (f === "sub") return vHasSub(i);
     return true;
   });
 }
@@ -3857,7 +3927,7 @@ function renderVaultCard(item, { showGroup = false } = {}) {
         </div>
       </article>`;
   }
-  const meta = [showGroup ? item.group : "", vBytes(item.size), vRes(item), item.subtitles && item.subtitles.length ? "có phụ đề" : ""].filter(Boolean).join(" · ");
+  const meta = [showGroup ? item.group : "", vBytes(item.size), vRes(item)].filter(Boolean).join(" · ");
   const progress = vProgress(item);
   const saved = item.source && item.source.size > item.size ? Math.round((1 - item.size / item.source.size) * 100) : 0;
   return `
@@ -3867,6 +3937,7 @@ function renderVaultCard(item, { showGroup = false } = {}) {
         <span class="vault-badges">
           ${renderVaultMoveBadge(item)}
           ${vCodec(item) ? `<span class="vault-badge ${item.format !== "keep" ? "is-accent" : ""}">${escapeHtml(vCodec(item))}</span>` : ""}
+          ${vHasSub(item) ? `<span class="vault-badge is-sub" title="${escapeAttr(vSubTitle(item))}">SUB</span>` : ""}
           ${item.encrypted ? `<span class="vault-badge" title="Đã mã hoá">${icon("lock", { size: 12, stroke: 2.4 })}</span>` : ""}
           ${playing ? `<span class="vault-badge is-now">Vừa xem</span>` : ""}
           ${vIsNew(item) ? `<span class="vault-badge is-new">Mới</span>` : ""}
@@ -6217,6 +6288,10 @@ function renderVaultSettingsBody() {
             ${["visual", "compact"].map((k) => vSeg("pref-quality", k, V_QUALITY[k].name, (prefs.quality || "visual") === k)).join("")}
           </div>
         </div>
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Xoá hẳn file, không qua Thùng rác</span><span class="setting-hint">Dùng chung với Tải xuống. Ở Kho: bản gốc khi chọn “Xoá bản gốc” lúc chuyển vào (đổi được cho từng lần ngay trong hộp đó). Ổ trống ngay và Thùng rác không giữ lại bản chưa mã hoá. Bản gốc chỉ bị xoá sau khi bản trong Kho đã được kiểm tra đầy đủ, và không lấy lại được.</span></div>
+          ${vSwitch("pref-purge-original", state.settings ? state.settings.skipRecycleBin === true : false, "Xoá hẳn file, không qua Thùng rác")}
+        </div>
         ${renderVaultPreviewSetting(prefs, ready && !locked)}
         <div class="setting-row">
           <div class="setting-text"><span class="setting-label">Gắn ảnh bìa vào file khi lấy ra khỏi Kho</span><span class="setting-hint">Ảnh bìa của video nằm luôn trong file MP4, nên Explorer, iPhone, TV đều thấy. Chỉ chép lại, không nén lại; file MKV và định dạng khác giữ nguyên.</span></div>
@@ -6238,7 +6313,7 @@ function renderVaultSettingsBody() {
           <div class="vault-lock-buttons">${lockButtons}</div>
         </div>
         <div class="setting-stack">
-          <div class="setting-text"><span class="setting-label" id="vaultAutoLockLabel">Tự khoá khi không dùng</span><span class="setting-hint">Không khoá giữa lúc đang xem video hoặc đang chuyển video.</span></div>
+          <div class="setting-text"><span class="setting-label" id="vaultAutoLockLabel">Tự khoá khi không dùng</span><span class="setting-hint">Không khoá giữa lúc đang xem video. Việc đang chạy (chuyển, nén video) vẫn chạy tiếp khi Kho khoá.</span></div>
           <div class="segmented is-fit vault-seg-4" role="group" aria-labelledby="vaultAutoLockLabel">
             ${V_AUTOLOCK.map(([v, label]) => vSeg("pref-autolock", String(v), label, Number(prefs.autoLockMin) === v, !(ready && s.hasLock))).join("")}
           </div>
@@ -6246,6 +6321,10 @@ function renderVaultSettingsBody() {
         <div class="setting-row">
           <div class="setting-text"><span class="setting-label">Khoá khi khoá màn hình Windows</span><span class="setting-hint">Cả khi máy ngủ (Sleep).</span></div>
           ${vSwitch("pref-screenlock", prefs.lockOnScreenLock !== false, "Khoá khi khoá màn hình Windows", !(ready && s.hasLock))}
+        </div>
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Máy ngủ vẫn chạy tiếp việc của Kho</span><span class="setting-hint">Kho vẫn khoá, mở app phải nhập PIN; việc đang nén chạy tiếp khi máy thức, không cần PIN. Tắt: việc chờ bạn nhập PIN.</span></div>
+          ${vSwitch("pref-sleepwork", prefs.sleepKeepsWork !== false, "Máy ngủ vẫn chạy tiếp việc của Kho", !(ready && s.hasLock))}
         </div>
         ${renderVaultSafety()}
         ${renderVaultKnownList(true)}
@@ -6573,7 +6652,7 @@ function renderVaultImportDialog(m) {
         <input type="checkbox" data-vault-include="${i}" ${checked ? "checked" : ""} ${f.error ? "disabled" : ""} aria-label="${escapeAttr(f.name)}">
         <span class="vault-import-text">
           <strong title="${escapeAttr(f.path)}">${escapeHtml(f.name)}</strong>
-          <span class="muted up-small">${escapeHtml(info)}</span>
+          <span class="vault-imp-info"><span class="muted up-small">${escapeHtml(info)}</span>${f.error ? "" : vImpSubTag(f, i)}</span>
           ${tags || subAdd ? `<span class="vault-imp-tags">${tags}${subAdd}</span>` : ""}
           ${gapNote}
         </span>
@@ -6656,8 +6735,12 @@ function renderVaultImportDialog(m) {
           </div>` : ""}
         <label class="vault-check-row">
           <input type="checkbox" data-vault-toggle="deleteOriginal" ${m.deleteOriginal ? "checked" : ""}>
-          <span><strong>Xoá bản gốc (vào Thùng rác)</strong><span class="muted up-small">Chỉ xoá sau khi bản trong Kho đã được kiểm tra đầy đủ.</span></span>
+          <span><strong>Xoá bản gốc</strong><span class="muted up-small">Chỉ xoá sau khi bản trong Kho đã được kiểm tra đầy đủ. File phụ đề nằm cạnh video cũng được xoá; phụ đề chọn từ thư mục khác thì giữ nguyên.</span></span>
         </label>
+        ${m.deleteOriginal ? `<label class="vault-check-row is-sub">
+          <input type="checkbox" data-vault-toggle="purge" ${m.purge ? "checked" : ""}>
+          <span><strong>Xoá hẳn, không qua Thùng rác</strong><span class="muted up-small">${escapeHtml(vPurgeHint(Boolean(m.purge), Boolean(p.encrypted), m.format))}</span></span>
+        </label>` : ""}
         <div class="vault-imp-awake">
           <span><strong>Giữ máy chạy tới khi xong</strong><span class="muted up-small">Khoá máy, tắt màn hình vẫn chạy. Dùng chung với Tải xuống.</span></span>
           <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-vault="import-awake"><span class="switch-knob"></span></button>
@@ -6680,6 +6763,28 @@ function renderVaultImportDialog(m) {
       </div>`}
     </div>
   `, { cls: "vault-import" });
+}
+
+/**
+ * Thẻ Sub on an import row, next to the codec. On by itself while subtitle files go in with the video (or the file
+ * holds subtitle tracks); otherwise a switch for a video whose subtitles are already in the picture.
+ */
+function vImpSubTag(f, i) {
+  const files = (f.subtitles || []).length;
+  if (files || f.embeddedSubtitles) {
+    const why = files ? `${files} file phụ đề đi kèm` : "Phụ đề nằm trong file video";
+    return `<span class="vault-subtag is-on is-auto" title="${escapeAttr(`${why}: thẻ Sub tự bật`)}">${icon("captions", { size: 12 })}SUB</span>`;
+  }
+  const on = f.subMark === true;
+  return `<button type="button" class="vault-subtag ${on ? "is-on" : ""}" data-vault="import-submark" data-value="${i}" aria-pressed="${on}" title="${on ? "Bỏ thẻ Sub" : "Video đã có phụ đề sẵn (in trong hình)? Bấm để gắn thẻ Sub"}">${icon(on ? "captions" : "plus", { size: 12 })}SUB</button>`;
+}
+
+/** Hint under "Xoá hẳn, không qua Thùng rác" in the import dialog (default: settings.skipRecycleBin). */
+function vPurgeHint(on, encrypted, format) {
+  if (!on) {
+    return `Đang để bản gốc vào Thùng rác: lấy lại được, nhưng ổ chưa trống cho tới khi dọn Thùng rác.${encrypted ? " Bản nằm trong Thùng rác không được mã hoá." : ""}`;
+  }
+  return `Ổ trống ngay${encrypted ? ", Thùng rác không giữ bản chưa mã hoá" : ""}. Không lấy lại được.${format !== "keep" ? " Video được nén lại thì chỉ còn bản đã nén trong Kho." : ""}`;
 }
 
 /** Asked once more before submitting when a chosen video misses over 5 minutes ("Vẫn chuyển" is the default). */
@@ -7472,6 +7577,7 @@ function vaultDownloadStatus(item) {
   switch (v.state) {
     case "running": return { text: "Đang chuyển vào Kho riêng…", cls: "is-warn", pending: true };
     case "waiting-unlock": return { text: "Chờ mở khoá Kho riêng", cls: "is-warn", pending: true };
+    case "waiting-drive": return { text: "Chờ ổ của Kho riêng · cắm lại ổ để chuyển tiếp", cls: "is-warn", pending: true };
     case "paused": return { text: "Kho riêng đang tạm dừng", cls: "is-warn", pending: true };
     case "moving-out": return { text: "Đang lưu về thư mục tải…", cls: "is-warn", pending: true };
     case "confirm": return { text: "Thiếu nhiều · chờ bạn xác nhận trong Kho riêng", cls: "is-danger", pending: true };

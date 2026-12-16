@@ -1,3 +1,26 @@
+## What's new in 1.9.1
+
+- **Fix: the download queue was lost at every start in 1.9.0.** A download with missing parts made the whole queue fail to load. The empty queue was then saved, and finished videos waiting to go into the Kho were deleted. Please update before opening the app again.
+  - The queue is now read row by row. A row that can't be read is set aside, and the rest come back.
+  - An unreadable queue file is kept, and the copy from the last good start is used.
+  - A finished video in the Kho's waiting folder that has lost its row is no longer deleted. It comes back as **Video khôi phục …** and goes into the Kho.
+- **Giữ máy chạy tới khi xong really keeps the PC awake.** Before, Windows could still go to sleep on its own when idle with downloads, Kho jobs or an upscale left. The display can still turn off, and Sleep chosen by you still works.
+- **Kho work goes on when Windows sleeps.** The Kho locks like it does for Win+L: opening the app needs the PIN, but the encodes continue after the PC wakes up, without the PIN. If the graphics card fails just after the wake, the encode continues from where it was. Turn **Máy ngủ vẫn chạy tiếp việc của Kho** off in **Cài đặt → Kho riêng** to lock the Kho fully on sleep; the encode then waits for the PIN and continues from where it stopped, with a notification and **N việc chờ nhập PIN** on the tray icon.
+- **Xoá hẳn file, không qua Thùng rác** in **Cài đặt → Tải xuống** or **Kho riêng** now covers the whole app: **Xoá video** on a download with missing parts, the older copy replaced by a re-download, and originals moved into the Kho. The Kho transfer dialog can change it for one transfer.
+- **SUB tag in the Kho**, next to HEVC/AV1/H.264.
+  - It turns on by itself when a video comes with subtitle files or has subtitles inside.
+  - You can set it yourself for videos with subtitles in the picture: **+ SUB** in the transfer dialog, the subtitles dialog, or **Gắn thẻ Sub** on the selection bar.
+  - The **Có phụ đề** filter uses it.
+- **Dialogs no longer flash or jump to the top** when you tick a box, for example in the MEGA and the move dialogs.
+- **Fixes from a full QA pass**
+  - **Khởi động lại ngay** restarts the app properly. Before, the app could keep running half stopped, without the Kho or the Chrome connection.
+  - The PC key of the Kho, the settings, **Xem tiếp** and the iPhone/Chrome pairings are no longer overwritten when the file is busy or damaged at start. A damaged file is kept next to the new one. Before, the PIN could stop working, and only the recovery code opened the Kho.
+  - **Xoá bản gốc** deletes only the subtitle files next to the video. A subtitle shared by two videos goes into the Kho with both. A subtitle picked from another folder is kept.
+  - A download into the Kho whose drive was unplugged at start now waits for the drive instead of failing.
+  - Opening another Kho no longer throws away the first Kho's queue and half-done encodes.
+  - Clicking the SUB tag in the transfer dialog no longer unticks the video.
+  - Shutting down or restarting Windows saves the download queue, the Kho queue and **Xem tiếp** first.
+
 ## What's new in 1.7.1
 
 - **Subtitles in the Kho.** Subtitles stay separate tracks (nothing is burnt into the picture), up to 12 per video.

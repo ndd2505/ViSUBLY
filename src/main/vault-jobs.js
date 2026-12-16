@@ -20,6 +20,7 @@ const store = require("./vault-store");
 const { MOVED_MARK } = require("./vault-set");
 const mediaGaps = require("./media-gaps");
 const vresume = require("./vault-resume");
+const { purgeFile } = require("./discard-file");
 
 const { vaultError } = vc;
 const GiB = 1024 ** 3;
@@ -32,6 +33,9 @@ const MAX_SUBTITLE_BYTES = 20 * MiB;
 const MAX_FINISHED = 200;
 const PREVIEW_TRIES = 2; // a hover preview is tried twice before the video counts as failed
 const MAX_LISTED_FAILURES = 200; // failures kept on a finished job's card
+// The GPU encoder may fail just after Windows wakes up (its device was reset over the sleep): an encode that fails
+// this soon after a wake keeps its part and runs again from it, once per wake ("Máy ngủ vẫn chạy tiếp").
+const WAKE_RETRY_MS = 10 * 60000;
 const SUBTITLE_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa"]); // ASS / SSA are stored as SRT
 const ACTIVE = new Set(["queued", "running", "paused", "waiting-unlock"]);
 // "Cần xác nhận": an import that found more than 5 minutes missing in its video (media-gaps.js) and was not
@@ -202,6 +206,21 @@ function resumeFromJson(d) {
   };
 }
 
+/**
+ * A full lock with the keys of job.resume sealed (sealResumeKeys): the raw keys leave memory, the half-written
+ * outputs stay for after the PIN. False when there is nothing sealed to wait with (the caller drops the outputs).
+ */
+function parkResume(r) {
+  if (!r || !r.sealed) return false;
+  vc.wipe(r.key);
+  r.key = null;
+  if (r.prev) {
+    vc.wipe(r.prev.key);
+    r.prev.key = null;
+  }
+  return true;
+}
+
 /** Deletes the half-written outputs of job.resume (and wipes their keys); plan: keep the analysis result. */
 async function dropResumeFiles(r, { plan = false } = {}) {
   if (!r) return;
@@ -267,6 +286,7 @@ class VaultJobs extends EventEmitter {
    * @param {(file: string) => Promise<object|null>} [o.probe]          ffprobe summary { duration, width, height, videoCodec, error }
    * @param {(file: string, probe: object|null) => Promise<Buffer|null>} [o.makeThumb]  JPEG bytes
    * @param {(file: string) => Promise<void>} [o.trash]                 move to the Recycle Bin
+   * @param {(file: string) => Promise<void>} [o.purge]                 delete for good ("Xoá hẳn bản gốc")
    * @param {(dir: string) => Promise<{free:number,total:number}>} [o.freeSpace]
    * @param {(target: string, oldVault: object) => Promise<void>} [o.onMoveCommitted]
    * @param {number} [o.reserveBytes]
@@ -285,6 +305,7 @@ class VaultJobs extends EventEmitter {
       probe: async () => null,
       makeThumb: async () => null,
       trash: async (file) => fsp.unlink(file),
+      purge: purgeFile,
       freeSpace: store.freeSpace,
       onMoveCommitted: async () => {},
       onMoveDriveDone: () => {}, // a move between drives ended (removeAfter: drop that drive when it is empty)
@@ -323,10 +344,11 @@ class VaultJobs extends EventEmitter {
 
   list() {
     return this.jobs.map((job) => {
-      const { ctl, ahead, resume, ...rest } = job;
+      const { ctl, ahead, resume, wakeRetried, ...rest } = job;
       // pauseWanted: "Tạm dừng" was pressed (this card or "tất cả") and the job stops at its next step.
       const pauseWanted = (job.status === "running" || job.status === "paused") && Boolean(ctl && ctl.paused);
-      const out = { ...rest, pauseWanted, stages: job.stages.map((key) => ({ key, label: STAGE_LABELS[key] || key })) };
+      const purge = Boolean(job.options && job.options.purge);
+      const out = { ...rest, pauseWanted, stages: job.stages.map((key) => ({ key, label: key === "trash" && purge ? "Xoá hẳn bản gốc" : STAGE_LABELS[key] || key })) };
       if (ACTIVE.has(job.status)) out.lanes = this._lanesOf(job);
       // "Nén tiếp": kept from before (the analysis is skipped; at: seconds already encoded, of: the length).
       if (resume && resume.plan) out.resume = { at: resume.file ? resume.doneSec || 0 : 0, of: resume.duration || 0 };
@@ -366,6 +388,18 @@ class VaultJobs extends EventEmitter {
   /** Work that needs the vault key and is moving (not waiting for the PIN, queue not paused): locking keeps it going. */
   hasKeyWork() {
     return !this.paused && this.jobs.some((job) => KEY_TYPES.has(job.type) && ACTIVE.has(job.status) && job.status !== "waiting-unlock");
+  }
+
+  /** Windows woke up (powerMonitor "resume"): see WAKE_RETRY_MS. */
+  onWake() {
+    this.wokeAt = this.o.now();
+  }
+
+  /** An encoder failure right after a wake, not yet retried for this wake: true once (and marks the job). */
+  _retryAfterWake(job) {
+    if (!this.wokeAt || this.o.now() - this.wokeAt > WAKE_RETRY_MS || job.wakeRetried === this.wokeAt) return false;
+    job.wakeRetried = this.wokeAt;
+    return true;
   }
 
   /** Jobs allowed to finish while the screens are locked (they were already here when the vault locked). */
@@ -422,9 +456,11 @@ class VaultJobs extends EventEmitter {
   /**
    * files: [{ path, size, title, group, subtitles: [path], origin }]. discardSource: the sources are staging copies
    * (downloads in <vault>/.incoming): deleted for good after the commit instead of going to the Recycle Bin,
-   * where a readable copy would stay behind.
+   * where a readable copy would stay behind. purge ("Xoá hẳn bản gốc"): an original the user asked to delete is
+   * deleted for good too, instead of going to the Recycle Bin; kept per job, so flipping the setting later does not
+   * change what was chosen for the videos already waiting.
    */
-  enqueueImport(files, { deleteOriginal = false, discardSource = false, format = "keep", quality = "visual" } = {}) {
+  enqueueImport(files, { deleteOriginal = false, purge = false, discardSource = false, format = "keep", quality = "visual" } = {}) {
     if (!FORMATS.has(format)) throw vaultError("bad-format", "Định dạng không hợp lệ.");
     if (format !== "keep" && !this.o.encoder) throw vaultError("format-soon", "Định dạng này chưa dùng được.");
     if (!QUALITIES.has(quality)) quality = "visual";
@@ -443,7 +479,10 @@ class VaultJobs extends EventEmitter {
         duration: Number(file.duration) > 0 ? Number(file.duration) : 0, // for the queue's time estimate
         fps: Number(file.fps) > 0 && Number(file.fps) < 300 ? Number(file.fps) : 0, // frames to encode = duration × fps
         height: Number(file.height) > 0 ? Number(file.height) : 0,
-        options: { deleteOriginal: Boolean(deleteOriginal || discardSource), discardSource: Boolean(discardSource), format, quality },
+        options: {
+          deleteOriginal: Boolean(deleteOriginal || discardSource), discardSource: Boolean(discardSource),
+          purge: Boolean(purge && deleteOriginal && !discardSource), format, quality
+        },
         // Kho trên nhiều ổ: the drive picked in the dialog (or by the download rules); "" = the rules decide when it runs.
         memberId: typeof file.memberId === "string" && /^[0-9a-f]{32}$/.test(file.memberId) ? file.memberId : "",
         memberNote: typeof file.memberNote === "string" ? file.memberNote.slice(0, 300) : "",
@@ -451,6 +490,8 @@ class VaultJobs extends EventEmitter {
           path: file.path, subtitles: (file.subtitles || []).filter(Boolean), group: file.group || "", title: file.title || "",
           // Seen and accepted in the dialog (or on the download): a video missing over 5 minutes goes in without asking again.
           ...(file.gapsConfirmed ? { gapsConfirmed: true } : {}),
+          // Thẻ Sub set by hand in the dialog: the video has subtitles in its picture.
+          ...(file.subMark === true ? { subMark: true } : {}),
           ...(file.srcKeys && typeof file.srcKeys === "object" ? { srcKeys: { page: String(file.srcKeys.page || ""), media: String(file.srcKeys.media || "") } } : {})
         },
         ...(file.origin ? { origin: String(file.origin) } : {})
@@ -498,6 +539,7 @@ class VaultJobs extends EventEmitter {
         if (!QUALITIES.has(options.quality)) options.quality = "visual";
         if (options.format !== "keep" && !this.o.encoder) options.format = "keep";
         options.discardSource = false;
+        options.purge = options.purge === true && options.deleteOriginal === true;
       }
       if (d.type === "export" && (!store.ITEM_ID_RE.test(String(d.itemId || "")) || !options.destDir)) continue;
       if (d.type === "previews" && !Array.isArray(options.ids)) continue;
@@ -795,8 +837,10 @@ class VaultJobs extends EventEmitter {
       if (!ACTIVE.has(job.status)) continue;
       if (keysKept) {
         if (job.status !== "waiting-unlock") job.lockGrace = true;
-      } else if (job.status === "queued" && this._needsKey(job, vault)) {
-        job.status = "waiting-unlock";
+      } else {
+        if (job.status === "queued" && this._needsKey(job, vault)) job.status = "waiting-unlock";
+        // Not running: its half-written encode waits for the PIN with its keys sealed (sealResumeKeys).
+        if (!this._runOf(job)) parkResume(job.resume);
       }
     }
     if (!keysKept) {
@@ -810,9 +854,46 @@ class VaultJobs extends EventEmitter {
     this._emit(true);
   }
 
-  onUnlocked() {
+  /**
+   * Before a full lock wipes the Kho's keys (Windows sleeps, "Khoá ngay"): the keys of every half-written encode are
+   * sealed with them, seal(Buffer) -> sealed. The output stays on disk and "Nén tiếp" goes on after the PIN instead of
+   * starting over (15/12: a 10-second sleep threw hours of encoding away). The raw keys leave memory as soon as the
+   * job is stopped (parkResume).
+   */
+  sealResumeKeys(seal) {
+    for (const job of this.jobs) {
+      const r = job.resume;
+      if (!r || !r.encrypted || !ACTIVE.has(job.status) || r.sealed) continue;
+      const hex = (k) => (k ? k.toString("hex") : "");
+      if (!r.key && !(r.prev && r.prev.key)) continue;
+      try {
+        r.sealed = seal(Buffer.from(JSON.stringify({ key: hex(r.key), prev: hex(r.prev && r.prev.key) }), "utf8"));
+      } catch {
+        delete r.sealed;
+      }
+    }
+  }
+
+  /**
+   * unseal(sealed) -> Buffer: the keys sealed at the lock come back (the PIN was given). A seal that does not open
+   * (another Kho, damaged) drops that job's half-written output: it starts from the beginning, as before.
+   */
+  onUnlocked(unseal) {
     for (const job of this.jobs) {
       delete job.lockGrace;
+      const r = job.resume;
+      if (r && r.sealed) {
+        let keys = null;
+        try { keys = unseal ? JSON.parse(unseal(r.sealed).toString("utf8")) : null; } catch { keys = null; }
+        delete r.sealed;
+        const back = (hex) => (/^[0-9a-f]{64}$/.test(String(hex || "")) ? Buffer.from(hex, "hex") : null);
+        if (keys && (!r.file || back(keys.key)) && (!r.prev || back(keys.prev))) {
+          if (r.file) r.key = back(keys.key);
+          if (r.prev) r.prev.key = back(keys.prev);
+        } else {
+          dropResumeFiles(r, { plan: true }).catch(() => {});
+        }
+      }
       if (job.status === "waiting-unlock") job.status = "queued";
     }
     this._emit(true);
@@ -1037,7 +1118,8 @@ class VaultJobs extends EventEmitter {
     delete job.ctl;
     this.runningList = this.runningList.filter((r) => r.job !== job);
     if (outcome === "waiting-unlock") {
-      if (job.resume) await dropResumeFiles(job.resume, { plan: true });
+      // Keys sealed before the lock: the half-written output waits for the PIN ("Nén tiếp"); otherwise it goes.
+      if (job.resume && !parkResume(job.resume)) await dropResumeFiles(job.resume, { plan: true });
       Object.assign(job, { status: "waiting-unlock", bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null });
     } else if (outcome === CONFIRM) {
       Object.assign(job, { status: CONFIRM, bytesDone: 0, percent: 0, speed: 0, etaSec: null, stage: null, startedAt: null });
@@ -1411,6 +1493,9 @@ class VaultJobs extends EventEmitter {
           .catch(() => []);
         for (const sub of embedded) await addSubtitle(sub.buffer, sub.name, ".srt", null);
       }
+      // Thẻ Sub: set by hand in the dialog, or subtitle tracks in the file that none could be kept from (pictures:
+      // PGS / VobSub). Subtitle files kept with the item show the tag on their own.
+      const subMark = src.subMark === true || (Boolean(probe && Array.isArray(probe.subtitles) && probe.subtitles.length) && !subtitles.length);
       const audio = (probe && Array.isArray(probe.audio)) ? probe.audio : [];
       const meta = {
         v: 1,
@@ -1458,6 +1543,7 @@ class VaultJobs extends EventEmitter {
         thumb,
         ...(preview ? { preview } : {}),
         subtitles: subtitles.map(({ file, name, ext: e }) => ({ file, name, ext: e })),
+        ...(subMark ? { subMark: true } : {}),
         resume: null
       };
       await this._checkpoint(job);
@@ -1486,7 +1572,15 @@ class VaultJobs extends EventEmitter {
     };
     if (gaps && gaps.level !== "none") job.warning = gapWarning(gaps, { fixApplied, keep: !encodeIt });
     if (deleteOriginal) {
-      const targets = [...(fastMove ? [] : [src.path]), ...subtitles.map((s) => s.source).filter(Boolean)];
+      // Subtitle files go with the original only when they sit next to it (its own sidecars) and no other video of
+      // the queue still takes them: one picked by hand from another folder, or matched to two videos, stays (QA-04).
+      const here = path.dirname(src.path).toLowerCase();
+      const sharedSubs = new Set(this.jobs
+        .filter((j) => j !== job && j.type === "import" && (ACTIVE.has(j.status) || j.status === CONFIRM) && j.source && Array.isArray(j.source.subtitles))
+        .flatMap((j) => j.source.subtitles.map((p) => path.resolve(String(p)).toLowerCase())));
+      const subTargets = [...new Set(subtitles.map((s) => s.source).filter(Boolean))]
+        .filter((p) => path.dirname(p).toLowerCase() === here && !sharedSubs.has(path.resolve(p).toLowerCase()));
+      const targets = [...(fastMove ? [] : [src.path]), ...subTargets];
       if (targets.length) {
         this._stage(job, "trash");
         const failed = [];
@@ -1499,6 +1593,7 @@ class VaultJobs extends EventEmitter {
           }
           try {
             if (job.options.discardSource) await fsp.rm(target, { force: true });
+            else if (job.options.purge) await this.o.purge(target);
             else await this.o.trash(target);
           } catch (error) {
             if (job.options.discardSource && this.o.onStagingLeft) {
@@ -1685,6 +1780,11 @@ class VaultJobs extends EventEmitter {
         if (!error || error.code !== "encoder-failed") {
           throw vaultError((error && error.code) || "analyze-failed", (error && error.message) || "Không phân tích được video.");
         }
+        if (this._retryAfterWake(job)) {
+          // The PC just woke up: the same encoder once more before falling back to a slower one.
+          this._log("warn", `import ${job.id}: the encoder failed right after the PC woke up, analysing again`);
+          continue;
+        }
         const next = await enc.fallback(info.name);
         if (!next) throw vaultError("encoder-failed", "Bộ nén không chạy được với video này.");
         job.encode.fallbackFrom = info.label;
@@ -1776,9 +1876,15 @@ class VaultJobs extends EventEmitter {
       return { ...done, tenBit: run.tenBit };
     } catch (error) {
       run.kill();
-      // Kept for "Nén tiếp": the app is quitting, or "Chạy ngay" put another job in this lane (never on a cancel,
-      // a lock or an error).
-      await writer.abort({ keep: resumable && (job.ctl.preempted || (this.stopping && job.ctl.cancelled)) && !job.ctl.lockedAbort });
+      // Kept for "Nén tiếp": the app is quitting, "Chạy ngay" put another job in this lane, or the Kho locked with
+      // this output's key sealed first (sealResumeKeys). Never on a cancel or an error.
+      const sealedLock = job.ctl.lockedAbort && Boolean(job.resume && job.resume.sealed);
+      if (resumable && error && error.code === "encoder-failed" && !job.ctl.cancelled && !job.ctl.lockedAbort && !job.ctl.preempted && this._retryAfterWake(job)) {
+        // Failed just after the PC woke up: the part is kept and the job goes back in the queue to continue from it.
+        this._log("warn", `import ${job.id}: the encoder failed right after the PC woke up, continuing from the kept part`);
+        job.ctl.preempted = true;
+      }
+      await writer.abort({ keep: resumable && (job.ctl.preempted || (this.stopping && job.ctl.cancelled) || sealedLock) && (!job.ctl.lockedAbort || sealedLock) });
       if (job.ctl.cancelled || job.ctl.lockedAbort || job.ctl.preempted) throw this._abortError(job);
       if (error && error.code === "encoder-failed") {
         throw Object.assign(vaultError("encoder-failed", "Bộ nén dừng giữa chừng. Bản gốc vẫn được giữ nguyên."), { detail: error.detail || "" });

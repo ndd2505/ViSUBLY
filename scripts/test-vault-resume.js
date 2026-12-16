@@ -52,11 +52,29 @@ async function cutOfBuffer(buf) {
   return vr.fmp4Cut(async (pos, len) => buf.subarray(pos, Math.min(buf.length, pos + len)), buf.length);
 }
 
+// Every encode the Kho starts (vault-ipc calls this module's encode at run time): sleep-keep breaks one.
+const encodeRuns = [];
+const realEncode = enc.encode;
+enc.encode = (o) => {
+  const run = realEncode(o);
+  encodeRuns.push(run);
+  return run;
+};
+
+// Notifications the Kho showed (the sleep case: "Kho riêng đã khoá khi máy ngủ").
+const shownNotes = [];
+class FakeNote {
+  static isSupported() { return true; }
+  constructor(o) { this.o = o; }
+  on() {}
+  show() { shownNotes.push(this.o); }
+}
+
 function harness(tmp, settingsRef, logs) {
   const handlers = new Map();
   const ctx = {
     ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
-    dialog: {}, shell: {}, powerSaveBlocker: { start: () => 1, stop: () => {} }, Notification: null,
+    dialog: {}, shell: {}, powerSaveBlocker: { start: () => 1, stop: () => {} }, Notification: FakeNote,
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from("x" + s), decryptString: (b) => b.toString().slice(1) },
     userDataDir: path.join(tmp, "userdata"),
     ffmpegPath: FFMPEG,
@@ -163,14 +181,21 @@ async function part1(tmp) {
 }
 
 /** One import of src into a fresh Kho; quits when the encode passes `stops` (fractions), continuing each time. */
-async function scenario(tmp, { name, pin, stops, src, duration }) {
+/**
+ * mode "sleep": instead of a quit, Windows goes to sleep with "Máy ngủ vẫn chạy tiếp" off (powerMonitor suspend: the
+ * Kho locks for good) and the PIN is given again: the encode must go on from where it was, not from the start (15/12).
+ * mode "sleep-keep" (the default since 16/12): the sleep locks only the screens; after the wake the GPU encoder fails
+ * once (as a reset device can) and the job goes on from its part by itself, without the PIN or a notification.
+ */
+async function scenario(tmp, { name, pin, stops, src, duration, mode = "quit" }) {
   const logs = [];
-  const settingsRef = { value: { ...VAULT_SETTING_DEFAULTS, vaultDir: path.join(tmp, `Kho-${name}`), notifyOnComplete: false, vaultPreview: false, vaultEmbedCover: false } };
+  const settingsRef = { value: { ...VAULT_SETTING_DEFAULTS, vaultDir: path.join(tmp, `Kho-${name}`), notifyOnComplete: false, vaultPreview: false, vaultEmbedCover: false, vaultSleepKeepsWork: mode !== "sleep" } };
   const queueFile = path.join(tmp, "userdata", "vault-queue.json");
   let h = harness(tmp, settingsRef, logs);
   const out = { logs };
+  const power = {};
   try {
-    await h.v.start({ protocol: { handle: () => {} }, powerMonitor: { on: () => {} } });
+    await h.v.start({ protocol: { handle: () => {} }, powerMonitor: { on: (event, fn) => { power[event] = fn; } } });
     let r = await h.call("vault:setFolder", { dir: settingsRef.value.vaultDir, mode: "create" });
     if (!r.ok) r = await h.call("vault:setFolder", settingsRef.value.vaultDir);
     if (pin) {
@@ -193,6 +218,40 @@ async function scenario(tmp, { name, pin, stops, src, duration }) {
         check(`${name}: run ${i + 1} continued after the last stop`, before.encode.resumedAt > lastAt - 8, `${before.encode.resumedAt} vs ${lastAt}`);
       }
       lastAt = before.encode.outTimeSec;
+      if (mode === "sleep-keep") {
+        shownNotes.length = 0;
+        power.suspend();
+        await sleep(1500);
+        const st = (await h.call("vault:getState")).state;
+        const jj = await job();
+        check(`${name}: sleep ${i + 1}: the Kho screens lock`, st.locked === true, JSON.stringify(st.locked));
+        check(`${name}: sleep ${i + 1}: the job keeps running behind the lock`, jj && jj.status === "running" && st.backgroundJobs === 1, JSON.stringify([jj && jj.status, st.backgroundJobs]));
+        check(`${name}: sleep ${i + 1}: the videos need the PIN`, (await h.call("vault:list")).ok === false);
+        power.resume();
+        // The GPU encoder fails right after the wake: the job must go on from its part (vault-jobs onWake).
+        const run = encodeRuns[encodeRuns.length - 1];
+        check(`${name}: wake ${i + 1}: an encode is running to break`, Boolean(run));
+        if (run) run.kill();
+        await sleep(5000);
+        check(`${name}: wake ${i + 1}: no notification (nothing waits for the PIN)`, shownNotes.length === 0, JSON.stringify(shownNotes));
+        continue;
+      }
+      if (mode === "sleep") {
+        power.suspend();
+        const waiting = await until(async () => { const j = await job(); return j && j.status === "waiting-unlock"; }, 30000);
+        check(`${name}: sleep ${i + 1}: the job waits for the PIN`, waiting, JSON.stringify(await job()));
+        const kept = resumeFiles(settingsRef.value.vaultDir);
+        check(`${name}: sleep ${i + 1} keeps the half-written encode`, kept.length >= 1 && kept.every((f) => /^[0-9a-f]{32}\.vsv$/.test(f)), kept.join(","));
+        check(`${name}: sleep ${i + 1}: the Kho is locked`, (await h.call("vault:getState")).state.locked === true);
+        shownNotes.length = 0;
+        power.resume();
+        await sleep(5000);
+        const note = shownNotes[0];
+        check(`${name}: wake ${i + 1}: one notification asks for the PIN, no title in it`, shownNotes.length === 1 && /nhập PIN để chạy tiếp 1 việc/.test(note.body) && !JSON.stringify(note).includes("Phim nén tiếp"), JSON.stringify(shownNotes));
+        r = await h.call("vault:unlock", { pin });
+        check(`${name}: unlock after the sleep`, r.ok, JSON.stringify(r));
+        continue;
+      }
       await quit(h);
       const kept = fs.readdirSync(path.join(settingsRef.value.vaultDir, ".resume"));
       check(`${name}: quit ${i + 1} keeps the half-written encode`, kept.length >= 1 && kept.every((f) => /^[0-9a-f]{32}\.(vsv|mp4)$/.test(f)), kept.join(","));
@@ -218,6 +277,14 @@ async function scenario(tmp, { name, pin, stops, src, duration }) {
     }, 600000, 200);
     const j = await job();
     check(`${name}: the continued job ends`, finished && j.status === "done", JSON.stringify(j && [j.status, j.error]));
+    if (mode === "sleep-keep") {
+      check(`${name}: done behind the lock, without the PIN`, (await h.call("vault:getState")).state.locked === true);
+      check(`${name}: main.log: the encoder failure after the wake continued from the kept part`, logs.some((l) => /failed right after the PC woke up, continuing from the kept part/.test(l)), logs.filter((l) => /woke|sleep/i.test(l)).join(" | "));
+      const wiped = await until(async () => logs.some((l) => /keys leave memory/.test(l)), 15000);
+      check(`${name}: the keys leave memory once the work is done`, wiped);
+      r = await h.call("vault:unlock", { pin });
+      check(`${name}: unlock to take the video out`, r.ok, JSON.stringify(r));
+    }
     check(`${name}: it continued (not from the start)`, j && j.encode && j.encode.resumedAt > lastAt - 8 && j.encode.kept === true, JSON.stringify(j && j.encode));
     check(`${name}: the .resume folder is cleaned`, resumeFiles(settingsRef.value.vaultDir).length === 0, resumeFiles(settingsRef.value.vaultDir).join(","));
     out.q = j && j.encode && j.encode.q;
@@ -254,7 +321,8 @@ async function part2(tmp) {
   const src = path.join(tmp, "Phim nén tiếp.mp4");
   ff(["-itsoffset", "0.4", "-i", raw, "-i", raw, "-map", "0:v", "-map", "1:a", "-c", "copy", src]);
 
-  const scenarios = [{ name: "pin-30", pin: "2468", stops: [0.3] }, { name: "plain-80-90", pin: "", stops: [0.8, 0.9] }];
+  const scenarios = [{ name: "pin-30", pin: "2468", stops: [0.3] }, { name: "plain-80-90", pin: "", stops: [0.8, 0.9] }, { name: "pin-sleep-40", pin: "1357", stops: [0.4], mode: "sleep" },
+    { name: "pin-sleep-keep-50", pin: "8642", stops: [0.5], mode: "sleep-keep" }];
   // RESUME_ONLY=plain-80-90 runs one of them.
   for (const sc of scenarios.filter((x) => !process.env.RESUME_ONLY || x.name === process.env.RESUME_ONLY)) {
     const out = await scenario(tmp, { ...sc, src, duration });

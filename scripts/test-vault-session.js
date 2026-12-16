@@ -157,6 +157,28 @@ try {
   const broken = new DeviceStore({ file, canProtect: () => true, protect: xor, unprotect: () => { throw new Error("DPAPI: wrong user"); } });
   const c = broken.device();
   check("undecryptable secret -> new identity (recovery code needed)", c.id !== a.id && !c.secret.equals(a.secret));
+  // QA-02: the old key is kept aside (restoring Windows' key later can still open it), never just overwritten.
+  const aside = fs.readdirSync(dir).filter((n) => /^vault-device\.unreadable-.+\.json$/.test(n));
+  check("undecryptable secret: the old file is kept aside", aside.length === 1 && JSON.parse(fs.readFileSync(path.join(dir, aside[0]), "utf8")).id === a.id, aside.join(","));
+  const cFile = fs.readFileSync(file, "utf8");
+  // Held file (EBUSY at login, antivirus): read again, then "try later"; the file is not replaced.
+  let reads = 0;
+  const heldRead = () => { reads += 1; throw Object.assign(new Error("busy"), { code: "EBUSY" }); };
+  const held = new DeviceStore({ file, canProtect: () => true, protect: xor, unprotect: xor, readOptions: { tries: 3, waitMs: 5, readFile: heldRead } });
+  let heldError = null;
+  try { held.device(); } catch (error) { heldError = error; }
+  check("held device file -> tried again, then device-busy; nothing written", heldError && heldError.code === "device-busy" && reads === 3 && fs.readFileSync(file, "utf8") === cFile, heldError && heldError.message);
+  check("held device file: the wrong-PIN counter still answers", held.getAttempts("v9").count === 0);
+  // Protected key while Windows protection is not ready yet: wait, never replace it.
+  const early = new DeviceStore({ file, canProtect: () => false, protect: xor, unprotect: xor });
+  let earlyError = null;
+  try { early.device(); } catch (error) { earlyError = error; }
+  check("protection not ready -> device-busy, the key file is untouched", earlyError && earlyError.code === "device-busy" && fs.readFileSync(file, "utf8") === cFile);
+  check("…and it reads fine once protection is there", make().device().id === c.id);
+  // Damaged file (not JSON): kept aside, new identity.
+  fs.writeFileSync(file, "{ half a fi");
+  const damaged = make().device();
+  check("damaged file -> kept aside, new identity", damaged.id !== c.id && fs.readdirSync(dir).filter((n) => /^vault-device\.unreadable-/.test(n)).length === 2);
 
   let now = 5_000_000;
   const limiterStore = make();

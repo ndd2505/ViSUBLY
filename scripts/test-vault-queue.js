@@ -118,6 +118,59 @@ async function until(test, ms = 15000) {
       try { h.v.shutdown(); } catch {}
     }
     await sleep(300);
+  }
+  // QA-06: Kho A quits with a queue; at the next start A's drive is away and another Kho (B) is opened and used.
+  // A's queue must not be lost: it comes back when A opens again.
+  {
+    const qa = path.join(tmp, "qa06");
+    fs.mkdirSync(path.join(qa, "userdata"), { recursive: true });
+    const srcA = path.join(qa, "src");
+    fs.mkdirSync(srcA, { recursive: true });
+    const vids = ["A1", "A2", "B1"].map((n) => {
+      const p = path.join(srcA, `${n}.mp4`);
+      fs.writeFileSync(p, crypto.randomBytes(512 * 1024));
+      return p;
+    });
+    const khoA = path.join(qa, "KhoA");
+    const khoB = path.join(qa, "KhoB");
+    const ref = { value: { ...VAULT_SETTING_DEFAULTS, vaultDir: khoA, notifyOnComplete: false } };
+    let h = harness(qa, ref);
+    try {
+      await h.v.start({ protocol: { handle: () => {} }, powerMonitor: { on: () => {} } });
+      let r = await h.call("vault:setFolder", { dir: khoA, mode: "create" });
+      await h.call("vault:pauseJobs");
+      r = await h.call("vault:import", { files: vids.slice(0, 2).map((p) => ({ path: p, group: "" })), format: "keep" });
+      check("QA-06: two jobs queued in Kho A", r.ok && r.jobIds.length === 2, JSON.stringify(r).slice(0, 120));
+      await h.v.stopForQuit();
+      try { h.v.shutdown(); } catch {}
+      try { h.v.remote.stop(); } catch {}
+      // Next start with A's drive away: B is created and a video goes into it.
+      fs.renameSync(khoA, `${khoA}-away`);
+      h = harness(qa, ref);
+      await h.v.start({ protocol: { handle: () => {} }, powerMonitor: { on: () => {} } });
+      r = await h.call("vault:setFolder", { dir: khoB, mode: "create" });
+      check("QA-06: Kho B opened while A is away", r.ok, JSON.stringify(r).slice(0, 160));
+      r = await h.call("vault:import", { files: [{ path: vids[2], group: "" }], format: "keep" });
+      const bDone = await until(async () => ((await h.call("vault:jobs")).jobs || []).some((j) => j.status === "done"), 20000);
+      await sleep(1500);
+      check("QA-06: B's job ran", bDone);
+      check("QA-06: A's queue was set aside, not deleted", fs.readdirSync(path.join(qa, "userdata")).some((n) => /^vault-queue-.+\.json$/.test(n)), fs.readdirSync(path.join(qa, "userdata")).join(","));
+      // A's drive is back: open A again.
+      fs.renameSync(`${khoA}-away`, khoA);
+      r = await h.call("vault:setFolder", { dir: khoA, mode: "open" });
+      check("QA-06: Kho A opened again", r.ok, JSON.stringify(r).slice(0, 160));
+      const back = await until(async () => ((await h.call("vault:jobs")).jobs || []).filter((j) => /A\d/.test(j.name) && j.status !== "done").length === 2, 10000);
+      check("QA-06: A's two jobs are back", back, JSON.stringify(((await h.call("vault:jobs")).jobs || []).map((j) => [j.name, j.status])));
+    } catch (error) {
+      check("QA-06: no crash", false, error.stack.split("\n").slice(0, 3).join(" | "));
+    } finally {
+      try { h.v.remote.stop(); } catch {}
+      try { await h.v.stopForQuit(); } catch {}
+      try { h.v.shutdown(); } catch {}
+      await sleep(300);
+    }
+  }
+  {
     try { require("node:child_process").execFileSync("attrib", ["-s", "-h", "-r", path.join(tmp, "*"), "/S", "/D"], { stdio: "ignore" }); } catch {}
     try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (error) { check("temp folder removed", false, error.message); }
   }

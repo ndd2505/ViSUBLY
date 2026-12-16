@@ -224,6 +224,7 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     exportItems: (ids, destDir, removeFromVault) => ipcRenderer.invoke("vault:export", { ids, destDir, removeFromVault }),
     deleteItems: (ids) => ipcRenderer.invoke("vault:deleteItems", { ids }),
     rename: (id, title) => ipcRenderer.invoke("vault:rename", { id, title }),
+    setSubMark: (ids, on) => ipcRenderer.invoke("vault:setSubMark", { ids, on }),
     setResume: (id, position, watched) => ipcRenderer.invoke("vault:setResume", { id, position, watched }),
     setGroup: (ids, group) => ipcRenderer.invoke("vault:setGroup", { ids, group }),
     updateFolder: (name, changes = {}) => ipcRenderer.invoke("vault:updateFolder", { name, ...changes }),

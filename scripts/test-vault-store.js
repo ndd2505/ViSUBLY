@@ -329,6 +329,119 @@ function writeVideo(dir, name, bytes) {
     job = jobsTrashFail.list()[0];
     check("trash failure = done with warning, original kept", job.status === "done" && job.warning && job.warning.code === "trash-failed" && fs.existsSync(keepVideo));
 
+    // "Xoá hẳn bản gốc, không qua Thùng rác" (skipRecycleBin, chosen per transfer): deleted for good, the Recycle Bin is never used
+    {
+      const purgeVideo = writeVideo(src, "purge-me.mp4", crypto.randomBytes(60000));
+      const purgeSub = path.join(src, "purge-me.vtt");
+      fs.writeFileSync(purgeSub, "WEBVTT\n");
+      const jobsPurge = makeJobs(() => vault, { forceCopy: true });
+      jobsPurge.enqueueImport([{ path: purgeVideo, subtitles: [purgeSub] }], { deleteOriginal: true, purge: true });
+      await idle(jobsPurge);
+      job = jobsPurge.list()[0];
+      check("purge: video + subtitle deleted for good, nothing trashed", job.status === "done" && !fs.existsSync(purgeVideo) && !fs.existsSync(purgeSub) && jobsPurge.trashed.length === 0, JSON.stringify(job.error));
+      check("purge: the stage reads Xoá hẳn bản gốc", job.stages.some((s) => s.key === "trash" && s.label === "Xoá hẳn bản gốc"));
+      check("trash stage keeps its old name without purge", jobsDel.list()[0].stages.some((s) => s.key === "trash" && s.label === "Xoá bản gốc"));
+
+      // QA-04: a subtitle picked from another folder stays; one matched to two videos goes only with the last of them.
+      const otherDir = path.join(root, "subs-elsewhere");
+      fs.mkdirSync(otherDir, { recursive: true });
+      const foreignSub = path.join(otherDir, "chọn tay.srt");
+      fs.writeFileSync(foreignSub, "1\n00:00:00,000 --> 00:00:01,000\nA\n");
+      const sharedSub = path.join(src, "tập chung.srt");
+      fs.writeFileSync(sharedSub, "1\n00:00:00,000 --> 00:00:01,000\nB\n");
+      const ep1 = writeVideo(src, "tập 1.mp4", crypto.randomBytes(30000));
+      const ep2 = writeVideo(src, "tập 2.mp4", crypto.randomBytes(30000));
+      const jobsSubs = makeJobs(() => vault, { forceCopy: true });
+      jobsSubs.enqueueImport([{ path: ep1, subtitles: [sharedSub, foreignSub] }, { path: ep2, subtitles: [sharedSub] }], { deleteOriginal: true, purge: true });
+      await idle(jobsSubs);
+      const [j1, j2] = jobsSubs.list();
+      const subsOf = async (j) => ((await vault.listItems()).find((it) => it.id === (j.result && j.result.itemId)) || {}).subtitles || [];
+      check("subs: both videos in, originals gone", j1.status === "done" && j2.status === "done" && !fs.existsSync(ep1) && !fs.existsSync(ep2), JSON.stringify([j1.error, j2.error]));
+      check("subs: the shared subtitle went in with BOTH videos", (await subsOf(j1)).length === 2 && (await subsOf(j2)).length === 1, JSON.stringify([(await subsOf(j1)).length, (await subsOf(j2)).length]));
+      check("subs: the shared sidecar is deleted after the last video that takes it", !fs.existsSync(sharedSub));
+      check("subs: a subtitle picked from another folder is never deleted", fs.existsSync(foreignSub));
+
+      const purgeKeep = writeVideo(src, "purge-keep.mp4", crypto.randomBytes(20000));
+      jobsPurge.enqueueImport([{ path: purgeKeep }], { deleteOriginal: false, purge: true });
+      await idle(jobsPurge);
+      job = jobsPurge.list().find((j) => j.detail === purgeKeep);
+      check("purge without Xoá bản gốc keeps the original", job.status === "done" && !job.options.purge && fs.existsSync(purgeKeep));
+
+      const purgeHeld = writeVideo(src, "purge-held.mp4", crypto.randomBytes(5000));
+      const jobsPurgeFail = makeJobs(() => vault, { forceCopy: true, purge: async () => { throw Object.assign(new Error("busy"), { code: "EBUSY" }); } });
+      jobsPurgeFail.enqueueImport([{ path: purgeHeld }], { deleteOriginal: true, purge: true });
+      await idle(jobsPurgeFail);
+      job = jobsPurgeFail.list()[0];
+      check("purge failure = done with warning, original kept, not trashed instead", job.status === "done" && job.warning && job.warning.code === "trash-failed" && fs.existsSync(purgeHeld) && jobsPurgeFail.trashed.length === 0);
+
+      // the queue kept across a quit keeps each job's choice (flipping the setting later changes nothing)
+      const purgeLater = writeVideo(src, "purge-later.mp4", crypto.randomBytes(30000));
+      const jobsSnap = makeJobs(() => vault, { forceCopy: true });
+      jobsSnap.pauseAll();
+      const [snapId] = jobsSnap.enqueueImport([{ path: purgeLater }], { deleteOriginal: true, purge: true });
+      const snap = jobsSnap.snapshot().find((d) => d.qid === snapId);
+      check("snapshot keeps purge", snap && snap.options.purge === true);
+      jobsSnap.cancel(snapId);
+      const jobsBack = makeJobs(() => vault, { forceCopy: true });
+      jobsBack.restore([snap, { ...snap, qid: "x", source: { ...snap.source, path: purgeKeep }, options: { ...snap.options, deleteOriginal: false } }]);
+      await idle(jobsBack);
+      const back = jobsBack.list().find((j) => j.detail === purgeLater);
+      const backKeep = jobsBack.list().find((j) => j.source && j.source.path === purgeKeep);
+      check("restored job still deletes for good", back && back.status === "done" && back.options.purge === true && !fs.existsSync(purgeLater) && jobsBack.trashed.length === 0, JSON.stringify(back && (back.error || back.status)));
+      check("restored purge without Xoá bản gốc is dropped", backKeep && backKeep.options.purge === false && fs.existsSync(purgeKeep));
+      fs.rmSync(purgeHeld, { force: true });
+      fs.rmSync(purgeKeep, { force: true });
+    }
+
+    // Thẻ Sub: "Video có phụ đề sẵn" set by hand at import or later; subtitle tracks that could not be kept set it too
+    {
+      const findItem = async (title) => (await vault.listItems()).find((it) => it.title === title);
+      const plain = writeVideo(src, "sub-none.mp4", crypto.randomBytes(9000));
+      const marked = writeVideo(src, "sub-burnt.mp4", crypto.randomBytes(9000));
+      const withFile = writeVideo(src, "sub-file.mp4", crypto.randomBytes(9000));
+      const withFileSrt = path.join(src, "sub-file.srt");
+      fs.writeFileSync(withFileSrt, "1\n00:00:01,000 --> 00:00:02,000\nXin chào\n");
+      const jobsSub = makeJobs(() => vault, { forceCopy: true });
+      jobsSub.enqueueImport([
+        { path: plain, title: "sub-none" },
+        { path: marked, title: "sub-burnt", subMark: true },
+        { path: withFile, title: "sub-file", subtitles: [withFileSrt] }
+      ]);
+      const queued = jobsSub.list().find((j) => j.source && j.source.path === marked);
+      check("sub mark: the dialog's choice goes with the job", queued && queued.source.subMark === true);
+      const snap = jobsSub.snapshot().find((d) => d.source && d.source.path === marked);
+      check("sub mark: kept in the saved queue", snap && snap.source.subMark === true);
+      await idle(jobsSub);
+      const iPlain = await findItem("sub-none");
+      const iMarked = await findItem("sub-burnt");
+      const iFile = await findItem("sub-file");
+      check("sub mark: off without subtitles or a mark", iPlain && iPlain.subMark === false && iPlain.subtitles.length === 0);
+      check("sub mark: set by hand at import", iMarked && iMarked.subMark === true);
+      check("sub mark: a subtitle file needs no mark", iFile && iFile.subtitles.length === 1 && iFile.subMark === false);
+      let after = await vault.updateMeta(iPlain.id, { subMark: true });
+      check("sub mark: turned on later", after.subMark === true && (await findItem("sub-none")).subMark === true);
+      after = await vault.updateMeta(iPlain.id, { subMark: false });
+      const raw = await vault.readMeta(iPlain.id);
+      check("sub mark: turned off leaves nothing in the meta", after.subMark === false && !("subMark" in raw));
+      after = await vault.updateMeta(iMarked.id, { title: "sub-burnt-2" });
+      check("sub mark: other edits keep it", after.subMark === true);
+      after = await vault.updateMeta(iMarked.id, { subMark: "yes" });
+      check("sub mark: only true / false change it", after.subMark === true);
+
+      // Subtitle tracks inside the file: kept as SRT (no mark needed), or none could be kept (pictures) = marked.
+      const textSubs = writeVideo(src, "sub-text.mkv", crypto.randomBytes(9000));
+      const pictureSubs = writeVideo(src, "sub-pgs.mkv", crypto.randomBytes(9000));
+      const probeSubs = async (file) => ({ duration: 12.5, width: 1280, height: 720, videoCodec: "h264", subtitles: [{ index: 2, codec: file.includes("pgs") ? "hdmv_pgs_subtitle" : "subrip" }] });
+      const encoder = { extractSubtitles: async ({ src: from }) => (from.includes("pgs") ? [] : [{ buffer: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nA\n"), name: "sub-text.srt" }]) };
+      const jobsTracks = makeJobs(() => vault, { forceCopy: true, probe: probeSubs, encoder });
+      jobsTracks.enqueueImport([{ path: textSubs, title: "sub-text" }, { path: pictureSubs, title: "sub-pgs" }]);
+      await idle(jobsTracks);
+      const iText = await findItem("sub-text");
+      const iPgs = await findItem("sub-pgs");
+      check("sub mark: text tracks become subtitle files", iText && iText.subtitles.length === 1 && iText.subMark === false, JSON.stringify(jobsTracks.list().map((j) => j.error)));
+      check("sub mark: picture tracks that cannot be kept mark the video", iPgs && iPgs.subtitles.length === 0 && iPgs.subMark === true, JSON.stringify(iPgs));
+    }
+
     // downloads straight into the vault: <vault>/.incoming sources are allowed and deleted for good (no trash)
     const incoming = path.join(vaultDir, store.INCOMING_DIR);
     fs.mkdirSync(incoming, { recursive: true });
@@ -527,6 +640,31 @@ function writeVideo(dir, name, bytes) {
     fs.renameSync(swapDir, path.join(vaultDir, ".tmp", `${swapItem.id}.old`));
     await vault.cleanupTemp();
     check("crash between swap renames: old item restored", fs.existsSync(swapDir) && (await vault.listItems()).some((it) => it.id === swapItem.id));
+    // QA-03: the rename back fails (a file inside is held) -> the only copy stays in .tmp, never deleted with it.
+    fs.mkdirSync(path.join(vaultDir, ".tmp"), { recursive: true });
+    const heldOld = path.join(vaultDir, ".tmp", `${swapItem.id}.old`);
+    fs.renameSync(swapDir, heldOld);
+    const heldName = fs.readdirSync(heldOld).find((n) => fs.statSync(path.join(heldOld, n)).isFile());
+    const heldFd = fs.openSync(path.join(heldOld, heldName), "r");
+    fs.mkdirSync(path.join(vaultDir, ".tmp", "junk-of-a-job"), { recursive: true });
+    await vault.cleanupTemp();
+    const keptWhileHeld = fs.existsSync(heldOld) && !fs.existsSync(path.join(vaultDir, ".tmp", "junk-of-a-job"));
+    fs.closeSync(heldFd);
+    check("swap restore fails (file held) -> the copy stays in .tmp, the rest goes", keptWhileHeld, String(fs.existsSync(heldOld)));
+    await vault.cleanupTemp();
+    check("next open puts it back", fs.existsSync(swapDir) && !fs.existsSync(path.join(vaultDir, ".tmp")));
+    // QA-03: an original renamed into the Kho before a crash whose old place is taken now -> back under "(2)".
+    const fastDir = path.join(vaultDir, ".tmp", "a".repeat(32));
+    fs.mkdirSync(fastDir, { recursive: true });
+    const placeDir = path.join(root, "fast-origin");
+    fs.mkdirSync(placeDir, { recursive: true });
+    const takenPlace = path.join(placeDir, "Phim gốc.mp4");
+    fs.writeFileSync(takenPlace, "a new file with the same name");
+    fs.writeFileSync(path.join(fastDir, "Phim gốc.mp4"), "the original bytes");
+    fs.writeFileSync(path.join(fastDir, store.ORIGIN_FILE || "origin.json"), JSON.stringify({ from: takenPlace, file: "Phim gốc.mp4" }));
+    await vault.cleanupTemp();
+    check("original whose place is taken goes back as “(2)”, the new file untouched",
+      fs.readFileSync(path.join(placeDir, "Phim gốc (2).mp4"), "utf8") === "the original bytes" && fs.readFileSync(takenPlace, "utf8") === "a new file with the same name" && !fs.existsSync(path.join(vaultDir, ".tmp")));
 
     // --- decrypt everything + remove the lock ------------------------------------------------------------
     const countBefore = (await vault.listItems()).length;

@@ -354,10 +354,11 @@ function render(options = {}) {
     reuseMainPlayerVideo = false;
   }
   const steady = steadyKeys(root);
-  // The same dialog, drawn exactly as before (a background tick: a vault move, download progress): it stays the
-  // same DOM and only the screen behind it is redrawn, so an open <select> list in it does not close, typing
-  // (Vietnamese IME) is not cut and nothing in it flashes.
-  const keptOverlays = sameDialog && overlays === lastRenderedOverlays && replaceAroundOverlays(head, tail);
+  // The same dialog still open: it keeps its DOM and only the screen behind it is redrawn. Drawn exactly as before
+  // (a background tick: a vault move, download progress) it is left alone; changed (a box ticked, a row added) it is
+  // patched in place (morphOverlays), so every list in it keeps its scroll, an open <select> does not close, typing
+  // (Vietnamese IME) is not cut, the row under the mouse keeps its hover and nothing in it flashes or animates again.
+  const keptOverlays = sameDialog && replaceAroundOverlays(head, tail) && (overlays === lastRenderedOverlays || morphOverlays(overlays));
   if (!keptOverlays) root.innerHTML = `<div class="shell">${head}<!--overlays-->${overlays}<!--/overlays-->${tail}</div>`;
   lastRenderedOverlays = overlays;
   markSteady(root, steady);
@@ -375,16 +376,9 @@ function render(options = {}) {
 /** Redraws everything in the shell but the dialogs (between the <!--overlays--> markers), which stay untouched.
  *  False when the last render did not leave the markers (then the caller redraws the whole shell). */
 function replaceAroundOverlays(head, tail) {
-  const shell = root.firstElementChild;
-  if (!shell || !shell.classList.contains("shell")) return false;
-  let start = null;
-  let end = null;
-  for (const node of shell.childNodes) {
-    if (node.nodeType !== Node.COMMENT_NODE) continue;
-    if (node.data === "overlays") start = node;
-    else if (node.data === "/overlays") end = node;
-  }
-  if (!start || !end || start.compareDocumentPosition(end) !== Node.DOCUMENT_POSITION_FOLLOWING) return false;
+  const marks = overlayMarkers();
+  if (!marks) return false;
+  const { shell, start, end } = marks;
   const fragment = (html) => {
     const t = document.createElement("template");
     t.innerHTML = html;
@@ -394,6 +388,35 @@ function replaceAroundOverlays(head, tail) {
   while (end.nextSibling) end.nextSibling.remove();
   start.before(fragment(head));
   end.after(fragment(tail));
+  return true;
+}
+
+/** The <!--overlays--> / <!--/overlays--> markers of the shell (null when the last render did not leave them). */
+function overlayMarkers() {
+  const shell = root.firstElementChild;
+  if (!shell || !shell.classList.contains("shell")) return null;
+  let start = null;
+  let end = null;
+  for (const node of shell.childNodes) {
+    if (node.nodeType !== Node.COMMENT_NODE) continue;
+    if (node.data === "overlays") start = node;
+    else if (node.data === "/overlays") end = node;
+  }
+  if (!start || !end || start.compareDocumentPosition(end) !== Node.DOCUMENT_POSITION_FOLLOWING) return null;
+  return { shell, start, end };
+}
+
+/**
+ * Brings the open dialogs (between the overlay markers) up to date with new HTML by changing only what differs:
+ * nodes that are still the same stay the same nodes. Ticking a box in a long list used to redraw the whole dialog,
+ * which threw every list back to the top and made the row under the mouse flash. False: no markers to work in.
+ */
+function morphOverlays(html) {
+  const marks = overlayMarkers();
+  if (!marks) return false;
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  morphRange(marks.shell, marks.start, marks.end, [...t.content.childNodes]);
   return true;
 }
 
@@ -942,7 +965,7 @@ function renderDownloadRow(item) {
     : isFailed
     ? `<span class="row-meta is-danger">${escapeHtml(failure.message)}</span>`
     : vaultRow && vaultRow.error
-      ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)} File đã lưu ở thư mục tải.</span>`
+      ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)}${item.output && !/[\\/]\.incoming[\\/]/i.test(item.output) ? " File đã lưu ở thư mục tải." : ""}</span>`
     : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>${isDone ? missingSegmentsLine(item) : ""}`;
   const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued && Number(item.notBefore) > Date.now() ? progressBar(percent, "is-warn") : isQueued ? progressBar(0) : blockedRow ? progressBar(percent, "is-warn") : "";
   const logOpen = state.download.expandedLogId === item.id;
@@ -1031,7 +1054,7 @@ function missingReviewText(item) {
   const when = until ? ` lúc ${formatTimeOfDay(until)}` : " sau 1 phút";
   return item.toVault
     ? `Chưa chuyển vào Kho riêng. Không chọn gì thì tự Vẫn lưu${when}, Kho riêng sẽ hỏi lại.`
-    : `Không chọn gì thì tự Vẫn lưu${when}. Xoá video: phần đã tải được giữ, Thử lại chỉ tải phần thiếu.`;
+    : `Không chọn gì thì tự Vẫn lưu${when}. Xoá video${state.settings?.skipRecycleBin === true ? " (xoá hẳn, không qua Thùng rác)" : " (vào Thùng rác)"}: phần đã tải được giữ, Thử lại chỉ tải phần thiếu.`;
 }
 
 function renderDownloadFooter() {
@@ -1168,7 +1191,7 @@ function captureDupReplaceHint(m, toVault) {
   if (m.state === "active") return "Bản cũ đang tải sẽ bị huỷ ngay.";
   if (m.state === "vault-pending") return "Bản cũ đang chờ vào Kho riêng sẽ bị huỷ ngay.";
   if (m.state === "in-vault") return toVault ? "Bản cũ bị xoá khỏi Kho riêng khi bản mới đã vào Kho." : "Bản cũ bị xoá khỏi Kho riêng khi bản mới tải xong (Kho cần đang mở).";
-  return "File cũ vào Thùng rác khi bản mới tải xong.";
+  return state.settings?.skipRecycleBin === true ? "File cũ bị xoá hẳn khi bản mới tải xong, không lấy lại được." : "File cũ vào Thùng rác khi bản mới tải xong.";
 }
 
 function renderCaptureDup(capture) {
@@ -1456,6 +1479,7 @@ function renderLookSettings(mode, s) {
 function renderDownloadSettings(s, parallel, conns) {
   const notify = s.notifyOnComplete !== false;
   const keepAwake = s.keepAwakeUntilDone !== false;
+  const skipBin = s.skipRecycleBin === true;
   const closeAction = ["hide", "quit"].includes(s.closeAction) ? s.closeAction : "ask";
   const dir = currentDownloadDir();
   return `
@@ -1484,6 +1508,10 @@ function renderDownloadSettings(s, parallel, conns) {
     <div class="setting-row">
       <div class="setting-text"><span class="setting-label">Giữ máy chạy tới khi xong</span><span class="setting-hint">Cho cả Tải xuống và Kho riêng: máy không tự ngủ khi còn việc, khoá máy hay tắt màn hình vẫn chạy tiếp; tự tắt khi hết việc. Gập nắp laptop hoặc bấm Ngủ thì vẫn dừng.</span></div>
       <button type="button" class="switch ${keepAwake ? "is-on" : ""}" role="switch" aria-checked="${keepAwake}" aria-label="Giữ máy chạy tới khi xong" data-action="toggle-keep-awake"><span class="switch-knob"></span></button>
+    </div>
+    <div class="setting-row">
+      <div class="setting-text"><span class="setting-label">Xoá hẳn file, không qua Thùng rác</span><span class="setting-hint">Cho cả Tải xuống và Kho riêng: video bấm “Xoá video” khi thiếu đoạn, bản cũ khi tải lại, bản gốc đã chuyển vào Kho (đổi được cho từng lần trong hộp Chuyển vào Kho). Ổ trống ngay, không lấy lại được.</span></div>
+      <button type="button" class="switch ${skipBin ? "is-on" : ""}" role="switch" aria-checked="${skipBin}" aria-label="Xoá hẳn file, không qua Thùng rác" data-action="toggle-skip-bin"><span class="switch-knob"></span></button>
     </div>
     <div class="setting-row">
       <div class="setting-text"><span class="setting-label" id="closeActionLabel">Khi bấm nút đóng lúc đang có việc</span><span class="setting-hint">${escapeHtml(closeActionHint(closeAction))}</span></div>
@@ -2817,6 +2845,7 @@ document.addEventListener("click", async (event) => {
   if (action === "toggle-save-resume") return updateSettings({ saveResume: state.settings?.saveResume === false });
   if (action === "clear-recent") return clearRecentHistory();
   if (action === "toggle-keep-awake") return updateSettings({ keepAwakeUntilDone: !(state.settings?.keepAwakeUntilDone !== false) });
+  if (action === "toggle-skip-bin") return updateSettings({ skipRecycleBin: !(state.settings?.skipRecycleBin === true) });
   if (action === "set-close-action") return updateSettings({ closeAction: actionEl.dataset.value });
   if (action === "new-pairing-code") return ensurePairingCode(true);
   if (action === "open-extension-folder") {
@@ -3422,8 +3451,22 @@ function morphKey(node) {
   return node.getAttribute("data-download-row") || node.getAttribute("data-morph-key") || "";
 }
 
+// Classes code adds after a render that a patch must keep (is-steady: the entrance animation does not play again).
+const MORPH_KEEP_CLASSES = ["is-steady"];
+
+// Same kind of node, so it can be patched instead of swapped. A vault thumbnail slot for another picture is a new
+// slot (it starts empty and the thumbnail code fills it); a player or image with another source is a new one.
+function morphSameKind(from, to) {
+  if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName || morphKey(from) !== morphKey(to)) return false;
+  if (from.nodeType !== Node.ELEMENT_NODE) return true;
+  if (from.getAttribute("data-vault-thumb") !== to.getAttribute("data-vault-thumb")) return false;
+  if (/^(VIDEO|AUDIO|IMG)$/.test(from.nodeName) && from.getAttribute("src") !== to.getAttribute("src")) return false;
+  if (from.nodeName === "INPUT" && (from.getAttribute("type") || "") !== (to.getAttribute("type") || "")) return false;
+  return true;
+}
+
 function morphNode(from, to) {
-  if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName || morphKey(from) !== morphKey(to)) {
+  if (!morphSameKind(from, to)) {
     from.replaceWith(to);
     return;
   }
@@ -3431,31 +3474,67 @@ function morphNode(from, to) {
     if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
     return;
   }
-  // A field being typed in keeps what the user typed (its value attribute is only the default anyway).
+  // A field being typed in keeps what the user typed (its value attribute is only the default anyway; resetting it
+  // would also cut a Vietnamese IME word half way).
   const typing = from === document.activeElement && (from.nodeName === "INPUT" || from.nodeName === "TEXTAREA");
   for (const { name } of [...from.attributes]) {
     if (!to.hasAttribute(name)) from.removeAttribute(name);
   }
   for (const { name, value } of [...to.attributes]) {
     if (typing && name === "value") continue;
-    if (from.getAttribute(name) !== value) from.setAttribute(name, value);
+    if (name === "class") {
+      const keep = MORPH_KEEP_CLASSES.filter((c) => from.classList.contains(c) && !to.classList.contains(c));
+      const next = keep.length ? `${value} ${keep.join(" ")}` : value;
+      if (from.getAttribute("class") !== next) from.setAttribute("class", next);
+    } else if (from.getAttribute(name) !== value) {
+      from.setAttribute(name, value);
+    }
   }
-  if (from.nodeName === "INPUT" && (from.type === "checkbox" || from.type === "radio") && from.checked !== to.hasAttribute("checked")) from.checked = to.hasAttribute("checked");
-  if (typing && from.nodeName === "TEXTAREA") return;
+  const tag = from.nodeName;
+  if (tag === "INPUT") {
+    // The live state, not only the attribute (a box the user touched no longer follows its attribute).
+    if (from.type === "checkbox" || from.type === "radio") {
+      if (from.checked !== to.hasAttribute("checked")) from.checked = to.hasAttribute("checked");
+    } else if (!typing && from.type !== "file") {
+      const value = to.getAttribute("value") ?? "";
+      if (from.value !== value) from.value = value;
+    }
+    return;
+  }
+  if (tag === "TEXTAREA") {
+    if (typing) return;
+    morphChildren(from, to);
+    if (from.value !== to.value) from.value = to.value;
+    return;
+  }
+  // Filled in after the render (a vault thumbnail <img>; a player, a canvas): the same slot keeps what it holds.
+  if (from.hasAttribute("data-vault-thumb") || tag === "VIDEO" || tag === "AUDIO" || tag === "CANVAS") return;
   morphChildren(from, to);
+  if (tag === "SELECT") {
+    const index = [...to.options].findIndex((o) => o.hasAttribute("selected"));
+    const want = index === -1 ? (from.options.length ? 0 : -1) : index;
+    if (from.selectedIndex !== want) from.selectedIndex = want;
+  }
 }
 
 function morphChildren(from, to) {
-  const wanted = [...to.childNodes];
+  morphRange(from, null, null, [...to.childNodes]);
+}
+
+/**
+ * The children of parent between `after` and `before` (null: from the first / to the last) become `wanted`:
+ * matched by key (data-download-row, data-morph-key) or by position, patched, and only the rest added or removed.
+ */
+function morphRange(parent, after, before, wanted) {
   const byKey = new Map();
-  for (const child of from.childNodes) {
-    const key = morphKey(child);
-    if (key) byKey.set(key, child);
+  for (let n = after ? after.nextSibling : parent.firstChild; n && n !== before; n = n.nextSibling) {
+    const key = morphKey(n);
+    if (key) byKey.set(key, n);
   }
-  let index = 0;
+  let cursor = after ? after.nextSibling : parent.firstChild; // the next old node to reuse
   for (const want of wanted) {
+    const current = cursor && cursor !== before ? cursor : null;
     const key = morphKey(want);
-    const current = from.childNodes[index] || null;
     let match = null;
     if (key) {
       match = byKey.get(key) || null;
@@ -3464,14 +3543,19 @@ function morphChildren(from, to) {
       match = current;
     }
     if (match) {
-      if (match !== current) from.insertBefore(match, current);
+      if (match !== current) parent.insertBefore(match, current || before);
+      cursor = match.nextSibling;
       morphNode(match, want);
     } else {
-      from.insertBefore(want, current);
+      parent.insertBefore(want, current || before);
+      cursor = current || before;
     }
-    index += 1;
   }
-  while (from.childNodes.length > index) from.lastChild.remove();
+  while (cursor && cursor !== before) {
+    const next = cursor.nextSibling;
+    cursor.remove();
+    cursor = next;
+  }
 }
 
 function applyDownloadResult(result = {}) {

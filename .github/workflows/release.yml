@@ -70,6 +70,13 @@ jobs:
           node scripts/test-tv-api.js
           node scripts/test-recorder.js
           node scripts/test-audio-tools.js
+          node scripts/test-discard-file.js
+          # Every dialog is known to the modal test (its app part runs locally: it needs the dev app on a desktop).
+          node scripts/test-modal-stability.js --static
+          # The download queue is read after every declaration of main.js (1.9.0 lost it at each start); app part local.
+          node scripts/test-download-queue.js --static
+          node scripts/test-safe-json.js
+          node scripts/test-keep-awake.js
           python engine/downloader/test_fastdl.py
 
       - name: Build installer and portable app

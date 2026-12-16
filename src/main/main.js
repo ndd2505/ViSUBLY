@@ -25,6 +25,9 @@ const { TvStreamer } = require("./tv-stream");
 const { TvPreviewStore } = require("./tv-preview");
 const { createAfterAll, powerCommand } = require("./after-all");
 const { createBackgroundTray } = require("./background-tray");
+const { discardFile } = require("./discard-file");
+const { readJsonFile, keepAside, writeJsonAtomic } = require("./safe-json");
+const { createKeepAwake } = require("./keep-awake");
 
 // Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
 // before the app is ready; "stream" lets <video> request byte ranges (seeking).
@@ -42,6 +45,9 @@ let downloadPowerBlockerId = null;
 const downloadBusyStatuses = new Set(["queued", "active", "preparing", "muxing", "recording"]);
 let airplayPowerBlockerStopTimer = null;
 let appQuitting = false;
+// settings.json held at start (loadSettings): not written over this run until the user changes a setting. Declared
+// up here: loadSettings runs while main.js is still being read.
+let settingsReadOnly = false;
 let afterAll = null; // "Khi xong tất cả" (after-all.js), created once the queues exist
 
 // Runtime data root: VISUBLY_RUNTIME_DIR > packaged userData (%APPDATA%\Visubly Studio) > <projectRoot>/.runtime (dev).
@@ -59,6 +65,9 @@ const runtimePaths = {
 const engineTempDir = path.join(runtimePaths.temp, "engine");
 const settingsPath = path.join(runtimePaths.userData, "settings.json");
 const mainLogPath = path.join(runtimePaths.logs, "main.log");
+// The PC really stays awake while work runs (keep-awake.js: SYSTEM request through visubly-upscaler.exe). Declared
+// before the vault / upscale set-up below, which take it.
+const keepAwake = createKeepAwake({ helperPath: resolveUpscalerPath(), log: (level, message) => logMain(level, message) });
 // Queue written by pre-1.0 dev builds; copied (never moved) into the new data dir on first run.
 const legacyQueuePath =
   process.platform === "win32" ? path.join("D:\\", "Projects", "ViSUBLY", ".runtime", "user-data", "download-queue.json") : "";
@@ -105,6 +114,10 @@ const defaultSettings = Object.freeze({
   notifyOnComplete: true,
   // "Giữ máy chạy tới khi xong": no system sleep while downloads or vault jobs run (screen may turn off / lock).
   keepAwakeUntilDone: true,
+  // "Xoá hẳn file, không qua Thùng rác" (16/12): files the app throws away are deleted for good: a download removed
+  // with "Xoá video", the older copy replaced by a re-download, the original after a transfer into the Kho (there it
+  // is the default of the dialog's box, chosen per transfer). discard-file.js.
+  skipRecycleBin: false,
   // The window's X while work runs (downloads, Kho riêng, upscale): "ask" (dialog), "hide" (keep running from the
   // notification area, background-tray.js) or "quit" (stop it; the vault queue and downloads go on at the next start).
   // With nothing running X always quits.
@@ -239,7 +252,7 @@ airplayServer.configure({ dataDir: runtimePaths.userData, iconPath: path.join(pr
   settings = loadSettings(legacy);
   applySettingsToQueue();
   applyThemeSource();
-  loadDownloadQueue();
+  // loadDownloadQueue() runs at the end of this file, once every constant it reaches exists.
 }
 
 // themeSource drives prefers-color-scheme in the renderer and native widgets (scrollbars, dialogs).
@@ -328,6 +341,8 @@ function createWindow() {
   });
   // Shown again (tray click, second launch, a notification, a link from Chrome): the tray icon goes.
   mainWindow.on("show", () => { if (backgroundTray) backgroundTray.hide(); });
+  // Windows shuts down, restarts or signs out: Electron sends no before-quit then, so its saving happens here (QA-13).
+  mainWindow.on("session-end", saveForSessionEnd);
   // Hidden "Ghi từ trình phát" page windows must not keep the app running once the main window is gone.
   mainWindow.on("closed", () => { if (pageRecorder) pageRecorder.cancelAll(); setVolumeKeys(false); });
   // A reload starts the page with no video: give the volume keys back until it asks again.
@@ -563,9 +578,13 @@ ipcMain.handle("watch:clear", () => watchState.clear());
 // One-off move of the old renderer list (localStorage, 3 entries) into the shared store.
 ipcMain.handle("watch:importOld", (_event, entries) => watchState.importEntries(entries, libraryId));
 watchState.on("changed", () => sendToRenderer("watch:changed", {}));
+// "Khởi động lại ngay": the same way out as a confirmed close (work is kept for the next start), then the app starts
+// again. 1.9.0 called app.quit() straight away: before-quit shut the Kho, the Chrome bridge and the downloads down,
+// then the close dialog cancelled the quit and the app went on half stopped (QA-01, 16/12).
 ipcMain.handle("app:relaunch", () => {
-  app.relaunch();
-  app.quit();
+  relaunchAfterQuit = true;
+  logMain("info", "Restarting (Khởi động lại ngay).");
+  quitNow();
 });
 
 app.on("child-process-gone", (_event, details) => {
@@ -593,6 +612,7 @@ const upscale = gotSingleInstanceLock
       ffmpegPath,
       ffprobePath: resolveFfprobePath(),
       upscalerPath: resolveUpscalerPath(),
+      keepAwake,
       gpuSummary: () => (enhanceState.support ? { gpu: enhanceState.support.gpu, driver: enhanceState.support.driver } : {}),
       getDownloadDir: () => settings.downloadDir,
       getMainWindow: () => mainWindow,
@@ -614,6 +634,8 @@ const vaultApi = gotSingleInstanceLock
       scanVideoFolder: (dir) => scanVideoFolder(dir, { recursive: true }),
       findSubtitle: (videoPath) => findMatchingSubtitleFile(videoPath),
       getMainWindow: () => mainWindow,
+      focusWindow: () => focusMainWindow(),
+      keepAwake,
       sendToRenderer,
       log: logMain,
       notificationIcon: notificationIconPath,
@@ -705,8 +727,21 @@ function downloadCloseInfo() {
   return { kind: "download", count: busy.length, running: running.length, percent: Math.floor(percent) };
 }
 
+/**
+ * The session ends (shut down / restart / sign out) and the process is about to be ended by Windows: everything that
+ * before-quit would save is written now, synchronously. Running downloads come back queued at the next start
+ * (restoreDownloadItem); half-done Kho encodes continue from their .resume file ("Nén tiếp").
+ */
+function saveForSessionEnd() {
+  logMain("info", "Windows is ending the session (shut down, restart or sign out): saving the queues.");
+  try { watchState.flush(); } catch {}
+  try { if (vaultApi) vaultApi.saveNow(); } catch {}
+  if (gotSingleInstanceLock) persistDownloadQueue();
+}
+
 /** Stops what runs (the vault keeps its queue and half-done encodes) and quits. */
 let quitting = null;
+let relaunchAfterQuit = false;
 function quitNow() {
   if (quitting) return quitting;
   closeConfirmed = true;
@@ -714,6 +749,8 @@ function quitNow() {
   quitting = Promise.all([upscale ? upscale.cancelForQuit() : null, vaultApi ? vaultApi.stopForQuit() : null])
     .catch(() => {})
     .then(() => {
+      // Armed only now that nothing can cancel the quit.
+      if (relaunchAfterQuit) app.relaunch();
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
       else app.quit();
     });
@@ -730,7 +767,7 @@ function backgroundStatus() {
   const d = downloadCloseInfo();
   const u = upscale ? upscale.closeInfo() : null;
   return {
-    vault: v ? { count: v.count, percent: v.percent, etaSec: v.etaSec, paused: Boolean(vaultApi.jobsPaused && vaultApi.jobsPaused()) } : null,
+    vault: v ? { count: v.count, percent: v.percent, etaSec: v.etaSec, paused: Boolean(vaultApi.jobsPaused && vaultApi.jobsPaused()), locked: Boolean(v.locked) } : null,
     downloads: d ? { active: d.running, queued: d.count - d.running, percent: d.percent } : null,
     upscale: u ? { percent: u.percent, etaSec: u.etaSec } : null
   };
@@ -835,6 +872,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  keepAwake.dispose();
   if (backgroundTray) backgroundTray.hide();
   watchState.flush();
   setVolumeKeys(false);
@@ -1422,6 +1460,7 @@ function startAirplayPowerBlocker(reason) {
   }
 
   airplayPowerBlockerId = powerSaveBlocker.start(airplayPowerBlockerMode);
+  keepAwake.hold("remote", true);
   broadcastAirplayPowerState(reason);
 }
 
@@ -1449,6 +1488,7 @@ function stopAirplayPowerBlocker(reason) {
     powerSaveBlocker.stop(airplayPowerBlockerId);
     airplayPowerBlockerId = null;
   }
+  keepAwake.hold("remote", false);
 
   broadcastAirplayPowerState(reason);
 }
@@ -2554,13 +2594,14 @@ function resolveMissingReview(id, choice) {
   if (choice === "delete") {
     item.missing.review = "deleted";
     const file = item.output;
+    const forGood = settings.skipRecycleBin === true;
     if (file && /[\\/]\.incoming[\\/]/.test(file)) removeFileWithRetry(file); // vault staging: unencrypted, no bin
-    else if (file) shell.trashItem(file).catch(() => removeFileWithRetry(file));
+    else if (file) throwAwayFile(file, { fallbackPurge: true }).catch(() => removeFileWithRetry(file));
     item.status = "failed";
     item.phase = "failed";
     item.error = "Missing parts: the video was deleted (Xoá video).";
     item.fileSize = 0;
-    appendDownloadLog(item, "Missing parts: the video was deleted (Xoá video); the parts stay, Thử lại fetches only what is missing.");
+    appendDownloadLog(item, `Missing parts: the video was deleted (Xoá video${forGood ? ", for good: Xoá hẳn file is on" : ", to the Recycle Bin"}); the parts stay, Thử lại fetches only what is missing.`);
   } else {
     item.missing.review = choice === "keep" ? "kept" : "auto";
     appendDownloadLog(item, choice === "keep" ? "Missing parts: kept (Vẫn lưu)." : "Missing parts: kept on its own (Vẫn lưu).");
@@ -2850,7 +2891,8 @@ function markDownloadDone(item) {
 // While the job runs the row says so; done -> the row and its log file are removed (no trace of the title in
 // "Tải xuống" or logs/); error / cancel -> the file moves to the download folder and the row shows why.
 // "confirm": the Kho found over 5 minutes missing and waits for "Vẫn chuyển" in Tiến trình (vault-jobs CONFIRM).
-const vaultPendingStates = new Set(["handing-off", "queued", "running", "paused", "waiting-unlock", "moving-out", "confirm"]);
+// "waiting-drive": the drive that holds the file in .incoming was not there at start (QA-05): handed over when it is back.
+const vaultPendingStates = new Set(["handing-off", "queued", "running", "paused", "waiting-unlock", "moving-out", "confirm", "waiting-drive"]);
 
 function vaultHandoffPending(item) {
   return Boolean(item && item.toVault && item.status === "done" && item.vault && vaultPendingStates.has(item.vault.state));
@@ -3018,6 +3060,14 @@ function dropReplacedDownload(old, by) {
   pumpDownloadQueue();
 }
 
+/**
+ * Throws away a user's file: the Recycle Bin, or deleted for good when "Xoá hẳn file, không qua Thùng rác"
+ * (settings.skipRecycleBin) is on. fallbackPurge: delete it anyway when the Recycle Bin refuses it.
+ */
+function throwAwayFile(file, { fallbackPurge = false } = {}) {
+  return discardFile(file, { purge: settings.skipRecycleBin === true, trash: (f) => shell.trashItem(f), fallbackPurge });
+}
+
 /** The new copy is stored (download folder, or in the vault): remove the older one. */
 async function finishReplacing(item) {
   const rep = item.replaces;
@@ -3034,12 +3084,12 @@ async function finishReplacing(item) {
       if (old.output && fs.existsSync(old.output)) {
         // A copy left in the vault's staging folder is unencrypted: delete it for good rather than keep it in the bin.
         if (/[\\/]\.incoming[\\/]/.test(old.output)) await fs.promises.rm(old.output, { force: true });
-        else await shell.trashItem(old.output);
+        else await throwAwayFile(old.output);
       }
       downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== old.id);
       persistAndBroadcastDownloadState({ immediate: true });
     } else if (rep.kind === "file") {
-      if (fs.existsSync(rep.id)) await shell.trashItem(rep.id);
+      if (fs.existsSync(rep.id)) await throwAwayFile(rep.id);
     } else if (rep.kind === "vault") {
       if (!vaultApi || typeof vaultApi.removeReplacedItem !== "function") throw new Error("Kho riêng không dùng được.");
       await vaultApi.removeReplacedItem(rep.id);
@@ -3085,9 +3135,15 @@ const appStartedAt = Date.now();
 
 /**
  * Staging leftovers of an earlier run (download segments after a crash, files no row points to) hold
- * unencrypted video: delete whatever predates this launch and is not the output of a listed download.
+ * unencrypted video: delete what predates this launch and is not the output of a listed download, except a whole
+ * video without its row, which goes into the Kho (rescueStagingVideo). Nothing is touched when the queue did not
+ * come back cleanly: its videos may belong to the rows that were set aside.
  */
 async function cleanVaultStaging() {
+  if (!downloadQueueLoad.clean) {
+    logMain("warn", "Vault staging folders left as they are: the download queue did not come back cleanly.");
+    return;
+  }
   let dirs;
   try {
     dirs = await vaultApi.stagingDirs(); // a Kho on several drives: one staging folder per drive
@@ -3097,15 +3153,19 @@ async function cleanVaultStaging() {
   for (const dir of dirs) await cleanStagingDir(dir);
 }
 
+const STAGING_VIDEO_EXT = /\.(mp4|m4v|mkv|webm|mov|ts)$/i;
+
 async function cleanStagingDir(dir) {
   const keep = new Set(downloadQueue.items.filter((item) => item.toVault && item.output).map((item) => path.resolve(item.output).toLowerCase()));
+  // Copies already taken into the Kho whose deletion is still pending (vault-ipc sweepStagingLeftovers).
+  const takenIn = new Set((Array.isArray(settings.vaultStagingLeftovers) ? settings.vaultStagingLeftovers : []).map((p) => path.resolve(String(p)).toLowerCase()));
   // Parts of rows still waiting or failed: their next run (Thử lại) continues from them.
   const keepWork = new Set(downloadQueue.items.filter((item) => item.status !== "done").flatMap((item) => downloadWorkDirs(item).map((d) => path.basename(d).toLowerCase())));
-  const stale = async (target) => {
+  const statOf = async (target) => {
     try {
-      return (await fs.promises.stat(target)).mtimeMs < appStartedAt;
+      return await fs.promises.stat(target);
     } catch {
-      return false;
+      return null;
     }
   };
   let entries = [];
@@ -3114,35 +3174,133 @@ async function cleanStagingDir(dir) {
   } catch {
     return;
   }
+  let rescued = 0;
   for (const entry of entries) {
     const target = path.join(dir, entry.name);
     try {
       if (entry.isDirectory() && entry.name === ".extracting_video_tmp") {
         for (const sub of await fs.promises.readdir(target)) {
           if (keepWork.has(sub.toLowerCase())) continue;
-          if (await stale(path.join(target, sub))) await fs.promises.rm(path.join(target, sub), { recursive: true, force: true });
+          const st = await statOf(path.join(target, sub));
+          if (st && st.mtimeMs < appStartedAt) await fs.promises.rm(path.join(target, sub), { recursive: true, force: true });
         }
-      } else if (!keep.has(path.resolve(target).toLowerCase()) && (await stale(target))) {
-        await fs.promises.rm(target, { recursive: true, force: true });
+        continue;
       }
+      const key = path.resolve(target).toLowerCase();
+      if (keep.has(key)) continue;
+      const st = await statOf(target);
+      if (!st || st.mtimeMs >= appStartedAt) continue;
+      if (entry.isFile() && STAGING_VIDEO_EXT.test(entry.name) && !takenIn.has(key) && (await rescueStagingVideo(target, st))) {
+        rescued += 1;
+        continue;
+      }
+      await fs.promises.rm(target, { recursive: true, force: true });
     } catch (error) {
       logMain("warn", `Could not clean the vault staging folder: ${error.message}`);
     }
   }
+  if (rescued) {
+    logMain("warn", `Vault staging: ${rescued} finished video(s) without a download row were handed to the Kho again (Video khôi phục).`);
+    persistAndBroadcastDownloadState({ immediate: true });
+  }
 }
 
-/** After a restart: finished vault downloads whose import never completed are handed over again. */
+/** Seconds of a media file as ffprobe reads it; 0 when it cannot be read (a run cut short, not a video). */
+function probeDurationSec(file) {
+  const ffprobe = resolveFfprobePath();
+  if (!ffprobe) return Promise.resolve(0);
+  return new Promise((resolve) => {
+    let out = "";
+    const child = spawn(ffprobe, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, 15000);
+    child.stdout.on("data", (d) => { out += d; });
+    child.on("error", () => { clearTimeout(timer); resolve(0); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const seconds = Number.parseFloat(out);
+      resolve(code === 0 && Number.isFinite(seconds) ? seconds : 0);
+    });
+  });
+}
+
+/**
+ * A whole video in a staging folder that no download row knows (its row was lost, as in 1.9.0): never deleted, it
+ * comes back as a finished "Lưu thẳng vào Kho" row named "Video khôi phục <time>" and is handed to the Kho.
+ * False when the file is not a readable video (the caller deletes it).
+ */
+async function rescueStagingVideo(file, stat) {
+  if (!vaultApi) return false;
+  const seconds = await probeDurationSec(file);
+  if (!(seconds > 0)) return false;
+  if (downloadQueue.items.some((item) => item.output && path.resolve(item.output).toLowerCase() === path.resolve(file).toLowerCase())) return true;
+  const base = path.basename(file, path.extname(file));
+  const id = /^[0-9a-f-]{36}$/i.test(base) && !getDownloadItem(base) ? base : randomUUID();
+  const when = new Date(stat.mtimeMs);
+  const two = (n) => String(n).padStart(2, "0");
+  const item = normalizeDownloadItem({
+    id,
+    name: `Video khôi phục ${two(when.getDate())}/${two(when.getMonth() + 1)}/${when.getFullYear()} ${two(when.getHours())}:${two(when.getMinutes())}`,
+    type: "mp4",
+    output: file,
+    status: "done",
+    phase: "done",
+    finishedAt: when.toISOString(),
+    toVault: { format: settings.vaultFormat, quality: settings.vaultQuality, cover: false, group: "" }
+  });
+  markDownloadDone(item);
+  appendDownloadLog(item, "Recovered: a finished video was found in the Kho's waiting folder without its row; it goes to the Kho again.");
+  downloadQueue.items.push(item);
+  handOffToVault(item);
+  return true;
+}
+
+const STAGING_PATH_RE = /[\\/]\.incoming[\\/][^\\/]+$/i;
+
+/**
+ * After a restart: finished vault downloads whose import never completed are handed over again. A file whose
+ * waiting folder is not there (its drive is unplugged) waits for the drive instead of failing for good; a row that
+ * 1.9.0 marked failed that way while its file is back in .incoming is handed over again (QA-05, 16/12).
+ */
 function resumeVaultHandoffs() {
   cleanVaultStaging().catch(() => {});
   for (const item of downloadQueue.items) {
-    if (item.status !== "done" || !item.toVault || (item.vault && item.vault.state === "failed")) continue;
+    if (item.status !== "done" || !item.toVault) continue;
+    const failed = item.vault && item.vault.state === "failed";
+    if (failed && !(item.output && STAGING_PATH_RE.test(item.output) && fs.existsSync(item.output))) continue;
     if (!item.output || !fs.existsSync(item.output)) {
+      if (item.output && !fs.existsSync(path.dirname(item.output))) {
+        item.vault = { state: "waiting-drive", jobId: "", error: "" };
+        appendDownloadLog(item, "Vault: the drive of the Kho's waiting folder is not there; waiting for it.");
+        continue;
+      }
       item.vault = { state: "failed", jobId: "", error: "File tải về không còn trong thư mục chờ của Kho riêng." };
       continue;
     }
     handOffToVault(item);
   }
+  watchWaitingDrives();
   persistAndBroadcastDownloadState();
+}
+
+/** Rows waiting for their drive: checked every 15 s, handed over once the file can be seen again. */
+let waitingDriveTimer = null;
+function watchWaitingDrives() {
+  if (waitingDriveTimer) return;
+  const tick = () => {
+    const waiting = downloadQueue.items.filter((item) => item.vault && item.vault.state === "waiting-drive");
+    if (!waiting.length) {
+      clearInterval(waitingDriveTimer);
+      waitingDriveTimer = null;
+      return;
+    }
+    for (const item of waiting) {
+      if (!item.output || !fs.existsSync(item.output)) continue;
+      appendDownloadLog(item, "Vault: the drive is back; handed over again.");
+      handOffToVault(item);
+    }
+  };
+  waitingDriveTimer = setInterval(tick, 15000);
+  if (waitingDriveTimer.unref) waitingDriveTimer.unref();
 }
 
 function trimDoneItems() {
@@ -3382,7 +3540,11 @@ function flushDownloadState() {
   broadcastDownloadState();
 }
 
-/** The queue file keeps everything the window does not get (headers for retries, logs), written compact. */
+/**
+ * The queue file keeps everything the window does not get (headers for retries, logs), written compact.
+ * Written to a side file first and then renamed over the old one: a power cut while writing leaves the previous
+ * queue whole instead of half a file (a half file used to read as "no queue" on the next start).
+ */
 function persistDownloadQueue() {
   trimDoneItems();
   const data = {
@@ -3395,67 +3557,137 @@ function persistDownloadQueue() {
     localWorkers: downloadQueue.localWorkers,
     downloadDir: settings.downloadDir
   };
+  const text = JSON.stringify(data);
+  const side = `${downloadStatePath}.tmp`;
   try {
-    fs.writeFileSync(downloadStatePath, JSON.stringify(data), "utf8");
+    fs.writeFileSync(side, text, "utf8");
+    try {
+      fs.renameSync(side, downloadStatePath);
+    } catch {
+      // The file is held a moment (antivirus, backup): write it in place, as before.
+      fs.writeFileSync(downloadStatePath, text, "utf8");
+      fs.rmSync(side, { force: true });
+    }
   } catch (error) {
     logMain("warn", `Could not save the download queue: ${error.message}`);
   }
 }
 
-function loadDownloadQueue() {
+// How the queue came back at this start. Anything but a clean read (an unreadable file, rows that could not be
+// restored) keeps the vault staging folders untouched for this run: their videos may belong to the rows set aside.
+const downloadQueueLoad = { clean: true };
+
+function readQueueFile(file) {
   try {
-    if (!fs.existsSync(downloadStatePath)) return;
-    // Parallelism and workers now come from settings.json; only items are restored here.
-    const data = JSON.parse(fs.readFileSync(downloadStatePath, "utf8"));
-    downloadQueue.items = Array.isArray(data.items)
-      ? data.items.map((item) => {
-          const normalized = normalizeDownloadItem(item);
-          if (normalized.kind === "recording") {
-            // A recording lives in memory (recorder.js): an app restart ends it; never re-queue it as a download.
-            if (normalized.status !== "done" && normalized.status !== "canceled" && normalized.status !== "failed") {
-              normalized.status = "failed";
-              normalized.phase = "failed";
-              normalized.error = "ViSUBLY đã đóng khi đang ghi nên phần đã ghi bị bỏ.";
-            }
-            return normalized;
-          }
-          if (normalized.status === "muxing" && normalized.phase === "cover") {
-            // The download had finished; only the cover art step was cut short. The file is intact.
-            markDownloadDone(normalized);
-            for (const ext of [".cover.img", ".cover.jpg", ".cover.part"]) fs.rmSync(`${normalized.output}${ext}`, { force: true });
-            appendDownloadLog(normalized, "Recovered: the download was complete (cover art skipped).");
-          }
-          if (missingReviewPending(normalized)) {
-            // Closed while the row asked about missing parts: Vẫn lưu, as it would have after a minute.
-            normalized.missing.review = "auto";
-            removeDownloadWorkDirs(normalized);
-            appendDownloadLog(normalized, "Missing parts: kept on its own (Vẫn lưu) after a restart.");
-          }
-          if (normalized.status === "blocked" && !normalized.blocked) {
-            normalized.status = "queued";
-            normalized.phase = "queued";
-          }
-          if (["active", "preparing", "muxing"].includes(normalized.status)) {
-            normalized.status = "queued";
-            normalized.phase = "queued";
-            normalized.progress = 0;
-            appendDownloadLog(normalized, "Recovered from previous app session.");
-          }
-          // An interrupted run leaves a partial file that this app created; drop it so the retry reuses the name.
-          if (normalized.status !== "done") removePartialOutput(normalized);
-          return normalized;
-        })
-      : [];
-    megaQuotaUntil = Math.max(0, ...downloadQueue.items.filter((item) => item.type === "mega" && item.status === "queued").map((item) => Number(item.notBefore) || 0));
+    if (!fs.existsSync(file)) return null;
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps a copy of queue data that could not be used, next to the queue file, for a later rescue by hand. */
+function setQueueAside(label, content) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const target = path.join(path.dirname(downloadStatePath), `download-queue.${label}-${stamp}.json`);
+  try {
+    fs.writeFileSync(target, content, "utf8");
+    return target;
   } catch (error) {
-    logMain("warn", `Could not load download queue: ${error.message}`);
-    downloadQueue.items = [];
+    logMain("warn", `Could not keep the ${label} download queue data: ${error.message}`);
+    return "";
+  }
+}
+
+/** One saved row back into the queue, with what a restart means for it. Throws when the row cannot be used. */
+function restoreDownloadItem(item) {
+  const normalized = normalizeDownloadItem(item);
+  if (normalized.kind === "recording") {
+    // A recording lives in memory (recorder.js): an app restart ends it; never re-queue it as a download.
+    if (normalized.status !== "done" && normalized.status !== "canceled" && normalized.status !== "failed") {
+      normalized.status = "failed";
+      normalized.phase = "failed";
+      normalized.error = "ViSUBLY đã đóng khi đang ghi nên phần đã ghi bị bỏ.";
+    }
+    return normalized;
+  }
+  if (normalized.status === "muxing" && normalized.phase === "cover") {
+    // The download had finished; only the cover art step was cut short. The file is intact.
+    markDownloadDone(normalized);
+    for (const ext of [".cover.img", ".cover.jpg", ".cover.part"]) fs.rmSync(`${normalized.output}${ext}`, { force: true });
+    appendDownloadLog(normalized, "Recovered: the download was complete (cover art skipped).");
+  }
+  if (missingReviewPending(normalized)) {
+    // Closed while the row asked about missing parts: Vẫn lưu, as it would have after a minute.
+    normalized.missing.review = "auto";
+    removeDownloadWorkDirs(normalized);
+    appendDownloadLog(normalized, "Missing parts: kept on its own (Vẫn lưu) after a restart.");
+  }
+  if (normalized.status === "blocked" && !normalized.blocked) {
+    normalized.status = "queued";
+    normalized.phase = "queued";
+  }
+  if (["active", "preparing", "muxing"].includes(normalized.status)) {
+    normalized.status = "queued";
+    normalized.phase = "queued";
+    normalized.progress = 0;
+    appendDownloadLog(normalized, "Recovered from previous app session.");
+  }
+  // An interrupted run leaves a partial file that this app created; drop it so the retry reuses the name.
+  if (normalized.status !== "done") removePartialOutput(normalized);
+  return normalized;
+}
+
+/**
+ * The queue of the last run. Never all or nothing: a row that cannot be restored is set aside on its own (kept in
+ * download-queue.rejected-*.json) and the others come back. An unreadable file is kept as download-queue.bad-*.json
+ * and the copy of the last good start (download-queue.json.bak) is used instead. 1.9.0 lost every row, and with it the
+ * videos waiting for the Kho, when one row failed.
+ */
+function loadDownloadQueue() {
+  const backupPath = `${downloadStatePath}.bak`;
+  let data = readQueueFile(downloadStatePath);
+  if (!data && fs.existsSync(downloadStatePath)) {
+    downloadQueueLoad.clean = false;
+    let raw = "";
+    try { raw = fs.readFileSync(downloadStatePath, "utf8"); } catch {}
+    const kept = setQueueAside("bad", raw);
+    data = readQueueFile(backupPath);
+    logMain("warn", `The download queue could not be read${kept ? ` (kept as ${path.basename(kept)})` : ""}${data ? "; the copy from the last start is used" : ""}.`);
+  }
+  if (!data) return;
+  const rows = Array.isArray(data.items) ? data.items : [];
+  const restored = [];
+  const aside = [];
+  for (const row of rows) {
+    try {
+      restored.push(restoreDownloadItem(row));
+    } catch (error) {
+      aside.push(row);
+      logMain("warn", `A download row could not be restored and was set aside: ${error.message}`);
+    }
+  }
+  downloadQueue.items = restored;
+  if (aside.length) {
+    downloadQueueLoad.clean = false;
+    setQueueAside("rejected", JSON.stringify({ items: aside }));
+  }
+  try {
+    megaQuotaUntil = Math.max(0, ...restored.filter((item) => item.type === "mega" && item.status === "queued").map((item) => Number(item.notBefore) || 0));
+  } catch {
+    megaQuotaUntil = 0;
+  }
+  // A clean read is the copy to fall back on next time.
+  if (downloadQueueLoad.clean && fs.existsSync(downloadStatePath)) {
+    try { fs.copyFileSync(downloadStatePath, backupPath); } catch {}
   }
 }
 
 /** Downloads waiting or running + "Giữ máy chạy tới khi xong" on -> the system does not go to sleep. */
 function updateDownloadKeepAwake() {
   const busy = settings.keepAwakeUntilDone !== false && downloadQueue.items.some((item) => downloadBusyStatuses.has(item.status));
+  keepAwake.hold("downloads", busy);
   if (busy && downloadPowerBlockerId === null) {
     try { downloadPowerBlockerId = powerSaveBlocker.start("prevent-app-suspension"); } catch {}
   } else if (!busy && downloadPowerBlockerId !== null) {
@@ -3711,6 +3943,8 @@ function normalizeHeaderLines(headers) {
 // --- Settings ---
 function migrateLegacyQueue() {
   const result = { legacyFound: false, migrated: false };
+  // A runtime of its own (tests, a second profile) never takes the old dev queue: its rows would start downloading.
+  if (process.env.VISUBLY_RUNTIME_DIR) return result;
   if (!legacyQueuePath || !fs.existsSync(legacyQueuePath)) return result;
   result.legacyFound = true;
   if (path.resolve(legacyQueuePath).toLowerCase() === path.resolve(downloadStatePath).toLowerCase()) return result;
@@ -3745,6 +3979,7 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   next.segmentWorkers = clampInt(input.segmentWorkers, 1, 32, next.segmentWorkers);
   if (typeof input.notifyOnComplete === "boolean") next.notifyOnComplete = input.notifyOnComplete;
   if (typeof input.keepAwakeUntilDone === "boolean") next.keepAwakeUntilDone = input.keepAwakeUntilDone;
+  if (typeof input.skipRecycleBin === "boolean") next.skipRecycleBin = input.skipRecycleBin;
   if (closeActions.has(input.closeAction)) next.closeAction = input.closeAction;
   if (typeof input.saveResume === "boolean") next.saveResume = input.saveResume;
   if (typeof input.seasonalTheme === "boolean") next.seasonalTheme = input.seasonalTheme;
@@ -3761,29 +3996,35 @@ function sanitizeSettings(input = {}, base = defaultSettings) {
   return next;
 }
 
+// settings.json.bak = the last settings.json that read cleanly (taken at each start). A file that cannot be read is
+// kept as settings.unreadable-<time>.json and the .bak is used; one that stays held (EBUSY) is not replaced at all
+// this run (settingsReadOnly, at the top). 1.9.0 wrote the defaults over it after any error: the Kho folder, download
+// folder… were gone (QA-10).
+
 function loadSettings(legacy) {
-  let stored = null;
-  try {
-    if (fs.existsSync(settingsPath)) stored = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-  } catch (error) {
-    logMain("warn", `settings.json is unreadable; using defaults: ${error.message}`);
-    try {
-      fs.copyFileSync(settingsPath, `${settingsPath}.bak`);
-    } catch {
-      // Best effort.
-    }
+  const backupPath = `${settingsPath}.bak`;
+  const read = readJsonFile(settingsPath);
+  let stored = read.data && typeof read.data === "object" ? read.data : null;
+  if (read.error) {
+    const kept = read.busy ? "" : keepAside(settingsPath);
+    const backup = readJsonFile(backupPath);
+    if (backup.data && typeof backup.data === "object") stored = backup.data;
+    // Still held after the retries: probably fine on disk; this run does not write over it.
+    if (read.busy && !stored) settingsReadOnly = true;
+    logMain("warn", `settings.json is unreadable (${read.error.code || read.error.message})${kept ? `; kept as ${path.basename(kept)}` : ""}; ${stored ? "the copy from the last start is used" : "using defaults"}${settingsReadOnly ? " and it is left as it is" : ""}.`);
+  } else if (stored) {
+    try { fs.copyFileSync(settingsPath, backupPath); } catch {}
   }
-  const next = sanitizeSettings(stored && typeof stored === "object" ? stored : {}, defaultSettings);
+  const next = sanitizeSettings(stored || {}, defaultSettings);
   if (!next.downloadDir) next.downloadDir = defaultDownloadDir(legacy);
-  if (!stored || JSON.stringify(stored) !== JSON.stringify(next)) writeSettingsFile(next);
+  if (!settingsReadOnly && (read.error || !stored || JSON.stringify(stored) !== JSON.stringify(next))) writeSettingsFile(next);
   return next;
 }
 
 function writeSettingsFile(value) {
+  settingsReadOnly = false; // the user changed something: from now on their choice is what is kept
   try {
-    const tempPath = `${settingsPath}.tmp`;
-    fs.writeFileSync(tempPath, JSON.stringify(value, null, 2), "utf8");
-    fs.renameSync(tempPath, settingsPath);
+    writeJsonAtomic(settingsPath, value, { space: 2 });
   } catch (error) {
     logMain("error", `Could not save settings: ${error.message}`);
   }
@@ -4419,3 +4660,7 @@ function killProcessTree(child) {
   }
   child.kill("SIGTERM");
 }
+
+// The queue of the last run, restored last: the restore reaches helpers and constants from all over this file, and
+// called near the top it hit MISSING_RED_SEC before its declaration (1.9.0: every row was lost at each start).
+if (gotSingleInstanceLock) loadDownloadQueue();

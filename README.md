@@ -289,7 +289,7 @@ Developer notes on architecture, IPC and the bridge APIs, and the backlog are in
 
 ## Bundled third-party software
 
-- **FFmpeg 8.1** (GPL v3 build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), fetched by `scripts/fetch-ffmpeg.ps1`; source at [ffmpeg.org](https://ffmpeg.org/download.html)). Its license ships as `resources/ffmpeg/FFMPEG-LICENSE.txt`.
+- **FFmpeg 8.1** (GPL v3 build from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds), fetched by `scripts/fetch-ffmpeg.ps1`; source at [ffmpeg.org](https://ffmpeg.org/download.html)). Its license ships as `resources/ffmpeg/FFMPEG-LICENSE.txt`.
 - **Vortice.Windows** (MIT) and the **.NET runtime** (MIT), inside `visubly-upscaler.exe`.
 
 ## Responsible use

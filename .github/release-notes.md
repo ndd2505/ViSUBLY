@@ -1,4 +1,6 @@
-## What's new in 1.9.1
+## What's new in 1.9.2
+
+1.9.1 was never published (its build failed), so 1.9.2 brings its changes, with FFmpeg updated to 8.1.4.
 
 - **Fix: the download queue was lost at every start in 1.9.0.** A download with missing parts made the whole queue fail to load. The empty queue was then saved, and finished videos waiting to go into the Kho were deleted. Please update before opening the app again.
   - The queue is now read row by row. A row that can't be read is set aside, and the rest come back.

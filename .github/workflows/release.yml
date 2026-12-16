@@ -82,7 +82,7 @@ jobs:
       - name: Build installer and portable app
         shell: pwsh
         env:
-          # fetch-ffmpeg.ps1 reads the BtbN release through the GitHub API (avoids the anonymous rate limit).
+          # fetch-ffmpeg.ps1 reads the FFmpeg-Builds release through the GitHub API (avoids the anonymous rate limit).
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           # npm scripts start Windows PowerShell 5.1; don't let it inherit PowerShell 7's module path

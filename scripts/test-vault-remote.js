@@ -279,7 +279,8 @@ async function unlockTests() {
   try {
     let list = await remote.listForClient();
     check("locked list says the phone may unlock", list.available === false && list.canUnlock === true);
-    check("bad PIN format never reaches the vault", (await remote.unlock("12a4")).code === "bad-pin" && (await remote.unlock("12345")).code === "bad-pin" && calls.length === 0);
+    // 1.11: a PIN may be 4/6/8 digits or a password, so only empty or over-long text stops here.
+    check("bad PIN format never reaches the vault", (await remote.unlock("")).code === "bad-pin" && (await remote.unlock("x".repeat(129))).code === "bad-pin" && calls.length === 0);
     const wrong = await remote.unlock("9999", { device: "iPhone 15" });
     check("wrong PIN → wrong-pin, nothing more", wrong.ok === false && wrong.code === "wrong-pin" && Object.keys(wrong).sort().join(",") === "code,ok,waitMs");
     const w = await remote.unlock("0000");

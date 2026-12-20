@@ -477,7 +477,12 @@ class VaultRemote extends EventEmitter {
 
   /** GET /api/vault (device token checked by the caller). */
   async listForClient() {
-    if (!this.provider.available()) return { available: false, items: [], canUnlock: this.canUnlock() };
+    if (!this.provider.available()) {
+      const canUnlock = this.canUnlock();
+      // 1.11: the kind of PIN (how many cells, or a text field) and whether the 6-digit code follows.
+      const unlock = canUnlock && typeof this.provider.unlockInfo === "function" ? this.provider.unlockInfo() : null;
+      return { available: false, items: [], canUnlock, unlock };
+    }
     const base = `/api/vault/${this.key}`;
     const items = (await this.provider.list()).filter((item) => !item.broken).map((item) => {
       const { direct, fragmented } = directInfo(item);
@@ -537,17 +542,31 @@ class VaultRemote extends EventEmitter {
 
   /**
    * PIN typed on the phone (HTTPS only, checked by the caller). Same check and the same wrong-PIN wait as on the PC:
-   * the provider runs it through the PC's limiter. Never says more than wrong / wait.
+   * the provider runs it through the PC's limiter. Never says more than wrong / wait. With the 6-digit code on, a
+   * right PIN answers { ok: true, needCode: true } and the Kho opens after unlockCode().
    */
   async unlock(pin, info = {}) {
     if (!this.canUnlock()) return { ok: false, code: "no-unlock" };
-    if (!/^\d{4}$/.test(String(pin || ""))) return { ok: false, code: "bad-pin" };
+    const text = String(pin == null ? "" : pin);
+    if (!text || text.length > 128) return { ok: false, code: "bad-pin" };
     try {
-      await this.provider.unlock(String(pin), info);
+      const r = await this.provider.unlock(text, info);
+      return r && r.needCode ? { ok: true, needCode: true } : { ok: true };
+    } catch (error) {
+      return unlockFailure(error);
+    }
+  }
+
+  /** The 6-digit code after a right PIN on the phone (within 3 minutes of it). */
+  async unlockCode(code, info = {}) {
+    if (!this.canUnlock() || typeof this.provider.unlockCode !== "function") return { ok: false, code: "no-unlock" };
+    const digits = String(code == null ? "" : code).replace(/[\s-]+/g, "");
+    if (!/^\d{6}$/.test(digits)) return { ok: false, code: "bad-code" };
+    try {
+      await this.provider.unlockCode(digits, info);
       return { ok: true };
     } catch (error) {
-      const code = error && (error.code === "wrong-pin" || error.code === "wait") ? error.code : "failed";
-      return { ok: false, code, waitMs: (error && error.waitMs) || 0 };
+      return unlockFailure(error);
     }
   }
 
@@ -703,6 +722,16 @@ class VaultRemote extends EventEmitter {
     });
     return this.sourceListening;
   }
+}
+
+const UNLOCK_CODES = new Set(["wrong-pin", "wait", "bad-pin", "wrong-code", "bad-code", "clock", "code-used", "code-expired"]);
+
+/** What the phone may hear about a failed PIN / code: the kind, the wait, the clock drift. */
+function unlockFailure(error) {
+  const code = error && UNLOCK_CODES.has(error.code) ? error.code : "failed";
+  const out = { ok: false, code, waitMs: (error && error.waitMs) || 0 };
+  if (code === "clock") out.driftMin = (error && error.driftMin) || 0;
+  return out;
 }
 
 module.exports = { VaultRemote, parseRange, sendVideoRange, directInfo, BoxSplitter, moofTime, h264Args };

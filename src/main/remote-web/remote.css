@@ -246,6 +246,21 @@ body.is-player .stage-tap { display: none; }
 .pindots span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--ink-2); transition: background .12s, border-color .12s; }
 .pindots span.on { background: var(--accent); border-color: var(--accent); }
 .pindots.shake { animation: pinShake .42s ease; }
+/* 1.11: PIN of 8 digits, the 6-digit code (digits shown), a password, the two steps. */
+.pindots.long { gap: 12px; }
+.pindots.code { gap: 8px; }
+.pindots.code i { width: 6px; }
+.pindots.code span { width: 38px; height: 46px; border-radius: 10px; border-width: 1.5px; display: grid; place-items: center; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }
+.pindots.code span.on { background: var(--card); border-color: var(--accent); }
+.pinsteps { display: flex; gap: 8px; justify-content: center; font-size: 12px; font-weight: 600; color: var(--muted); }
+.pinsteps span { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); }
+.pinsteps .done { color: var(--accent); border-color: var(--accent); }
+.pinsteps .now { color: var(--ink); border-color: var(--ink-2); }
+.pinpass { display: flex; gap: 10px; width: 100%; max-width: 340px; }
+.pinpass input { flex: 1; min-width: 0; height: 48px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: inherit; font-size: 17px; }
+.pinpass input:focus { outline: none; border-color: var(--accent); }
+.pinpass .btn, .pinpass .btn.primary { flex: 0 0 auto; height: 48px; padding: 0 22px; }
+.pinback { border: 0; background: none; color: var(--muted); font: inherit; font-size: 14px; text-decoration: underline; padding: 6px; cursor: pointer; }
 .pinpad { display: grid; grid-template-columns: repeat(3, 72px); gap: 12px 24px; justify-content: center; }
 .pinpad button { width: 72px; height: 72px; border-radius: 50%; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: inherit; font-size: 28px; font-weight: 500; display: flex; align-items: center; justify-content: center; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .pinpad button:active { background: var(--raised); transform: scale(.96); }

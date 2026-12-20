@@ -102,7 +102,29 @@ function vaultReady() {
 const V_UNLOCK_MS = 850; // PIN screen stays under the unlock animation (vault-fx.js) until the egg bursts
 const V_REVEAL_MS = 650; // vault content rises, "Tiến trình" slides into the sidebar
 const V_LOCK_MS = 650; // "Tiến trình" and "Khoá nhanh" slide out of the sidebar
-const V_PIN_HINT = "Nhập mã PIN 4 số để mở";
+// Bảo mật Kho (1.11): the PIN of this PC is 4 / 6 / 8 digits or a password (state.pin); the 6-digit code may follow.
+const V_CODE_HINT = "Mở ứng dụng xác thực trên điện thoại (Google Authenticator…), xem dòng “ViSUBLY · Kho riêng”.";
+
+/** { kind: "digits", length } | { kind: "text" } of this PC's PIN (4 digits for a Kho locked before 1.11). */
+function vPinSpec() {
+  const p = vs.st && vs.st.pin;
+  if (p && p.kind === "text") return { kind: "text" };
+  if (p && p.kind === "digits" && [4, 6, 8].includes(p.length)) return { kind: "digits", length: p.length };
+  return { kind: "digits", length: 4 };
+}
+function vPinHint(spec = vPinSpec()) {
+  return spec.kind === "text" ? "Nhập mật khẩu của Kho để mở" : `Nhập mã PIN ${spec.length} số để mở`;
+}
+/** "Mã PIN 6 số" / "Mật khẩu": a PIN of this kind, for labels. */
+function vPinName(spec = vPinSpec()) {
+  return spec.kind === "text" ? "Mật khẩu" : `Mã PIN ${spec.length} số`;
+}
+/** A typed PIN fits the kind: null, or the sentence to show. fresh: a new PIN being chosen. */
+function vPinProblem(pin, spec = vPinSpec(), { fresh = false } = {}) {
+  const text = String(pin || "").trim();
+  if (spec.kind === "text") return text.length >= 8 ? null : `${fresh ? "Mật khẩu mới" : "Mật khẩu"} phải có từ 8 ký tự.`;
+  return new RegExp(`^\\d{${spec.length}}$`).test(text) ? null : `${fresh ? "Mã PIN mới" : "Mã PIN"} phải gồm đúng ${spec.length} chữ số.`;
+}
 let vaultAnimTimer = null;
 
 function vaultReducedMotion() {
@@ -134,6 +156,11 @@ function vaultAnim() {
 
 function startVaultAnim(kind) {
   if (vs.anim && vs.anim.kind === kind && performance.now() - vs.anim.at < 1500) return;
+  // "Phím khẩn cấp": the Kho locks at once, nothing moves.
+  if (kind === "lock" && vs.noFxUntil > performance.now()) {
+    vs.anim = null;
+    return;
+  }
   clearTimeout(vaultAnimTimer);
   vaultAnimTimer = null;
   vaultMaybePlayFx(kind);
@@ -272,6 +299,7 @@ function applyVaultState(s) {
     }
   }
   if (s.waitMs > 0) startVaultWait(s.waitMs);
+  if (vs.codeStep && !(s.totp && s.totp.pending)) resetVaultCodeStep();
   if (vs.modal && vs.modal.needsOpen && !vaultReady()) vs.modal = null;
   maybeOpenHaltedMove();
   vaultRerender();
@@ -331,7 +359,8 @@ async function loadVaultItems() {
   if (state.screen === "vault" || state.capture.queue.length) render();
 }
 
-function onVaultLocked() {
+function onVaultLocked(info) {
+  if (info && info.reason === "panic") vs.noFxUntil = performance.now() + 3000;
   if (vs.st && vs.st.status === "ready" && vs.st.hasLock && !vs.st.locked) {
     vs.st = { ...vs.st, locked: true };
     startVaultAnim("lock");
@@ -344,6 +373,7 @@ function onVaultLocked() {
   vs.selected = [];
   vs.pin = "";
   vs.pinError = "";
+  resetVaultCodeStep();
   vs.modal = null;
   vs.menu = null;
   vs.groupOpen = {};
@@ -382,7 +412,20 @@ if (vaultApi) {
 if (vaultApi) {
   vaultApi.onState((s) => applyVaultState(s));
   vaultApi.onJobs((list) => applyVaultJobs(list));
-  vaultApi.onLocked(() => onVaultLocked());
+  vaultApi.onLocked((info) => onVaultLocked(info));
+  // The 6-digit code was not typed within 3 minutes of the PIN: back to the PIN.
+  if (vaultApi.onCodeExpired) vaultApi.onCodeExpired(() => {
+    if (!vs.codeStep) return;
+    resetVaultCodeStep();
+    vs.pinError = "Đã quá lâu sau khi nhập mã PIN. Hãy nhập lại mã PIN.";
+    vaultRerender();
+    setTimeout(focusVaultPin, 0);
+  });
+  if (vaultApi.onPanic) vaultApi.onPanic(() => {
+    vs.noFxUntil = performance.now() + 3000;
+    vs.modal = null;
+    vs.menu = null;
+  });
   // PIN typed on the iPhone Remote: say so here, the unlock itself arrives as a normal state change.
   if (vaultApi.onRemoteUnlocked) vaultApi.onRemoteUnlocked((d) => showToast(`Kho riêng vừa được mở khoá từ ${(d && d.device) || "iPhone"}`));
   if (vaultApi.onMonitor) {
@@ -502,6 +545,11 @@ function vaultAfterRender() {
 window.addEventListener("focus", () => setTimeout(vaultAfterRender, 0));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(vaultAfterRender, 0); });
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target && e.target.id === "vaultPinInput" && !vs.codeStep && vPinSpec().kind === "text") {
+    e.preventDefault();
+    if (vs.pin && !vs.pinBusy) vaultUnlock();
+    return;
+  }
   if (e.ctrlKey || e.metaKey || e.altKey || !(/^[0-9]$/.test(e.key) || e.key === "Backspace")) return;
   const t = e.target;
   if (!vaultPinScreenUp() || (t && t.id === "vaultPinInput") || (t && t.matches && t.matches("input, textarea, select, [contenteditable=true]"))) return;
@@ -1883,48 +1931,58 @@ async function submitVaultImport() {
 async function submitVaultPinModal() {
   const m = vs.modal;
   if (!m || m.busy) return;
-  const digits = (v) => /^\d{4}$/.test(String(v || ""));
+  const s = vs.st || {};
+  const totpOn = Boolean(s.totp && s.totp.on);
+  const cur = vPinSpec();
+  const codeOk = !totpOn || /^\d{6}$/.test(String(m.code || ""));
   m.error = "";
   if (m.type === "pin-new") {
-    if (!digits(m.pin1)) m.error = "Mã PIN phải gồm đúng 4 chữ số.";
-    else if (m.pin1 !== m.pin2) m.error = "Hai lần nhập mã PIN không giống nhau.";
+    const spec = vKindSpec(m.kind);
+    m.error = vPinProblem(m.pin1, spec) || (m.pin1 !== m.pin2 ? "Hai lần nhập không giống nhau." : "");
   } else if (m.type === "pin-change") {
-    if (!digits(m.old)) m.error = "Nhập mã PIN hiện tại (4 số).";
-    else if (!digits(m.pin1)) m.error = "Mã PIN mới phải gồm đúng 4 chữ số.";
-    else if (m.pin1 !== m.pin2) m.error = "Hai lần nhập mã PIN mới không giống nhau.";
-  } else if (m.type === "pin-ask" && !digits(m.pin)) {
-    m.error = "Nhập mã PIN (4 số).";
+    const spec = vKindSpec(m.kind);
+    m.error = vPinProblem(m.old, cur) ? `Nhập ${cur.kind === "text" ? "mật khẩu" : "mã PIN"} hiện tại.` : vPinProblem(m.pin1, spec, { fresh: true })
+      || (m.pin1 !== m.pin2 ? "Hai lần nhập mã mới không giống nhau." : !codeOk ? "Nhập mã 6 số đang hiện trong ứng dụng xác thực." : "");
+  } else if (m.type === "pin-ask") {
+    m.error = vPinProblem(m.pin, cur) ? `Nhập ${cur.kind === "text" ? "mật khẩu" : "mã PIN"}.` : !codeOk ? "Nhập mã 6 số đang hiện trong ứng dụng xác thực." : "";
   }
   if (m.error) return render();
   m.busy = true;
   render();
   let r;
-  if (m.type === "pin-new") {
-    r = await vaultApi.enableLock(m.pin1, { encryptExisting: m.encryptExisting !== false });
+  const failed = (result) => {
     m.busy = false;
-    if (!r.ok) return Object.assign(m, { error: vError(r) }) && render();
+    m.error = vError(result);
+    // A code works once and a wrong one is gone anyway: empty the code box for the next one.
+    if (result.error && ["wrong-code", "code-used", "clock"].includes(result.error.code)) m.code = "";
+    render();
+  };
+  if (m.type === "pin-new") {
+    r = await vaultApi.enableLock(m.pin1, { encryptExisting: m.encryptExisting !== false, pinSpec: vKindSpec(m.kind) });
+    m.busy = false;
+    if (!r.ok) return failed(r);
     vs.modal = { type: "recovery", code: r.recoveryCode, saved: false, toEncrypt: r.toEncrypt || 0, plainLeft: r.plainLeft || 0, first: true };
     return render();
   }
   if (m.type === "pin-change") {
-    r = await vaultApi.changePin(m.old, m.pin1);
+    r = await vaultApi.changePin(m.old, m.pin1, { code: m.code, pinSpec: vKindSpec(m.kind) });
     m.busy = false;
-    if (!r.ok) return Object.assign(m, { error: vError(r) }) && render();
+    if (!r.ok) return failed(r);
     vs.modal = null;
     render();
-    return showToast("Đã đổi mã PIN.");
+    return showToast(m.kind === "text" ? "Đã đổi sang mật khẩu." : `Đã đổi mã PIN (${m.kind} số).`);
   }
   if (m.purpose === "recovery") {
-    r = await vaultApi.newRecoveryCode(m.pin);
+    r = await vaultApi.newRecoveryCode(m.pin, m.code);
     m.busy = false;
-    if (!r.ok) return Object.assign(m, { error: vError(r) }) && render();
+    if (!r.ok) return failed(r);
     vs.modal = { type: "recovery", code: r.recoveryCode, saved: false, first: false };
     return render();
   }
   if (m.purpose === "disable") {
-    r = await vaultApi.disableLock(m.pin);
+    r = await vaultApi.disableLock(m.pin, m.code);
     m.busy = false;
-    if (!r.ok) return Object.assign(m, { error: vError(r) }) && render();
+    if (!r.ok) return failed(r);
     vs.modal = null;
     if (r.jobId) {
       showToast(`Đang giải mã ${r.toDecrypt || ""} video. Khoá sẽ tắt khi xong.`);
@@ -1937,24 +1995,117 @@ async function submitVaultPinModal() {
   return render();
 }
 
+/** Bật / chuyển mã một lần: auth -> QR -> done (bảng T · A). */
+async function vaultTotpStep() {
+  const m = vs.modal;
+  if (!m || m.type !== "totp" || m.busy) return;
+  const s = vs.st || {};
+  m.error = "";
+  if (m.step === "auth") {
+    const free = m.move && s.totp && s.totp.recoveryMove;
+    if (m.move && !free && !/^\d{6}$/.test(String(m.code || ""))) m.error = "Nhập mã 6 số đang hiện trên điện thoại cũ.";
+    else if (!m.move) m.error = vPinProblem(m.pin) ? `Nhập ${vPinSpec().kind === "text" ? "mật khẩu" : "mã PIN"}.` : "";
+    if (m.error) return render();
+    m.busy = true;
+    render();
+    const r = await vaultApi.totpBegin(m.move ? { code: m.code } : { pin: m.pin });
+    m.busy = false;
+    m.pin = "";
+    m.code = "";
+    if (!r.ok) {
+      m.error = vError(r);
+      return render();
+    }
+    Object.assign(m, { step: "scan", qr: r.qr, secret: r.secret, confirm: "" });
+    render();
+    setTimeout(() => { const el = document.getElementById("vaultTotpConfirm"); if (el) el.focus(); }, 0);
+    return undefined;
+  }
+  if (m.step === "scan") {
+    if (!/^\d{6}$/.test(String(m.confirm || ""))) {
+      m.error = "Nhập mã 6 số đang hiện trong ứng dụng.";
+      return render();
+    }
+    m.busy = true;
+    render();
+    const r = await vaultApi.totpConfirm(m.confirm);
+    m.busy = false;
+    m.confirm = "";
+    if (!r.ok) {
+      m.error = vError(r);
+      if (r.error && r.error.code === "code-expired") Object.assign(m, { step: "auth", qr: "", secret: "" });
+      return render();
+    }
+    Object.assign(m, { step: "done", qr: "", secret: "" });
+    return render();
+  }
+  return undefined;
+}
+
+/** One step-up dialog (renderVaultAuthDialog): m.run(auth) does the action. */
+async function submitVaultAuth() {
+  const m = vs.modal;
+  if (!m || m.type !== "auth" || m.busy) return;
+  const { auth, error } = vAuthOf(m);
+  if (error) {
+    m.error = error;
+    return render();
+  }
+  m.busy = true;
+  m.error = "";
+  render();
+  const r = await m.run(auth);
+  m.busy = false;
+  if (!r.ok) {
+    m.error = vError(r);
+    if (r.error && ["wrong-code", "code-used", "clock"].includes(r.error.code)) m.code = "";
+    return render();
+  }
+  vs.modal = null;
+  render();
+  if (m.done) showToast(m.done);
+  return undefined;
+}
+
+async function openVaultUnlockLog() {
+  vs.modal = { type: "unlock-log", loading: true, lines: [], clearing: false, pin: "", code: "", busy: false, error: "" };
+  render();
+  const r = await vaultApi.unlockLog();
+  const m = vs.modal;
+  if (!m || m.type !== "unlock-log") return;
+  m.loading = false;
+  if (r.ok) m.lines = r.lines || [];
+  else m.error = vError(r, "Không đọc được nhật ký.");
+  render();
+}
+
 async function submitVaultRecovery() {
   const rec = vs.recovery || { code: "", pin: "" };
   vs.recovery = rec;
   if (rec.busy) return;
   rec.error = "";
+  const spec = vPinSpec();
   if (!String(rec.code || "").trim()) rec.error = "Nhập mã khôi phục.";
-  else if (!/^\d{4}$/.test(String(rec.pin || ""))) rec.error = "Mã PIN mới phải gồm đúng 4 chữ số.";
+  else rec.error = vPinProblem(rec.pin, spec, { fresh: true }) || "";
   if (rec.error) return render();
   rec.busy = true;
   render();
-  const r = await vaultApi.unlockRecovery(rec.code, rec.pin);
+  const r = await vaultApi.unlockRecovery(rec.code, rec.pin, spec);
   rec.busy = false;
   if (!r.ok) {
     rec.error = vError(r, "Mã khôi phục không đúng.");
     return render();
   }
   vs.recovery = null;
-  showToast("Đã mở Kho riêng và đặt mã PIN cho máy này.");
+  resetVaultCodeStep();
+  showToast(vPinSpec().kind === "text" ? "Đã mở Kho riêng và đặt mật khẩu cho máy này." : "Đã mở Kho riêng và đặt mã PIN cho máy này.");
+}
+
+function resetVaultCodeStep() {
+  vs.codeStep = false;
+  vs.code = "";
+  vs.codeError = "";
+  vs.codeClock = false;
 }
 
 async function vaultUnlock() {
@@ -1964,6 +2115,17 @@ async function vaultUnlock() {
   const r = await vaultApi.unlock(vs.pin).catch((error) => ({ ok: false, error: { message: error.message } }));
   vs.pinBusy = false;
   vs.pin = "";
+  if (r.ok && r.needCode) {
+    // Right PIN, the 6-digit code comes next (bảng R).
+    vs.codeStep = true;
+    vs.code = "";
+    vs.codeError = "";
+    vs.codeClock = false;
+    vs.pinError = "";
+    render();
+    setTimeout(focusVaultPin, 0);
+    return;
+  }
   if (!r.ok) {
     vs.pinError = vError(r, "Sai mã PIN.");
     vs.pinShake = performance.now();
@@ -1982,6 +2144,40 @@ async function vaultUnlock() {
   }
   vs.pinError = "";
   render();
+}
+
+async function vaultUnlockCode() {
+  if (vs.pinBusy || vaultWaitSeconds()) return;
+  vs.pinBusy = true;
+  render();
+  const r = await vaultApi.unlockCode(vs.code).catch((error) => ({ ok: false, error: { message: error.message } }));
+  vs.pinBusy = false;
+  vs.code = "";
+  if (r.ok) {
+    resetVaultCodeStep();
+    render();
+    return;
+  }
+  const code = r.error && r.error.code;
+  if (code === "code-expired") {
+    resetVaultCodeStep();
+    vs.pinError = vError(r, "Hãy nhập lại mã PIN.");
+    render();
+    setTimeout(focusVaultPin, 0);
+    return;
+  }
+  vs.codeError = vError(r, "Mã không đúng.");
+  vs.codeClock = code === "clock";
+  vs.pinShake = performance.now();
+  if (r.error && r.error.waitMs) startVaultWait(r.error.waitMs);
+  render();
+  setTimeout(focusVaultPin, 0);
+  const shakeAt = vs.pinShake;
+  setTimeout(() => {
+    if (vs.pinShake !== shakeAt || state.screen !== "vault" || vs.code) return;
+    render();
+    focusVaultPin();
+  }, 560);
 }
 
 async function vaultCopy(text) {
@@ -2285,12 +2481,19 @@ async function handleVaultAction(action, el) {
     }
     case "export-submit": {
       if (!m || m.type !== "export" || m.busy || !m.dir) return undefined;
+      const { auth, error } = vAuthOf(m);
+      if (error) {
+        m.error = error;
+        return render();
+      }
       m.busy = true;
       render();
-      const r = await vaultApi.exportItems(m.ids, m.dir, m.removeFromVault);
+      const r = await vaultApi.exportItems(m.ids, m.dir, m.removeFromVault, auth);
       m.busy = false;
       if (!r.ok) {
         m.error = vError(r);
+        if (r.error && ["wrong-code", "code-used", "clock"].includes(r.error.code)) m.code = "";
+        if (r.error && r.error.code === "bad-pin") m.pin = "";
         return render();
       }
       vs.modal = null;
@@ -2517,7 +2720,9 @@ async function handleVaultAction(action, el) {
     case "pin-del": {
       const input = document.getElementById("vaultPinInput");
       if (!input || input.disabled) return undefined;
-      const next = action === "pin-del" ? vs.pin.slice(0, -1) : (vs.pin + value).replace(/D/g, "").slice(0, 4);
+      const typed = vs.codeStep ? vs.code : vs.pin;
+      const max = vs.codeStep ? 6 : vPinSpec().length || 0;
+      const next = action === "pin-del" ? typed.slice(0, -1) : (typed + value).replace(/\D/g, "").slice(0, max);
       input.value = next;
       input.focus({ preventScroll: true });
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2525,6 +2730,18 @@ async function handleVaultAction(action, el) {
     }
     case "pin-submit":
       return submitVaultPinModal();
+    case "pin-submit-text":
+      if (vs.pin && !vs.pinBusy) vaultUnlock();
+      return undefined;
+    case "code-back":
+      resetVaultCodeStep();
+      vaultApi.unlockCancel().catch(() => {});
+      render();
+      setTimeout(focusVaultPin, 0);
+      return undefined;
+    case "time-settings":
+      vaultApi.openWindowsSettings("time").catch(() => {});
+      return undefined;
     case "recovery-open":
       vs.recovery = { code: "", pin: "", error: "", busy: false };
       render();
@@ -2562,21 +2779,128 @@ async function handleVaultAction(action, el) {
       return render();
     }
     case "lock-enable":
-      vs.modal = { type: "pin-new", needsOpen: true, pin1: "", pin2: "", encryptExisting: true, busy: false, error: "" };
+      vs.modal = { type: "pin-new", needsOpen: true, kind: "6", pin1: "", pin2: "", encryptExisting: true, busy: false, error: "" };
       render();
       setTimeout(() => document.getElementById("vaultPin1") && document.getElementById("vaultPin1").focus(), 0);
       return undefined;
     case "lock-change":
-      vs.modal = { type: "pin-change", needsOpen: true, old: "", pin1: "", pin2: "", busy: false, error: "" };
+      vs.modal = { type: "pin-change", needsOpen: true, kind: vSpecKind(vPinSpec()), old: "", pin1: "", pin2: "", code: "", busy: false, error: "" };
       render();
       setTimeout(() => document.getElementById("vaultPinOld") && document.getElementById("vaultPinOld").focus(), 0);
       return undefined;
     case "lock-recovery":
     case "lock-disable":
-      vs.modal = { type: "pin-ask", purpose: action === "lock-disable" ? "disable" : "recovery", pin: "", busy: false, error: "" };
+      vs.modal = { type: "pin-ask", needsOpen: true, purpose: action === "lock-disable" ? "disable" : "recovery", pin: "", code: "", busy: false, error: "" };
       render();
       setTimeout(() => document.getElementById("vaultPinAsk") && document.getElementById("vaultPinAsk").focus(), 0);
       return undefined;
+    case "pin-kind":
+      if (m && (m.type === "pin-new" || m.type === "pin-change") && !m.busy && value !== m.kind) {
+        m.kind = value;
+        m.pin1 = "";
+        m.pin2 = "";
+        m.error = "";
+        render();
+        setTimeout(() => { const el = document.getElementById("vaultPin1"); if (el) el.focus(); }, 0);
+      }
+      return undefined;
+    case "totp-on":
+    case "totp-move":
+      vs.modal = { type: "totp", needsOpen: true, move: action === "totp-move", step: "auth", pin: "", code: "", confirm: "", busy: false, error: "" };
+      render();
+      if (action === "totp-move" && vs.st && vs.st.totp && vs.st.totp.recoveryMove) vaultTotpStep();
+      else setTimeout(() => { const el = document.getElementById("vaultTotpAuth"); if (el) el.focus(); }, 0);
+      return undefined;
+    case "totp-next":
+    case "totp-confirm":
+      return vaultTotpStep();
+    case "totp-cancel":
+      vs.modal = null;
+      vaultApi.totpCancel().catch(() => {});
+      return render();
+    case "totp-copy":
+      if (m && m.secret) vaultCopy(m.secret.replace(/\s+/g, ""));
+      return undefined;
+    case "totp-off":
+      vs.modal = {
+        type: "auth", needsOpen: true, pin: "", code: "", busy: false, error: "", danger: true,
+        title: "Tắt mã một lần 6 số",
+        text: "Sau khi tắt, chỉ cần mã PIN là mở được Kho, cả từ iPhone. Ứng dụng xác thực trên điện thoại vẫn còn dòng “ViSUBLY · Kho riêng”: bạn tự xoá dòng đó.",
+        submit: "Tắt mã một lần",
+        done: "Đã tắt mã một lần 6 số.",
+        run: (auth) => vaultApi.totpDisable(auth.code)
+      };
+      render();
+      setTimeout(() => { const el = document.getElementById("vaultAuthAsk"); if (el) el.focus(); }, 0);
+      return undefined;
+    case "auth-submit":
+      return submitVaultAuth();
+    case "unlock-log":
+      return openVaultUnlockLog();
+    case "log-clear":
+      if (m && m.type === "unlock-log") {
+        Object.assign(m, { clearing: true, pin: "", code: "", error: "" });
+        render();
+        setTimeout(() => { const el = document.getElementById("vaultLogAuth"); if (el) el.focus(); }, 0);
+      }
+      return undefined;
+    case "log-clear-cancel":
+      if (m && m.type === "unlock-log") Object.assign(m, { clearing: false, error: "" });
+      return render();
+    case "log-clear-submit": {
+      if (!m || m.type !== "unlock-log" || m.busy) return undefined;
+      const { auth, error } = vAuthOf(m);
+      if (error) {
+        m.error = error;
+        return render();
+      }
+      m.busy = true;
+      render();
+      const r = await vaultApi.clearUnlockLog(auth);
+      m.busy = false;
+      if (!r.ok) {
+        m.error = vError(r);
+        m.code = "";
+        return render();
+      }
+      Object.assign(m, { clearing: false, error: "" });
+      return openVaultUnlockLog();
+    }
+    case "alert-ack":
+      if (vs.st) vs.st.unlockAlert = null;
+      render();
+      return vaultApi.ackUnlockAlert();
+    case "pref-totp-ask":
+      return vaultApi.updatePrefs({ totpAsk: value });
+    case "pref-tray-lock":
+      return vaultApi.updatePrefs({ lockOnTray: !(vs.st && vs.st.prefs && vs.st.prefs.lockOnTray !== false) });
+    case "pref-panic": {
+      const r = await vaultApi.updatePrefs({ panicOn: !(vs.st && vs.st.prefs && vs.st.prefs.panicOn !== false) });
+      if (r && !r.ok) showToast(vError(r));
+      return undefined;
+    }
+    case "pref-notify-wrong":
+      return vaultApi.updatePrefs({ notifyWrong: !(vs.st && vs.st.prefs && vs.st.prefs.notifyWrong !== false) });
+    case "panic-change":
+      vs.modal = { type: "panic-key", key: "", busy: false, error: "" };
+      render();
+      setTimeout(() => { const el = document.querySelector("[data-vault-panic-capture]"); if (el) el.focus(); }, 0);
+      return undefined;
+    case "panic-save": {
+      if (!m || m.type !== "panic-key" || !m.key || m.busy) return undefined;
+      m.busy = true;
+      render();
+      const r = await vaultApi.updatePrefs({ panicKey: m.key });
+      m.busy = false;
+      if (r && !r.ok) {
+        m.error = vError(r);
+        m.key = "";
+        return render();
+      }
+      vs.modal = null;
+      render();
+      return showToast(`Phím khẩn cấp: ${vKeyWords(m.key)}.`);
+    }
     case "pref-format":
       return vaultApi.updatePrefs({ format: value });
     case "pref-quality":
@@ -3040,19 +3364,33 @@ if (vaultApi) {
       return;
     }
     if (t.id === "vaultPinInput") {
-      const digits = t.value.replace(/\D/g, "").slice(0, 4);
-      if (digits !== t.value) t.value = digits;
-      vs.pin = digits;
-      patchVaultPinCells(digits);
-      if (vs.pinError) {
-        vs.pinError = "";
+      const spec = vPinSpec();
+      const code = Boolean(vs.codeStep);
+      if (!code && spec.kind === "text") {
+        vs.pin = t.value;
+      } else {
+        const max = code ? 6 : spec.length;
+        const digits = t.value.replace(/\D/g, "").slice(0, max);
+        if (digits !== t.value) t.value = digits;
+        if (code) vs.code = digits;
+        else vs.pin = digits;
+        patchVaultPinCells(digits);
+        if (digits.length === max) setTimeout(() => (code ? vaultUnlockCode() : vaultUnlock()), 0);
+      }
+      const shown = code ? vs.codeError : vs.pinError;
+      if (shown) {
+        if (code) {
+          vs.codeError = "";
+          vs.codeClock = false;
+        } else {
+          vs.pinError = "";
+        }
         const el = document.querySelector("[data-vault-pin-error]");
         if (el) {
-          el.textContent = V_PIN_HINT;
+          el.textContent = code ? V_CODE_HINT : vPinHint(spec);
           el.classList.remove("is-error");
         }
       }
-      if (digits.length === 4) vaultUnlock();
       return;
     }
     if (t.matches("[data-capture-vault-newname]")) {
@@ -3073,8 +3411,9 @@ if (vaultApi) {
     if (t.matches("[data-vault-rfield]")) {
       vs.recovery = vs.recovery || { code: "", pin: "" };
       let v = t.value;
-      if (t.dataset.vaultRfield === "pin") {
-        v = v.replace(/\D/g, "").slice(0, 4);
+      const rspec = vPinSpec();
+      if (t.dataset.vaultRfield === "pin" && rspec.kind === "digits") {
+        v = v.replace(/\D/g, "").slice(0, rspec.length);
         if (v !== t.value) t.value = v;
       }
       vs.recovery[t.dataset.vaultRfield] = v;
@@ -3083,7 +3422,7 @@ if (vaultApi) {
     if (t.matches("[data-vault-field]") && vs.modal) {
       let v = t.value;
       if (t.dataset.vaultDigits !== undefined) {
-        v = v.replace(/\D/g, "").slice(0, 4);
+        v = v.replace(/\D/g, "").slice(0, Number(t.dataset.vaultDigits) || 4);
         if (v !== t.value) t.value = v;
       }
       vs.modal[t.dataset.vaultField] = v;
@@ -3092,6 +3431,18 @@ if (vaultApi) {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (vs.modal && vs.modal.type === "panic-key" && event.target && event.target.matches && event.target.matches("[data-vault-panic-capture]")) {
+      if (event.key === "Escape" || event.key === "Tab") return;
+      event.preventDefault();
+      const m = vs.modal;
+      const key = vAcceleratorOf(event);
+      if (key === null) return; // only modifiers so far
+      m.key = key || "";
+      m.error = key ? "" : "Cần Ctrl hoặc Alt và một chữ cái, chữ số hay phím F.";
+      render();
+      setTimeout(() => { const el = document.querySelector("[data-vault-panic-capture]"); if (el) el.focus(); }, 0);
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V") && vs.modal && vs.modal.type === "folder-edit"
       && !(event.target && event.target.matches && event.target.matches("input, textarea"))) {
       event.preventDefault();
@@ -3248,6 +3599,7 @@ function renderVault() {
         </div>
         <div class="vault-head-actions">${headActions}</div>
       </div>
+      ${renderVaultUnlockAlert()}
       ${body}
     </section>
   `;
@@ -3347,7 +3699,7 @@ function renderVaultSetup() {
       <h2 class="h2">Tạo Kho riêng</h2>
       <ul class="vault-points">
         <li>Video chuyển vào Kho chỉ xem được trong ViSUBLY, không hiện trong Thư viện hay mục Xem gần đây.</li>
-        <li>Có thể khoá bằng mã PIN 4 số: video được mã hoá, chương trình khác không mở được.</li>
+        <li>Có thể khoá bằng mã PIN (6 số, 8 số hoặc mật khẩu) và mã một lần 6 số trên điện thoại: video được mã hoá, chương trình khác không mở được.</li>
         <li>Có thể nén lại bằng AV1 hoặc HEVC để tiết kiệm dung lượng mà mắt thường không thấy khác.</li>
         <li>Vẫn xem được trên iPhone qua Remote khi Kho đang mở trên máy tính.</li>
       </ul>
@@ -3423,6 +3775,7 @@ function renderVaultProblem() {
 function renderVaultLock() {
   const s = vs.st;
   const rec = vs.recovery;
+  const spec = vPinSpec();
   if (rec || !s.devicePin) {
     const r = rec || { code: "", pin: "", error: "" };
     return `
@@ -3435,9 +3788,10 @@ function renderVaultLock() {
         <label class="vault-field"><span>Mã khôi phục</span>
           <input class="input mono" id="vaultRecoveryCode" data-vault-rfield="code" value="${escapeAttr(r.code || "")}" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" ${r.busy ? "disabled" : ""}>
         </label>
-        <label class="vault-field"><span>Mã PIN mới (4 số)</span>
-          <input class="input vault-pin-small" id="vaultRecoveryPin" data-vault-rfield="pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" value="${escapeAttr(r.pin || "")}" ${r.busy ? "disabled" : ""}>
+        <label class="vault-field"><span>${spec.kind === "text" ? "Mật khẩu mới (từ 8 ký tự)" : `Mã PIN mới (${spec.length} số)`}</span>
+          <input class="input ${spec.kind === "text" ? "" : "vault-pin-small"}" id="vaultRecoveryPin" data-vault-rfield="pin" type="password" ${spec.kind === "text" ? 'maxlength="128"' : `inputmode="numeric" maxlength="${spec.length}"`} autocomplete="off" value="${escapeAttr(r.pin || "")}" ${r.busy ? "disabled" : ""}>
         </label>
+        ${s.totp && s.totp.on ? '<p class="muted up-small">Mã khôi phục mở Kho mà không cần mã 6 số. Mất điện thoại thì sau khi mở, chuyển mã một lần sang điện thoại mới trong Cài đặt › Kho riêng.</p>' : ""}
         <div class="vault-pin-error" role="alert">${escapeHtml(r.error || "")}</div>
         <div class="up-dialog-actions">
           ${s.devicePin ? `<button type="button" class="btn ghost" data-vault="recovery-close">Quay lại</button>` : ""}
@@ -3449,10 +3803,15 @@ function renderVaultLock() {
   const wait = vaultWaitSeconds();
   const a = vaultAnim();
   const opening = a.phase === "opening";
-  const message = opening ? "" : wait ? `Nhập sai nhiều lần. Thử lại sau ${wait} giây.` : vs.pinError;
+  const code = Boolean(vs.codeStep) && !opening;
+  const message = opening ? "" : wait ? `Nhập sai nhiều lần. Thử lại sau ${wait} giây.` : code ? vs.codeError : vs.pinError;
   const disabled = Boolean(wait || vs.pinBusy || opening);
   const wrong = !opening && vs.pinShake && performance.now() - vs.pinShake < 520;
-  const pin = opening ? "" : vs.pin;
+  const pin = opening ? "" : code ? vs.code || "" : vs.pin;
+  const len = code ? 6 : spec.kind === "text" ? 0 : spec.length;
+  const twoStep = Boolean(s.totp && s.totp.on && (code || s.totp.codeNext));
+  const firstName = spec.kind === "text" ? "Mật khẩu" : "Mã PIN";
+  const cellInner = (i) => (i < pin.length ? (code ? `<span class="vlk-digit">${escapeHtml(pin[i])}</span>` : '<span class="vlk-mini"></span>') : wrong && !pin && !code ? '<span class="vlk-mini"></span>' : "");
   // The PIN screen egg hides while the full-screen animation flies its own egg in or out.
   const hid = opening || (typeof vaultFxActive === "function" && vaultFxActive());
   const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
@@ -3461,34 +3820,47 @@ function renderVaultLock() {
     <div class="vlk">
       <div class="vlk-hero ${hid ? "is-hid" : ""} ${wrong ? "is-wrong" : ""}" data-vault-hero aria-hidden="true">${vaultEggHtml("vlk", false)}</div>
       <div class="vlk-titles">
-        <h1 class="vlk-title">Kho riêng đang khoá</h1>
-        <p class="vlk-hint ${message ? "is-error" : ""}" role="alert" data-vault-pin-error>${escapeHtml(message || V_PIN_HINT)}</p>
+        ${twoStep ? `<div class="vlk-steps" aria-label="Các bước mở Kho"><span class="vlk-step ${code ? "is-done" : "is-now"}">${code ? "✓ " : ""}${firstName}</span>${icon("chevronRight", { size: 14 })}<span class="vlk-step ${code ? "is-now" : ""}">Mã 6 số</span></div>` : ""}
+        <h1 class="vlk-title">${code ? "Nhập mã 6 số" : "Kho riêng đang khoá"}</h1>
+        <p class="vlk-hint ${message ? "is-error" : ""} ${code && vs.codeClock ? "is-warn" : ""}" role="alert" data-vault-pin-error>${escapeHtml(message || (code ? V_CODE_HINT : s.totp && s.totp.on && !s.totp.codeNext && s.totp.nextAskAt ? `${vPinHint(spec)} · hỏi lại mã 6 số sau ${vClock(s.totp.nextAskAt)}` : vPinHint(spec)))}</p>
         <span class="sr-only" role="status">${opening ? "Đã mở khoá Kho riêng" : ""}</span>
       </div>
       ${bg ? `<p class="vault-lock-bg up-small" role="status">${icon("activity", { size: 14 })}<span>${bg} việc vẫn đang chạy ngầm (nén, mã hoá). Kho khoá hẳn khi xong.</span></p>` : ""}
-      <label class="vlk-cells ${wrong ? "is-wrong" : ""} ${disabled ? "is-disabled" : ""}">
-        <input class="vault-pin-field" id="vaultPinInput" type="password" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Mã PIN 4 số" value="${escapeAttr(pin)}" ${disabled ? "disabled" : ""}>
-        ${[0, 1, 2, 3].map((i) => `<span class="vlk-cell ${i === pin.length ? "is-cur" : ""}" data-vault-pin-dot aria-hidden="true">${i < pin.length || (wrong && !pin) ? '<span class="vlk-mini"></span>' : ""}</span>`).join("")}
-      </label>
-      <div class="vlk-pad" role="group" aria-label="Bàn phím số">
+      ${len ? `<label class="vlk-cells ${code ? "is-code" : ""} ${len > 6 ? "is-long" : ""} ${wrong ? "is-wrong" : ""} ${disabled ? "is-disabled" : ""}">
+        <input class="vault-pin-field" id="vaultPinInput" type="${code ? "text" : "password"}" inputmode="numeric" maxlength="${len}" autocomplete="${code ? "one-time-code" : "off"}" aria-label="${code ? "Mã 6 số" : vPinName(spec)}" value="${escapeAttr(pin)}" ${disabled ? "disabled" : ""}>
+        ${Array.from({ length: len }, (_, i) => `${code && i === 3 ? '<span class="vlk-gap" aria-hidden="true"></span>' : ""}<span class="vlk-cell ${i === pin.length ? "is-cur" : ""}" data-vault-pin-dot aria-hidden="true">${cellInner(i)}</span>`).join("")}
+      </label>` : `<div class="vlk-passrow ${wrong ? "is-wrong" : ""}">
+        <input class="input vlk-pass" id="vaultPinInput" type="password" maxlength="128" autocomplete="off" aria-label="Mật khẩu của Kho" value="${escapeAttr(pin)}" ${disabled ? "disabled" : ""} data-vault-enter="pin-submit-text">
+        <button type="button" class="btn primary" data-vault="pin-submit-text" ${disabled ? "disabled" : ""}>Mở</button>
+      </div>`}
+      ${code && vs.codeClock ? `<div class="vlk-clock"><button type="button" class="btn" data-vault="time-settings">Mở Cài đặt thời gian của Windows</button></div>` : ""}
+      ${len ? `<div class="vlk-pad" role="group" aria-label="Bàn phím số">` : '<div class="vlk-pad" hidden>'}
         ${keys.map((k) => k
           ? `<button type="button" class="vlk-key" data-vault="${k === "del" ? "pin-del" : "pin-key"}" data-value="${k}" aria-label="${k === "del" ? "Xoá số vừa nhập" : `Số ${k}`}" ${disabled ? "disabled" : ""}>${k === "del" ? "⌫" : k}</button>`
           : '<span class="vlk-key is-blank" aria-hidden="true"></span>').join("")}
       </div>
-      <span class="vlk-kbd">hoặc gõ bằng bàn phím</span>
+      ${len ? '<span class="vlk-kbd">hoặc gõ bằng bàn phím</span>' : ""}
       <div class="vlk-foot">
-        <button type="button" class="text-link vlk-forgot" data-vault="recovery-open" ${opening ? "disabled" : ""}>Quên mã PIN? Mở bằng mã khôi phục</button>
-        <span class="vlk-note">${s.deviceProtected ? "Video trong Kho được mã hoá; chỉ mở được trên máy này bằng mã PIN." : "Video trong Kho được mã hoá, cần mã PIN để xem."}</span>
+        ${code ? `<button type="button" class="text-link" data-vault="code-back" ${vs.pinBusy ? "disabled" : ""}>Quay lại nhập ${spec.kind === "text" ? "mật khẩu" : "mã PIN"}</button>` : ""}
+        <button type="button" class="text-link vlk-forgot" data-vault="recovery-open" ${opening ? "disabled" : ""}>${code ? "Không có điện thoại ở đây? Mở bằng mã khôi phục" : spec.kind === "text" ? "Quên mật khẩu? Mở bằng mã khôi phục" : "Quên mã PIN? Mở bằng mã khôi phục"}</button>
+        <span class="vlk-note">${code ? "Mã đổi mỗi 30 giây và chỉ dùng được một lần." : s.deviceProtected ? `Video trong Kho được mã hoá; chỉ mở được trên máy này bằng ${spec.kind === "text" ? "mật khẩu" : "mã PIN"}.` : `Video trong Kho được mã hoá, cần ${spec.kind === "text" ? "mật khẩu" : "mã PIN"} để xem.`}</span>
       </div>
     </div>
   `;
 }
 
-/** Typing fills the cells with small eggs without a full re-render (keeps focus and the caret). */
+/** Typing fills the cells (small eggs; the code's digits) without a full re-render (keeps focus and the caret). */
 function patchVaultPinCells(digits) {
+  const code = Boolean(vs.codeStep);
   document.querySelectorAll("[data-vault-pin-dot]").forEach((cell, i) => {
     const filled = i < digits.length;
-    if (filled !== Boolean(cell.firstElementChild)) cell.innerHTML = filled ? '<span class="vlk-mini"></span>' : "";
+    if (code) {
+      const want = filled ? digits[i] : "";
+      const has = cell.firstElementChild ? cell.firstElementChild.textContent : "";
+      if (want !== has) cell.innerHTML = want ? `<span class="vlk-digit">${escapeHtml(want)}</span>` : "";
+    } else if (filled !== Boolean(cell.firstElementChild)) {
+      cell.innerHTML = filled ? '<span class="vlk-mini"></span>' : "";
+    }
     cell.classList.toggle("is-cur", i === digits.length);
   });
 }
@@ -6256,7 +6628,7 @@ function renderVaultSettingsBody() {
       ${plainLeft ? (vs.encryptSettling || vaultActiveJobs().some((j) => j.type === "encrypt-all")
         ? `<span class="vault-plain-left is-busy"><span class="spinner" aria-hidden="true"></span><span>Đang mã hoá ${plainLeft} video…</span><button type="button" class="btn small ghost" data-screen="vault-jobs">Xem Tiến trình</button></span>`
         : `<span class="vault-plain-left">${icon("warn", { size: 15 })}<span>${plainLeft} video chưa mã hoá, mở được không cần PIN</span><button type="button" class="btn small primary" data-vault="encrypt-existing">Mã hoá ngay</button></span>`) : ""}
-      <button type="button" class="btn small" data-vault="lock-change">Đổi mã PIN</button>
+      <button type="button" class="btn small" data-vault="lock-change">${vPinSpec().kind === "text" ? "Đổi mật khẩu" : "Đổi mã PIN"}</button>
       <button type="button" class="btn small" data-vault="lock-recovery">Mã khôi phục mới</button>
       <button type="button" class="btn small danger-text" data-vault="lock-disable">Tắt khoá</button>`;
   }
@@ -6302,14 +6674,14 @@ function renderVaultSettingsBody() {
           ${vSwitch("pref-remote", prefs.remote !== false, "Hiện Kho riêng trên iPhone")}
         </div>
         <div class="setting-row">
-          <div class="setting-text"><span class="setting-label">Cho phép mở khoá từ iPhone</span><span class="setting-hint">Nhập mã PIN ngay trên Remote khi Kho đang khoá. Chỉ qua kết nối an toàn (HTTPS); nhập sai được tính chung với máy tính.</span></div>
+          <div class="setting-text"><span class="setting-label">Cho phép mở khoá từ iPhone</span><span class="setting-hint">Nhập mã PIN (và mã 6 số nếu đã bật) ngay trên Remote khi Kho đang khoá. Chỉ qua kết nối an toàn (HTTPS); nhập sai được tính chung với máy tính.</span></div>
           ${vSwitch("pref-remote-unlock", prefs.remote !== false && prefs.remoteUnlock !== false, "Cho phép mở khoá Kho riêng từ iPhone", prefs.remote === false)}
         </div>
       </div>
       <div class="vault-settings-col">
         <div class="sg-sub">Bảo mật</div>
         <div class="setting-stack">
-          <div class="setting-text"><span class="setting-label">Khoá bằng mã PIN</span><span class="setting-hint">${ready && s.hasLock ? (s.deviceProtected ? "Đang bật · video được mã hoá, mã PIN gắn với máy này (Windows bảo vệ)." : "Đang bật · video được mã hoá.") : "Đang tắt · ai mở thư mục Kho cũng xem được video."}</span></div>
+          <div class="setting-text"><span class="setting-label">Khoá Kho</span><span class="setting-hint">${ready && s.hasLock ? (s.deviceProtected ? `Đang bật · video được mã hoá, ${vPinSpec().kind === "text" ? "mật khẩu" : "mã PIN"} gắn với máy này (Windows bảo vệ).` : "Đang bật · video được mã hoá.") : "Đang tắt · ai mở thư mục Kho cũng xem được video."}</span></div>
           <div class="vault-lock-buttons">${lockButtons}</div>
         </div>
         <div class="setting-stack">
@@ -6326,11 +6698,64 @@ function renderVaultSettingsBody() {
           <div class="setting-text"><span class="setting-label">Máy ngủ vẫn chạy tiếp việc của Kho</span><span class="setting-hint">Kho vẫn khoá, mở app phải nhập PIN; việc đang nén chạy tiếp khi máy thức, không cần PIN. Tắt: việc chờ bạn nhập PIN.</span></div>
           ${vSwitch("pref-sleepwork", prefs.sleepKeepsWork !== false, "Máy ngủ vẫn chạy tiếp việc của Kho", !(ready && s.hasLock))}
         </div>
+        ${renderVaultSecurity(s, prefs, ready, locked)}
         ${renderVaultSafety()}
         ${renderVaultKnownList(true)}
       </div>
     </div>
   `;
+}
+
+/** Cài đặt › Kho riêng › Bảo mật (bảng S): loại mã, mã một lần, khoá khi thu xuống khay, phím khẩn cấp, nhật ký. */
+function renderVaultSecurity(s, prefs, ready, locked) {
+  const open = ready && s.hasLock && !locked;
+  const totp = s.totp || {};
+  const spec = vPinSpec();
+  const pinWord = spec.kind === "text" ? "mật khẩu" : `mã PIN ${spec.length} số`;
+  const askMode = prefs.totpAsk || "start12";
+  const cannot = !ready ? "Mở được Kho rồi mới đổi." : !s.hasLock ? "Bật khoá trước." : locked ? "Mở khoá Kho để đổi." : "";
+  const pinLegacy = s.hasLock && spec.kind === "digits" && spec.length === 4;
+  const totpRow = totp.on
+    ? `
+        <div class="setting-stack">
+          <div class="setting-text"><span class="setting-label">Mã một lần 6 số <span class="sg-pill is-ok vault-pill-inline">Đang bật</span></span><span class="setting-hint">Hỏi sau ${escapeHtml(pinWord)}. Mở từ iPhone luôn hỏi; lấy video ra, tắt khoá, đổi mã PIN, tạo mã khôi phục mới cũng hỏi.</span></div>
+          <div class="segmented is-fit" role="group" aria-label="Khi nào hỏi mã 6 số">
+            ${[["start12", "Mở app + mỗi 12 giờ"], ["each", "Mỗi lần mở Kho"], ["day", "Mỗi ngày một lần"]].map(([k, label]) => vSeg("pref-totp-ask", k, label, askMode === k, !open)).join("")}
+          </div>
+          ${open ? `<div class="vault-lock-buttons"><button type="button" class="btn small" data-vault="totp-move">Chuyển sang điện thoại khác…</button><button type="button" class="btn small danger-text" data-vault="totp-off">Tắt mã một lần…</button></div>` : `<span class="muted up-small">${escapeHtml(cannot)}</span>`}
+        </div>`
+    : `
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Mã một lần 6 số</span><span class="setting-hint">Dùng Google Authenticator hay ứng dụng xác thực khác. Người biết mã PIN mà không cầm điện thoại của bạn vẫn không mở được Kho.</span></div>
+          <button type="button" class="btn secondary" data-vault="totp-on" ${open ? "" : `disabled title="${escapeAttr(cannot)}"`}>Bật…</button>
+        </div>`;
+  return `
+        <div class="sg-sub">Bảo mật mở khoá</div>
+        ${s.hasLock ? `
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Loại mã của máy này</span><span class="setting-hint">${pinLegacy ? "Đang dùng 4 số (cách cũ). Nên đổi sang 6 số trở lên: dò hết 4 số chỉ mất vài phút." : `Đang dùng ${escapeHtml(pinWord)}.`} Đổi loại mã trong “Đổi mã PIN”.</span></div>
+          ${pinLegacy ? `<span class="sg-pill is-warn">${icon("warn", { size: 13 })}4 số</span>` : ""}
+        </div>` : ""}
+        ${totpRow}
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Khoá khi thu xuống khay</span><span class="setting-hint">Bấm X để ẩn app, Kho khoá luôn. Việc đang chạy vẫn chạy tiếp.</span></div>
+          ${vSwitch("pref-tray-lock", prefs.lockOnTray !== false, "Khoá Kho khi thu xuống khay", !(ready && s.hasLock))}
+        </div>
+        <div class="setting-stack">
+          <div class="setting-row vault-row-flat">
+            <div class="setting-text"><span class="setting-label">Phím khẩn cấp</span><span class="setting-hint">Bấm ở bất kỳ đâu, cả khi đang ở app khác: Kho khoá ngay, video dừng, cửa sổ ẩn xuống khay, không hiện thông báo.</span></div>
+            ${vSwitch("pref-panic", prefs.panicOn !== false, "Phím khẩn cấp")}
+          </div>
+          <div class="vault-panic-row"><span class="vault-kbd-row">${vKeyCaps(prefs.panicKey || "Control+Alt+L")}</span><button type="button" class="btn small" data-vault="panic-change" ${prefs.panicOn === false ? "disabled" : ""}>Đổi phím…</button>${s.panicProblem ? `<span class="inline-error">${escapeHtml(s.panicProblem)}</span>` : ""}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Báo khi có người nhập sai</span><span class="setting-hint">Hiện thông báo Windows khi có người nhập sai mã từ iPhone. Trên máy này: báo ở lần mở khoá kế tiếp.</span></div>
+          ${vSwitch("pref-notify-wrong", prefs.notifyWrong !== false, "Báo khi có người nhập sai")}
+        </div>
+        <div class="setting-row">
+          <div class="setting-text"><span class="setting-label">Nhật ký mở khoá</span><span class="setting-hint">Giờ mở, khoá, nhập sai và từ đâu. Không ghi tên video hay mã đã nhập.</span></div>
+          <button type="button" class="btn secondary" data-vault="unlock-log" ${ready ? "" : "disabled"}>Xem…</button>
+        </div>`;
 }
 
 // ---- rendering: dialogs --------------------------------------------------------------------------------
@@ -6364,6 +6789,10 @@ function renderVaultModals() {
     case "drive-move": return renderVaultDriveMoveDialog(m);
     case "check": return renderVaultCheckDialog(m);
     case "lock-jobs": return renderVaultLockJobsDialog();
+    case "totp": return renderVaultTotpDialog(m);
+    case "auth": return renderVaultAuthDialog(m);
+    case "unlock-log": return renderVaultLogDialog(m);
+    case "panic-key": return renderVaultPanicDialog(m);
     default: return "";
   }
 }
@@ -6907,36 +7336,91 @@ function renderVaultRecoveryDialog(m) {
   `, { narrow: true, cls: "vault-recovery" });
 }
 
-function vPinField(id, field, label, value, disabled) {
-  return `<label class="vault-field"><span>${label}</span><input class="input vault-pin-small" id="${id}" type="password" inputmode="numeric" maxlength="4" autocomplete="off" data-vault-field="${field}" data-vault-digits data-vault-pinfield value="${escapeAttr(value || "")}" ${disabled ? "disabled" : ""}></label>`;
+/** spec: the PIN's kind (default this PC's). A password is a plain password field; digits keep to their count. */
+function vPinField(id, field, label, value, disabled, spec = vPinSpec()) {
+  const text = spec.kind === "text";
+  return `<label class="vault-field"><span>${label}</span><input class="input ${text ? "" : "vault-pin-small"}" id="${id}" type="password" ${text ? 'maxlength="128"' : `inputmode="numeric" maxlength="${spec.length}" data-vault-digits="${spec.length}"`} autocomplete="off" data-vault-field="${field}" data-vault-pinfield value="${escapeAttr(value || "")}" ${disabled ? "disabled" : ""}></label>`;
+}
+
+/** The 6-digit code of the authenticator app (bảo mật Kho). */
+function vCodeField(id, field, label, value, disabled) {
+  return `<label class="vault-field"><span>${label}</span><input class="input vault-pin-small vault-code-field" id="${id}" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" data-vault-field="${field}" data-vault-digits="6" value="${escapeAttr(value || "")}" ${disabled ? "disabled" : ""}></label>`;
+}
+
+/** Sensitive actions: the 6-digit code when it is on, else the PIN (nothing for a Kho without a lock). */
+function vAuthField(m, id = "vaultAuth") {
+  const s = vs.st || {};
+  if (!s.hasLock) return "";
+  if (s.totp && s.totp.on) return vCodeField(id, "code", "Mã 6 số trong ứng dụng xác thực", m.code, m.busy);
+  return vPinField(id, "pin", vPinSpec().kind === "text" ? "Mật khẩu" : "Mã PIN", m.pin, m.busy);
+}
+
+/** The values a sensitive action sends, or the sentence to show when they are not filled in yet. */
+function vAuthOf(m) {
+  const s = vs.st || {};
+  if (!s.hasLock) return { auth: {} };
+  if (s.totp && s.totp.on) return /^\d{6}$/.test(String(m.code || "")) ? { auth: { code: m.code } } : { error: "Nhập mã 6 số đang hiện trong ứng dụng xác thực." };
+  const problem = vPinProblem(m.pin);
+  return problem ? { error: problem } : { auth: { pin: m.pin } };
+}
+
+const V_PIN_KINDS = [["4", "4 số"], ["6", "6 số"], ["8", "8 số"], ["text", "Mật khẩu"]];
+const vKindSpec = (k) => (k === "text" ? { kind: "text" } : { kind: "digits", length: Number(k) || 6 });
+const vSpecKind = (spec) => (spec.kind === "text" ? "text" : String(spec.length));
+const V_KIND_NOTE = {
+  4: "4 số: nhanh nhất nhưng dễ dò nhất. Nếu kẻ gian đã chạy được chương trình trong tài khoản Windows của bạn, dò hết 4 số chỉ mất vài phút.",
+  6: "6 số (nên dùng): cùng trường hợp đó, dò hết mất khoảng vài ngày.",
+  8: "8 số: dò hết mất nhiều năm.",
+  text: "Mật khẩu từ 8 ký tự: mạnh nhất, gõ lâu hơn; trên iPhone hiện bàn phím chữ."
+};
+
+function vPinKindPicker(m) {
+  return `
+    <div class="setting-stack vault-pin-kind">
+      <span class="setting-label" id="vaultPinKindLabel">Loại mã</span>
+      <div class="segmented is-fit" role="group" aria-labelledby="vaultPinKindLabel">
+        ${V_PIN_KINDS.map(([k, label]) => vSeg("pin-kind", k, label, m.kind === k, m.busy)).join("")}
+      </div>
+      <span class="setting-hint">${escapeHtml(V_KIND_NOTE[m.kind] || "")}</span>
+    </div>`;
 }
 
 function renderVaultPinDialog(m) {
+  const s = vs.st || {};
+  const totpOn = Boolean(s.totp && s.totp.on);
+  const cur = vPinSpec();
+  const curName = cur.kind === "text" ? "Mật khẩu" : "Mã PIN";
   let title;
   let text;
   let fields;
   let submit;
   if (m.type === "pin-new") {
+    const spec = vKindSpec(m.kind);
+    const name = spec.kind === "text" ? "Mật khẩu" : "Mã PIN";
     title = "Bật khoá Kho riêng";
     const plain = (vs.st && vs.st.stats && vs.st.stats.plain) || 0;
-    text = "Đặt mã PIN 4 số. Video chuyển vào Kho từ lúc này sẽ được mã hoá. Sau đó ViSUBLY cho bạn một mã khôi phục để lưu lại.";
-    fields = vPinField("vaultPin1", "pin1", "Mã PIN", m.pin1, m.busy) + vPinField("vaultPin2", "pin2", "Nhập lại mã PIN", m.pin2, m.busy)
+    text = `${spec.kind === "text" ? "Đặt mật khẩu (từ 8 ký tự)" : `Đặt mã PIN ${spec.length} số`}. Video chuyển vào Kho từ lúc này sẽ được mã hoá. Sau đó ViSUBLY cho bạn một mã khôi phục để lưu lại.`;
+    fields = vPinKindPicker(m) + vPinField("vaultPin1", "pin1", name, m.pin1, m.busy, spec) + vPinField("vaultPin2", "pin2", spec.kind === "text" ? "Nhập lại mật khẩu" : "Nhập lại mã PIN", m.pin2, m.busy, spec)
       + (plain ? `<label class="vault-check-row vault-pin-encrypt"><input type="checkbox" data-vault-toggle="encryptExisting" ${m.encryptExisting !== false ? "checked" : ""} ${m.busy ? "disabled" : ""}><span><strong>Mã hoá luôn ${plain} video đang có trong Kho</strong><span class="muted up-small">Chạy trong Tiến trình, vẫn xem được trong lúc chạy. Bỏ chọn thì các video này vẫn mở được mà không cần PIN, cho tới khi bạn bấm “Mã hoá ngay” trong Cài đặt.</span></span></label>` : "");
     submit = "Bật khoá";
   } else if (m.type === "pin-change") {
-    title = "Đổi mã PIN";
-    text = "Mã PIN mới chỉ dùng trên máy này. Mã khôi phục không đổi.";
-    fields = vPinField("vaultPinOld", "old", "Mã PIN hiện tại", m.old, m.busy) + vPinField("vaultPin1", "pin1", "Mã PIN mới", m.pin1, m.busy) + vPinField("vaultPin2", "pin2", "Nhập lại mã PIN mới", m.pin2, m.busy);
-    submit = "Đổi mã PIN";
+    const spec = vKindSpec(m.kind);
+    const name = spec.kind === "text" ? "Mật khẩu mới" : "Mã PIN mới";
+    title = "Đổi mã PIN hoặc loại mã";
+    text = "Mã mới chỉ dùng trên máy này, cho Kho trên mọi ổ. Mã khôi phục không đổi.";
+    fields = vPinField("vaultPinOld", "old", `${curName} hiện tại`, m.old, m.busy, cur) + vPinKindPicker(m)
+      + vPinField("vaultPin1", "pin1", name, m.pin1, m.busy, spec) + vPinField("vaultPin2", "pin2", spec.kind === "text" ? "Nhập lại mật khẩu mới" : "Nhập lại mã PIN mới", m.pin2, m.busy, spec)
+      + (totpOn ? vCodeField("vaultPinCode", "code", "Mã 6 số trong ứng dụng xác thực", m.code, m.busy) : "");
+    submit = "Đổi mã";
   } else if (m.purpose === "disable") {
     title = "Tắt khoá Kho riêng";
     text = "Các video sẽ được giải mã lại (chạy trong Tiến trình); khoá tắt khi xong. Sau đó ai mở thư mục Kho cũng xem được video.";
-    fields = vPinField("vaultPinAsk", "pin", "Mã PIN", m.pin, m.busy);
+    fields = vPinField("vaultPinAsk", "pin", curName, m.pin, m.busy, cur) + (totpOn ? vCodeField("vaultPinCode", "code", "Mã 6 số trong ứng dụng xác thực", m.code, m.busy) : "");
     submit = "Tắt khoá";
   } else {
     title = "Tạo mã khôi phục mới";
     text = "Mã khôi phục cũ sẽ không dùng được nữa.";
-    fields = vPinField("vaultPinAsk", "pin", "Mã PIN", m.pin, m.busy);
+    fields = vPinField("vaultPinAsk", "pin", curName, m.pin, m.busy, cur) + (totpOn ? vCodeField("vaultPinCode", "code", "Mã 6 số trong ứng dụng xác thực", m.code, m.busy) : "");
     submit = "Tạo mã mới";
   }
   return vDialog(`
@@ -6949,6 +7433,177 @@ function renderVaultPinDialog(m) {
       <button type="button" class="btn ${m.purpose === "disable" ? "danger-text" : "primary"}" data-vault="pin-submit" ${m.busy ? "disabled" : ""}>${m.busy ? "Đang xử lý…" : submit}</button>
     </div>
   `, { narrow: true });
+}
+
+// ---- Bảo mật Kho (1.11): mã một lần 6 số, nhật ký mở khoá, phím khẩn cấp (bảng S, T) ----------------------
+
+function vTotpSteps(step) {
+  const n = { auth: 0, scan: 1, confirm: 1, done: 2 }[step] || 0;
+  return `<div class="vault-totp-steps" aria-hidden="true">${[0, 1, 2].map((i) => `<span class="vault-totp-step ${i <= n ? "is-on" : ""}">${i + 1}</span>`).join("")}</div>`;
+}
+
+function renderVaultTotpDialog(m) {
+  const s = vs.st || {};
+  let body;
+  let actions;
+  if (m.step === "auth") {
+    const free = m.move && s.totp && s.totp.recoveryMove;
+    body = `
+      <h3 class="vault-totp-title">${m.move ? "Chuyển mã một lần sang điện thoại khác" : "Bật mã một lần 6 số"}</h3>
+      <p class="muted">${m.move
+        ? (free ? "Bạn vừa mở Kho bằng mã khôi phục, nên không cần mã của điện thoại cũ. Bước sau hiện mã QR mới; mã của điện thoại cũ thôi dùng được." : "Nhập mã 6 số đang hiện trên điện thoại cũ. Mất điện thoại cũ: khoá Kho rồi mở bằng mã khôi phục, sau đó quay lại đây.")
+        : "Sau mã PIN, ViSUBLY sẽ hỏi thêm mã 6 số từ ứng dụng xác thực trên điện thoại (Google Authenticator, Microsoft Authenticator, 1Password hay ứng dụng Mật khẩu của iPhone). Người chỉ biết mã PIN của bạn vẫn không mở được Kho."}</p>
+      <div class="vault-pin-fields">${m.move ? (free ? "" : vCodeField("vaultTotpAuth", "code", "Mã 6 số trên điện thoại cũ", m.code, m.busy)) : vPinField("vaultTotpAuth", "pin", vPinSpec().kind === "text" ? "Mật khẩu" : "Mã PIN", m.pin, m.busy)}</div>`;
+    actions = `<button type="button" class="btn ghost" data-vault="totp-cancel" ${m.busy ? "disabled" : ""}>Huỷ</button><button type="button" class="btn primary" data-vault="totp-next" ${m.busy ? "disabled" : ""}>${m.busy ? "Đang xử lý…" : "Tiếp"}</button>`;
+  } else if (m.step === "scan") {
+    body = `
+      <h3 class="vault-totp-title">Quét mã bằng ứng dụng xác thực</h3>
+      <div class="vault-totp-scan">
+        <img class="vault-totp-qr" src="${escapeAttr(m.qr || "")}" width="200" height="200" alt="Mã QR để thêm Kho riêng vào ứng dụng xác thực">
+        <div class="vault-totp-side">
+          <span class="muted up-small">Ứng dụng sẽ có dòng “ViSUBLY · Kho riêng”. Không quét được? Nhập khoá này trong ứng dụng:</span>
+          <div class="vault-totp-secret"><span class="mono">${escapeHtml(m.secret || "")}</span><button type="button" class="btn small" data-vault="totp-copy">${icon("copy", { size: 14 })}<span>Chép</span></button></div>
+          ${vCodeField("vaultTotpConfirm", "confirm", "Nhập mã 6 số đang hiện", m.confirm, m.busy)}
+          <span class="muted up-small">Để chắc điện thoại đã lưu đúng. Mã đổi mỗi 30 giây.</span>
+        </div>
+      </div>`;
+    actions = `<button type="button" class="btn ghost" data-vault="totp-cancel" ${m.busy ? "disabled" : ""}>Huỷ</button><button type="button" class="btn primary" data-vault="totp-confirm" ${m.busy ? "disabled" : ""}>${m.busy ? "Đang kiểm tra…" : m.move ? "Chuyển" : "Bật"}</button>`;
+  } else {
+    body = `
+      <h3 class="vault-totp-title">${m.move ? "Đã chuyển sang điện thoại mới" : "Đã bật mã một lần"}</h3>
+      <p class="muted">${escapeHtml(vTotpAskText((s.prefs && s.prefs.totpAsk) || "start12"))}</p>
+      <div class="up-warn">${icon("warn", { size: 16 })}<span>Mất điện thoại thì chỉ còn mã khôi phục 32 ký tự mở được Kho. Bạn còn giữ mã đó chứ? Không chắc thì tạo mã mới ngay.</span></div>`;
+    actions = `<button type="button" class="btn ghost" data-vault="lock-recovery">Tạo mã khôi phục mới</button><button type="button" class="btn primary" data-vault="modal-close">Xong</button>`;
+  }
+  return vDialog(`
+    ${vDialogHead("Mã một lần 6 số", "", !m.busy)}
+    ${vTotpSteps(m.step)}
+    ${body}
+    ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
+    <div class="up-dialog-actions">${actions}</div>
+  `, { narrow: m.step !== "scan", cls: "vault-totp" });
+}
+
+function vTotpAskText(mode) {
+  if (mode === "each") return "Từ giờ, mỗi lần mở Kho trên máy này, ViSUBLY hỏi mã 6 số ngay sau mã PIN. Mở từ iPhone cũng luôn hỏi.";
+  if (mode === "day") return "Từ giờ, lần đầu mở Kho sau khi bật app và lần đầu mỗi ngày, ViSUBLY hỏi mã 6 số ngay sau mã PIN. Mở từ iPhone thì luôn hỏi.";
+  return "Từ giờ, lần đầu mở Kho sau khi bật app và sau mỗi 12 giờ, ViSUBLY hỏi mã 6 số ngay sau mã PIN. Mở từ iPhone thì luôn hỏi.";
+}
+
+/** Step-up for one action (tắt mã một lần, xoá nhật ký…): the code, or the PIN. */
+function renderVaultAuthDialog(m) {
+  return vDialog(`
+    ${vDialogHead(m.title, "", !m.busy)}
+    <p class="muted">${escapeHtml(m.text || "")}</p>
+    <div class="vault-pin-fields">${vAuthField(m, "vaultAuthAsk")}</div>
+    ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
+    <div class="up-dialog-actions">
+      <button type="button" class="btn ghost" data-vault="modal-close" ${m.busy ? "disabled" : ""}>Huỷ</button>
+      <button type="button" class="btn ${m.danger ? "danger-text" : "primary"}" data-vault="auth-submit" ${m.busy ? "disabled" : ""}>${m.busy ? "Đang xử lý…" : escapeHtml(m.submit)}</button>
+    </div>
+  `, { narrow: true });
+}
+
+const V_LOG_LOCK = { manual: "Khoá", idle: "Tự khoá vì không dùng", suspend: "Khoá khi máy ngủ", "screen-lock": "Khoá khi khoá màn hình Windows", panic: "Khoá bằng phím khẩn cấp", tray: "Khoá khi thu xuống khay", remote: "Khoá từ iPhone" };
+const V_LOG_OPEN = { pin: "Mở bằng mã PIN", "pin+code": "Mở bằng mã PIN + mã 6 số", recovery: "Mở bằng mã khôi phục", hello: "Mở bằng Windows Hello", key: "Mở bằng khoá bảo mật" };
+const V_LOG_CHANGE = { "lock-on": "Bật khoá Kho", "lock-off": "Tắt khoá Kho", pin: "Đổi mã PIN", recovery: "Tạo mã khôi phục mới", "totp-on": "Bật mã một lần 6 số", "totp-moved": "Chuyển mã một lần sang điện thoại khác", "totp-off": "Tắt mã một lần 6 số", "log-cleared": "Xoá nhật ký" };
+
+function vWaitWords(ms) {
+  const sec = Math.ceil(ms / 1000);
+  return sec < 90 ? `${sec} giây` : `${Math.ceil(sec / 60)} phút`;
+}
+
+/** { what, tone: ok | warn | bad | quiet } of one line of the unlock log (no names, nothing typed). */
+function vLogLine(l) {
+  const times = l.count > 1 ? ` ${l.count} lần` : "";
+  const wait = l.waitMs ? `, chờ ${vWaitWords(l.waitMs)}` : "";
+  if (l.kind === "ok") return { what: V_LOG_OPEN[l.method] || "Mở Kho", tone: "ok" };
+  if (l.kind === "lock") return { what: V_LOG_LOCK[l.reason] || "Khoá", tone: "quiet" };
+  if (l.kind === "wrong-pin") return { what: `Sai mã PIN${times}${wait}`, tone: "bad" };
+  if (l.kind === "wrong-code") return { what: l.clock && !l.waitMs && !(l.count > 1) ? "Mã 6 số lệch giờ" : `Đúng PIN, sai mã 6 số${times}${wait}`, tone: "warn" };
+  return { what: V_LOG_CHANGE[l.what] || "Đổi cài đặt khoá", tone: "quiet" };
+}
+
+/** "Hôm nay 14:02", "Hôm qua 21:40", "18/12 09:15". */
+function vWhen(ts) {
+  const d = new Date(ts);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return `Hôm nay ${hm}`;
+  if (d.toDateString() === yesterday.toDateString()) return `Hôm qua ${hm}`;
+  return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")} ${hm}`;
+}
+
+function renderVaultLogRows(lines) {
+  if (!lines.length) return `<p class="muted">Chưa có dòng nào.</p>`;
+  return `<div class="vault-log">${lines.map((l) => {
+    const x = vLogLine(l);
+    return `<div class="vault-log-row"><span class="vault-log-dot is-${x.tone}" aria-hidden="true"></span><span class="vault-log-when">${escapeHtml(vWhen(l.at))}</span><span class="vault-log-where">${l.where === "iphone" ? "iPhone" : "Máy này"}</span><span class="vault-log-what">${escapeHtml(x.what)}</span></div>`;
+  }).join("")}</div>`;
+}
+
+function renderVaultLogDialog(m) {
+  return vDialog(`
+    ${vDialogHead("Nhật ký mở khoá", "200 dòng gần nhất · không ghi tên video hay mã đã nhập", !m.busy)}
+    ${m.loading ? `<p class="muted"><span class="spinner" aria-hidden="true"></span> Đang đọc…</p>` : renderVaultLogRows(m.lines || [])}
+    ${m.clearing ? `<div class="vault-pin-fields">${vAuthField(m, "vaultLogAuth")}</div>` : ""}
+    ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
+    <div class="up-dialog-actions">
+      ${m.clearing
+        ? `<button type="button" class="btn ghost" data-vault="log-clear-cancel" ${m.busy ? "disabled" : ""}>Không xoá</button><button type="button" class="btn danger-text" data-vault="log-clear-submit" ${m.busy ? "disabled" : ""}>${m.busy ? "Đang xoá…" : "Xoá nhật ký"}</button>`
+        : `<button type="button" class="btn ghost" data-vault="log-clear" ${m.loading || !(m.lines || []).length ? "disabled" : ""}>Xoá nhật ký…</button><button type="button" class="btn primary" data-vault="modal-close">Đóng</button>`}
+    </div>
+  `, { cls: "vault-log-dialog" });
+}
+
+/** A key press -> "Control+Alt+L"; null while only modifiers are down; "" for a key that cannot be used. */
+function vAcceleratorOf(e) {
+  const code = String(e.code || "");
+  let key = "";
+  if (/^Key[A-Z]$/.test(code)) key = code.slice(3);
+  else if (/^Digit[0-9]$/.test(code)) key = code.slice(5);
+  else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) key = code;
+  else if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return null;
+  if (!key || !(e.ctrlKey || e.altKey)) return "";
+  return [e.ctrlKey ? "Control" : "", e.altKey ? "Alt" : "", e.shiftKey ? "Shift" : "", key].filter(Boolean).join("+");
+}
+
+/** "Control+Alt+L" -> "Ctrl + Alt + L". */
+function vKeyWords(accel) {
+  return String(accel || "").replace(/Control/g, "Ctrl").split("+").join(" + ");
+}
+function vKeyCaps(accel) {
+  return String(accel || "").replace(/Control/g, "Ctrl").split("+").map((k) => `<span class="vault-kbd">${escapeHtml(k)}</span>`).join("");
+}
+
+function renderVaultPanicDialog(m) {
+  return vDialog(`
+    ${vDialogHead("Đổi phím khẩn cấp", "", !m.busy)}
+    <p class="muted">Bấm tổ hợp phím mới: Ctrl hoặc Alt (thêm Shift nếu muốn) và một chữ cái, chữ số hay phím F. Phím này dùng được cả khi đang ở app khác.</p>
+    <div class="vault-panic-capture" tabindex="0" data-vault-panic-capture aria-label="Bấm tổ hợp phím mới">${m.key ? vKeyCaps(m.key) : '<span class="muted">Đang chờ bạn bấm phím…</span>'}</div>
+    ${m.error ? `<div class="inline-error" role="alert">${escapeHtml(m.error)}</div>` : ""}
+    <div class="up-dialog-actions">
+      <button type="button" class="btn ghost" data-vault="modal-close" ${m.busy ? "disabled" : ""}>Huỷ</button>
+      <button type="button" class="btn primary" data-vault="panic-save" ${!m.key || m.busy ? "disabled" : ""}>Lưu</button>
+    </div>
+  `, { narrow: true });
+}
+
+/** "Có người thử mở Kho từ lần mở trước" (bảng R, last case): after an unlock with wrong tries before it. */
+function renderVaultUnlockAlert() {
+  const a = vs.st && vs.st.unlockAlert;
+  if (!a || !a.lines || !a.lines.length) return "";
+  const parts = a.lines.slice(-4).map((l) => `${vWhen(l.at)} · ${vLogLine(l).what.toLowerCase()}${l.where === "iphone" ? " từ iPhone" : " trên máy này"}`);
+  return `
+    <section class="vault-unlock-alert" role="status">
+      <span class="vault-unlock-alert-icon" aria-hidden="true">${icon("warn", { size: 18 })}</span>
+      <div class="vault-restored-text"><strong>Có người thử mở Kho từ lần mở trước</strong><span class="muted up-small">${escapeHtml(parts.join(". "))}.</span></div>
+      <div class="vault-restored-actions">
+        <button type="button" class="btn small" data-vault="unlock-log">Xem nhật ký</button>
+        <button type="button" class="btn small primary" data-vault="alert-ack">Đã biết</button>
+      </div>
+    </section>`;
 }
 
 function renderVaultRenameDialog(m) {
@@ -7348,6 +8003,7 @@ function renderVaultExportDialog(m) {
     </div>
     ${short ? `<div class="up-warn is-over">${icon("warn", { size: 16 })}<span>Ổ này không đủ chỗ.</span></div>` : ""}
     <label class="vault-check-row"><input type="checkbox" data-vault-toggle="removeFromVault" ${m.removeFromVault ? "checked" : ""}><span><strong>Xoá khỏi Kho sau khi lấy ra</strong><span class="muted up-small">Chỉ xoá khi file lấy ra đã được kiểm tra khớp với bản trong Kho.</span></span></label>
+    ${vs.st && vs.st.hasLock ? `<div class="vault-pin-fields vault-export-auth">${vAuthField(m, "vaultExportAuth")}<span class="muted up-small">File lấy ra không còn được mã hoá, nên ViSUBLY hỏi lại ${vs.st.totp && vs.st.totp.on ? "mã 6 số" : vPinSpec().kind === "text" ? "mật khẩu" : "mã PIN"} trước khi lấy.</span></div>` : ""}
     ${m.error ? `<div class="inline-error">${escapeHtml(m.error)}</div>` : ""}
     <div class="up-dialog-actions">
       <button type="button" class="btn ghost" data-vault="modal-close">Huỷ</button>

@@ -1,3 +1,13 @@
+## What's new in 1.11.0
+
+- **One-time codes for the Kho (Google Authenticator).** In **Cài đặt → Kho riêng → Bảo mật mở khoá**, turn on **Mã một lần**: scan the QR code with Google Authenticator (or any authenticator app), type a code to confirm, done. After the right PIN, the Kho asks for the 6-digit code from the phone. By default it asks the first time after the app starts, then again 12 hours after the last code; it can also ask every time or once a day. Opening the Kho from the iPhone always asks.
+- **The code is asked again for sensitive changes**: turning the lock off, changing the PIN, making a new recovery code, taking videos out of the Kho, turning the codes off and clearing the unlock log. Taking videos out now asks for the PIN (and the code), which it did not before.
+- **Longer PINs or a password.** New locks use a **6-digit PIN** by default; 4 or 8 digits and a password (8 characters or more) can be chosen. The PIN is checked with a key that is 4 times slower to guess. A Kho locked with a 4-digit PIN still opens as before and suggests a longer one.
+- **No phone at hand?** The recovery code opens the Kho without the 6-digit code, and moving the codes to a new phone works from there. When the PC clock is off and every code looks wrong, the lock screen says so and opens the Windows time settings.
+- **Unlock log** (**Xem…**): when the Kho was opened, locked and changed, from the PC or the iPhone, with wrong tries grouped. No video names. After wrong tries, the next unlock shows **Có người thử mở Kho từ lần mở trước**. Wrong tries from the iPhone also show a Windows notification.
+- **Panic key** **Ctrl+Alt+L** (can be changed): locks the Kho at once, from any app, with no animation, and hides ViSUBLY to the tray. Hiding to the tray locks the Kho too (can be turned off).
+- **iPhone**: the lock screen shows as many dots as the Kho's PIN has, a password field for a password, then the step for the 6-digit code.
+
 ## What's new in 1.10.0
 
 - **Pause and resume downloads.** Each row has **Tạm dừng** and **Tiếp tục**. The parts already downloaded are kept, and resuming fetches only what is missing (HLS, MP4 and MEGA links). Links that can only be downloaded in one go (some DASH or live streams) say so before you pause: they restart from the beginning.

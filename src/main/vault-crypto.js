@@ -28,7 +28,16 @@ const FILE_HEADER_BYTES = 32;
 const FILE_AAD_BYTES = 24;
 const DEFAULT_CHUNK_LOG2 = 16; // 64 KiB
 const READ_BATCH_CHUNKS = 16; // ~1 MiB per disk read
-const SCRYPT_PARAMS = Object.freeze({ N: 1 << 15, r: 8, p: 1 });
+const SCRYPT_PARAMS = Object.freeze({ N: 1 << 15, r: 8, p: 1 }); // PINs set before 1.11 (their entries keep it)
+// PINs set from 1.11 (bảo mật Kho): 4x the work and memory (128 MiB), about 0.4 s on an i3-10100F.
+const SCRYPT_PARAMS_STRONG = Object.freeze({ N: 1 << 17, r: 8, p: 1 });
+// What the PIN of a device entry is: digits of one length, or a password ("text", 8+ characters). Entries made
+// before 1.11 have none and are 4 digits. New locks default to 6 digits.
+const LEGACY_PIN_SPEC = Object.freeze({ kind: "digits", length: 4 });
+const DEFAULT_PIN_SPEC = Object.freeze({ kind: "digits", length: 6 });
+const PIN_LENGTHS = Object.freeze([4, 6, 8]);
+const TEXT_PIN_MIN = 8;
+const TEXT_PIN_MAX = 128;
 const SCRYPT_MAXMEM = 256 * 1024 * 1024;
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const RECOVERY_BYTES = 20; // 160 bits -> 32 base32 characters
@@ -51,10 +60,39 @@ function wipe(buffer) {
   if (Buffer.isBuffer(buffer)) buffer.fill(0);
 }
 
-/** "1234" (also full-width digits) -> "1234"; anything that is not exactly 4 digits -> null. */
-function normalizePin(pin) {
+/** { kind: "digits", length: 4 | 6 | 8 } or { kind: "text" }; anything else -> null. */
+function sanitizePinSpec(spec) {
+  if (!spec || typeof spec !== "object") return null;
+  if (spec.kind === "text") return { kind: "text" };
+  if (spec.kind === "digits" && PIN_LENGTHS.includes(Number(spec.length))) return { kind: "digits", length: Number(spec.length) };
+  return null;
+}
+
+/** The kind a PIN typed without one says: 4, 6 or 8 digits, else a password. */
+function pinSpecOf(pin) {
   const text = String(pin == null ? "" : pin).normalize("NFKC").trim();
-  return /^[0-9]{4}$/.test(text) ? text : null;
+  const digits = /^[0-9]+$/.test(text) ? text.length : 0;
+  return PIN_LENGTHS.includes(digits) ? { kind: "digits", length: digits } : { kind: "text" };
+}
+
+const samePinSpec = (a, b) => Boolean(a && b && a.kind === b.kind && (a.kind === "text" || a.length === b.length));
+
+/**
+ * "1234" (also full-width digits) -> "1234" for a 4-digit spec; a password is kept as typed (NFKC, ends trimmed),
+ * 8-128 characters. Anything else -> null.
+ */
+function normalizePin(pin, spec = LEGACY_PIN_SPEC) {
+  const s = sanitizePinSpec(spec) || LEGACY_PIN_SPEC;
+  const text = String(pin == null ? "" : pin).normalize("NFKC").trim();
+  if (s.kind === "text") return text.length >= TEXT_PIN_MIN && text.length <= TEXT_PIN_MAX ? text : null;
+  return new RegExp(`^[0-9]{${s.length}}$`).test(text) ? text : null;
+}
+
+/** The sentence shown when a PIN does not fit its spec. fresh: a new PIN being chosen ("Mã PIN mới …"). */
+function pinRule(spec, { fresh = false } = {}) {
+  const s = sanitizePinSpec(spec) || LEGACY_PIN_SPEC;
+  if (s.kind === "text") return `${fresh ? "Mật khẩu mới" : "Mật khẩu"} phải có từ ${TEXT_PIN_MIN} ký tự.`;
+  return `${fresh ? "Mã PIN mới" : "Mã PIN"} phải gồm đúng ${s.length} chữ số.`;
 }
 
 // ---- recovery code (Crockford base32, groups of 4) ---------------------------------------------------
@@ -124,9 +162,9 @@ function hkdf(ikm, salt, info) {
   return Buffer.from(crypto.hkdfSync("sha256", ikm, salt, Buffer.from(info, "utf8"), KEY_BYTES));
 }
 
-async function derivePinKey(pin, deviceSecret, salt, params = SCRYPT_PARAMS) {
-  const normalized = normalizePin(pin);
-  if (!normalized) throw vaultError("bad-pin", "Mã PIN phải gồm đúng 4 chữ số.");
+async function derivePinKey(pin, deviceSecret, salt, params = SCRYPT_PARAMS, spec = LEGACY_PIN_SPEC) {
+  const normalized = normalizePin(pin, spec);
+  if (!normalized) throw vaultError("bad-pin", pinRule(spec));
   if (!Buffer.isBuffer(deviceSecret) || deviceSecret.length < 16) throw vaultError("no-device-key", "Thiếu khoá thiết bị.");
   const stretched = await scryptAsync(Buffer.from(normalized, "utf8"), salt, params);
   try {
@@ -138,6 +176,11 @@ async function derivePinKey(pin, deviceSecret, salt, params = SCRYPT_PARAMS) {
 
 function deriveRecoveryKey(codeBytes, salt) {
   return hkdf(codeBytes, salt, "visubly-vault/recovery/v1");
+}
+
+/** Key that seals the secret of the "mã một lần 6 số" in the lock part (vault-totp.js). */
+function deriveTotpKey(masterKey, vaultId) {
+  return hkdf(masterKey, Buffer.from(String(vaultId), "utf8"), "visubly-vault/totp/v1");
 }
 
 /** Key for item meta files, derived from the master key. */
@@ -581,6 +624,10 @@ function readerStream(reader, start, end, { onData } = {}) {
 module.exports = {
   KEY_BYTES,
   SCRYPT_PARAMS,
+  SCRYPT_PARAMS_STRONG,
+  LEGACY_PIN_SPEC,
+  DEFAULT_PIN_SPEC,
+  PIN_LENGTHS,
   FILE_HEADER_BYTES,
   TAG_BYTES,
   DEFAULT_CHUNK_LOG2,
@@ -589,11 +636,16 @@ module.exports = {
   randomId,
   wipe,
   normalizePin,
+  sanitizePinSpec,
+  pinSpecOf,
+  samePinSpec,
+  pinRule,
   generateRecoveryCode,
   parseRecoveryCode,
   derivePinKey,
   deriveRecoveryKey,
   deriveMetaKey,
+  deriveTotpKey,
   seal,
   unseal,
   escrowKid,

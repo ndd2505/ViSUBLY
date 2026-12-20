@@ -63,6 +63,7 @@
     videos: [], videosLoaded: false, videosError: false,
     vault: { available: false, items: [], folders: {}, canLock: false, canUnlock: false }, vaultLoaded: false,
     pin: '', pinErr: '', pinWait: 0, pinBusy: false,   // PIN typed here to open Kho riêng (1.6.1, HTTPS only)
+    codeStep: false, code: '',                         // 1.11: the 6-digit code after a right PIN
     online: false,
     view: ls('vs_view') === 'grid' ? 'grid' : 'list',
     query: '',
@@ -392,31 +393,74 @@
     if (w) return { text: 'Nhập sai nhiều lần. Thử lại sau ' + w + ' giây.', err: true };
     if (S.pinBusy) return { text: 'Đang mở khoá…', err: false };
     if (S.pinErr) return { text: S.pinErr, err: true };
-    return { text: 'Nhập mã PIN 4 số của Kho riêng', err: false };
+    if (S.codeStep) return { text: 'Nhập mã 6 số trong ứng dụng xác thực', err: false };
+    var spec = pinSpec();
+    return { text: spec.kind === 'text' ? 'Nhập mật khẩu của Kho riêng' : 'Nhập mã PIN ' + spec.length + ' số của Kho riêng', err: false };
   }
+  /** The PIN's kind the PC set (4 digits for a Kho locked before 1.11). */
+  function pinSpec() {
+    var p = S.vault.unlock && S.vault.unlock.pin;
+    if (p && p.kind === 'text') return { kind: 'text' };
+    if (p && p.kind === 'digits' && (p.length === 4 || p.length === 6 || p.length === 8)) return { kind: 'digits', length: p.length };
+    return { kind: 'digits', length: 4 };
+  }
+  function typedLen() { return S.codeStep ? 6 : pinSpec().length || 0; }
+  function typed() { return S.codeStep ? S.code : S.pin; }
   function pinPad() {
     var m = pinMessage();
     var off = S.pinBusy || pinWaitLeft() ? ' disabled' : '';
+    var steps = S.vault.unlock && S.vault.unlock.code
+      ? '<div class="pinsteps" aria-hidden="true"><span class="' + (S.codeStep ? 'done' : 'now') + '">' + (S.codeStep ? '✓ ' : '') + (pinSpec().kind === 'text' ? 'Mật khẩu' : 'Mã PIN') + '</span><span class="' + (S.codeStep ? 'now' : '') + '">Mã 6 số</span></div>'
+      : '';
+    var head = steps + '<p class="pinmsg' + (m.err ? ' err' : '') + '" data-pinmsg role="status">' + esc(m.text) + '</p>';
+    if (!S.codeStep && pinSpec().kind === 'text') {
+      return head + '<form class="pinpass" data-pinpass autocomplete="off"><input type="password" data-pinpassin maxlength="128" autocomplete="off" aria-label="Mật khẩu của Kho"' + off + '>'
+        + '<button type="submit" class="btn primary"' + off + '>Mở</button></form>';
+    }
+    var n = typedLen();
+    var t = typed();
     var dots = '';
-    for (var i = 0; i < 4; i++) dots += '<span' + (i < S.pin.length ? ' class="on"' : '') + '></span>';
-    return '<p class="pinmsg' + (m.err ? ' err' : '') + '" data-pinmsg role="status">' + esc(m.text) + '</p>'
-      + '<div class="pindots" data-pindots aria-hidden="true">' + dots + '</div>'
+    for (var i = 0; i < n; i++) {
+      if (S.codeStep && i === 3) dots += '<i></i>';
+      dots += S.codeStep ? '<span' + (i < t.length ? ' class="on"' : '') + '>' + (i < t.length ? esc(t[i]) : '') + '</span>' : '<span' + (i < t.length ? ' class="on"' : '') + '></span>';
+    }
+    return head
+      + '<div class="pindots' + (S.codeStep ? ' code' : n > 6 ? ' long' : '') + '" data-pindots aria-hidden="true">' + dots + '</div>'
       + '<div class="pinpad" role="group" aria-label="Bàn phím số">' + ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'del'].map(function (k) {
         if (!k) return '<span></span>';
         if (k === 'del') return '<button type="button" data-pin="del" aria-label="Xoá một số"' + off + '>' + PIN_DEL + '</button>';
         return '<button type="button" data-pin="' + k + '"' + off + '>' + k + '</button>';
-      }).join('') + '</div>';
+      }).join('') + '</div>'
+      + (S.codeStep ? '<button type="button" class="pinback" data-codeback>Quay lại nhập ' + (pinSpec().kind === 'text' ? 'mật khẩu' : 'mã PIN') + '</button>' : '');
   }
   function patchPin() {
     var dots = $('[data-pindots]');
-    if (!dots) return;
-    for (var i = 0; i < dots.children.length; i++) dots.children[i].classList.toggle('on', i < S.pin.length);
+    var t = typed();
+    if (dots) {
+      var cells = dots.querySelectorAll('span');
+      for (var i = 0; i < cells.length; i++) {
+        cells[i].classList.toggle('on', i < t.length);
+        if (S.codeStep) cells[i].textContent = i < t.length ? t[i] : '';
+      }
+    }
     var m = pinMessage();
     var msg = $('[data-pinmsg]');
     if (msg) { msg.textContent = m.text; msg.classList.toggle('err', m.err); }
     var off = Boolean(S.pinBusy || pinWaitLeft());
-    var keys = document.querySelectorAll('[data-pin]');
+    var keys = document.querySelectorAll('[data-pin], [data-pinpass] input, [data-pinpass] button');
     for (var j = 0; j < keys.length; j++) keys[j].disabled = off;
+  }
+  /** The panel changes shape (PIN -> code, back): draw it again. */
+  function redrawLock() {
+    var p = $('[data-lockpanel]');
+    if (!p) return render({ quiet: true });
+    var div = document.createElement('div');
+    div.innerHTML = lockPanel();
+    var fresh = div.firstChild;
+    fresh.classList.remove('in', 'out');
+    p.parentNode.replaceChild(fresh, p);
+    var pass = $('[data-pinpassin]');
+    if (pass) pass.focus();
   }
   function pinShake() {
     var d = $('[data-pindots]');
@@ -435,27 +479,68 @@
   }
   function pinKey(k) {
     if (S.pinBusy || pinWaitLeft()) return;
-    if (k === 'del') S.pin = S.pin.slice(0, -1);
-    else if (S.pin.length < 4) S.pin += k;
+    var n = typedLen();
+    var t = typed();
+    if (k === 'del') t = t.slice(0, -1);
+    else if (t.length < n) t += k;
+    if (S.codeStep) S.code = t; else S.pin = t;
     S.pinErr = '';
     patchPin();
-    if (S.pin.length === 4) submitPin();
+    if (t.length === n) { if (S.codeStep) submitCode(); else submitPin(); }
   }
   function submitPin() {
     S.pinBusy = true;
     patchPin();
     postJson('/api/vault/unlock', { pin: S.pin }).then(function (r) {
       S.pinBusy = false;
+      if (r && r.ok && r.needCode) { S.pin = ''; S.code = ''; S.codeStep = true; S.pinErr = ''; redrawLock(); return; }
       if (r && r.ok) { fetchVault(); return; } // the unlock motion follows the new state (also pushed by the PC)
       S.pin = '';
+      var pass = $('[data-pinpassin]');
+      if (pass) pass.value = '';
       if (r && r.waitMs) { S.pinWait = Date.now() + r.waitMs; pinWaitTick(); }
-      if (r && r.code === 'wrong-pin') { S.pinErr = 'Sai mã PIN.'; pinShake(); }
+      if (r && (r.code === 'wrong-pin' || r.code === 'bad-pin')) { S.pinErr = pinSpec().kind === 'text' ? 'Sai mật khẩu.' : 'Sai mã PIN.'; pinShake(); }
       else if (r && r.code === 'https-only') S.pinErr = 'Cần kết nối an toàn (HTTPS) để nhập mã.';
       else if (r && r.code === 'no-unlock') { S.pinErr = 'Máy tính không cho mở khoá từ iPhone.'; fetchVault(); }
       else if (!(r && r.code)) S.pinErr = 'Không gửi được mã tới máy tính.';
       patchPin();
+      if (pass && !pinWaitLeft()) pass.focus();
     });
   }
+  function submitCode() {
+    S.pinBusy = true;
+    patchPin();
+    postJson('/api/vault/unlock-code', { code: S.code }).then(function (r) {
+      S.pinBusy = false;
+      if (r && r.ok) { fetchVault(); return; }
+      S.code = '';
+      if (r && r.code === 'code-expired') {
+        S.codeStep = false;
+        S.pinErr = 'Đã quá lâu sau khi nhập ' + (pinSpec().kind === 'text' ? 'mật khẩu' : 'mã PIN') + '. Nhập lại.';
+        redrawLock();
+        return;
+      }
+      if (r && r.waitMs) { S.pinWait = Date.now() + r.waitMs; pinWaitTick(); }
+      if (r && (r.code === 'wrong-code' || r.code === 'bad-code')) { S.pinErr = 'Mã không đúng hoặc đã hết hạn.'; pinShake(); }
+      else if (r && r.code === 'code-used') S.pinErr = 'Mã này vừa dùng rồi. Chờ mã mới (đổi mỗi 30 giây).';
+      else if (r && r.code === 'clock') S.pinErr = 'Giờ trên máy tính lệch khoảng ' + (r.driftMin || 1) + ' phút. Chỉnh giờ máy tính rồi thử lại.';
+      else if (r && r.code === 'https-only') S.pinErr = 'Cần kết nối an toàn (HTTPS) để nhập mã.';
+      else if (r && r.code === 'no-unlock') { S.pinErr = 'Máy tính không cho mở khoá từ iPhone.'; fetchVault(); }
+      else if (!(r && r.code) || r.code === 'failed') S.pinErr = 'Không gửi được mã tới máy tính.';
+      patchPin();
+    });
+  }
+  // A password: the phone's own keyboard, "Mở" or Return sends it.
+  document.addEventListener('submit', function (ev) {
+    var f = ev.target && ev.target.closest ? ev.target.closest('[data-pinpass]') : null;
+    if (!f) return;
+    ev.preventDefault();
+    var inp = f.querySelector('input');
+    if (!inp || !inp.value || S.pinBusy || pinWaitLeft()) return;
+    S.pin = inp.value;
+    S.pinErr = '';
+    submitPin();
+  });
 
   function lockPanel() {
     var a = S.vaultAnim;
@@ -857,6 +942,7 @@
   function onClick(ev) {
     var pk = ev.target.closest('[data-pin]');
     if (pk) { if (!pk.disabled) pinKey(pk.getAttribute('data-pin')); return; }
+    if (ev.target.closest('[data-codeback]')) { S.codeStep = false; S.code = ''; S.pin = ''; S.pinErr = ''; redrawLock(); return; }
     var t = ev.target.closest('[data-go],[data-play],[data-act]');
     if (!t) return;
     if (t.hasAttribute('data-go')) { go(t.getAttribute('data-go')); return; }
@@ -992,8 +1078,8 @@
   function applyVault(state) {
     var wasOpen = S.vault.available;
     var first = !S.vaultLoaded;
-    S.vault = state && typeof state === 'object' ? { available: Boolean(state.available), items: state.items || [], folders: state.folders || {}, canLock: Boolean(state.canLock), canUnlock: Boolean(state.canUnlock) } : { available: false, items: [], folders: {}, canLock: false, canUnlock: false };
-    if (S.vault.available) { S.pin = ''; S.pinErr = ''; S.pinBusy = false; }
+    S.vault = state && typeof state === 'object' ? { available: Boolean(state.available), items: state.items || [], folders: state.folders || {}, canLock: Boolean(state.canLock), canUnlock: Boolean(state.canUnlock), unlock: state.unlock && typeof state.unlock === 'object' ? state.unlock : null } : { available: false, items: [], folders: {}, canLock: false, canUnlock: false, unlock: null };
+    if (S.vault.available) { S.pin = ''; S.pinErr = ''; S.pinBusy = false; S.codeStep = false; S.code = ''; }
     S.vaultLoaded = true;
     var r = parseRoute();
     if (!first && wasOpen !== S.vault.available && r.name === 'vault') {

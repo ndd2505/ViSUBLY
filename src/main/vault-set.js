@@ -318,6 +318,18 @@ class VaultSet {
     return this.primary.hasDevicePin(deviceId);
   }
 
+  pinSpecFor(deviceId) {
+    return this.primary.pinSpecFor(deviceId);
+  }
+
+  get hasTotp() {
+    return this.primary.hasTotp;
+  }
+
+  openTotp(mk) {
+    return this.primary.openTotp(mk);
+  }
+
   lockUi() {
     for (const e of this.present()) e.vault.lockUi();
   }
@@ -364,6 +376,16 @@ class VaultSet {
     await this.ensureEscrow().catch((error) => this._log("warn", `escrow: ${error.message}`));
   }
 
+  /** First step of a two-step unlock (PIN, then the code): the master key, not yet given to the drives. */
+  async unwrapWithPin(pin, device) {
+    return this.primary.unwrapWithPin(pin, device);
+  }
+
+  async unlockWithKey(mk) {
+    this._setMasterKey(mk);
+    await this.ensureEscrow().catch((error) => this._log("warn", `escrow: ${error.message}`));
+  }
+
   async verifyPin(pin, device) {
     return this.primary.verifyPin(pin, device);
   }
@@ -374,13 +396,23 @@ class VaultSet {
     await this.ensureEscrow().catch((error) => this._log("warn", `escrow: ${error.message}`));
   }
 
-  async setDevicePin(pin, device) {
-    await this.primary.setDevicePin(pin, device);
+  async setDevicePin(pin, device, spec = null, mk = null) {
+    await this.primary.setDevicePin(pin, device, spec, mk);
     await this._spreadLock();
   }
 
-  async changePin(oldPin, newPin, device) {
-    await this.primary.changePin(oldPin, newPin, device);
+  async changePin(oldPin, newPin, device, spec = null) {
+    await this.primary.changePin(oldPin, newPin, device, spec);
+    await this._spreadLock();
+  }
+
+  async setTotp(secret) {
+    await this.primary.setTotp(secret);
+    await this._spreadLock();
+  }
+
+  async clearTotp() {
+    await this.primary.clearTotp();
     await this._spreadLock();
   }
 
@@ -391,10 +423,10 @@ class VaultSet {
   }
 
   /** Same lock and master key on every drive, so every drive is needed. */
-  async enableLock(pin, device) {
+  async enableLock(pin, device, spec) {
     this._requireAll("Cần cắm đủ các ổ của Kho để đặt mã PIN");
     const folders = await this.readFolders();
-    const result = await this.primary.enableLock(pin, device);
+    const result = await this.primary.enableLock(pin, device, spec);
     for (const e of this.present()) if (e.vault !== this.primary) await e.vault.adoptLock(this.primary.header);
     this._shareKey();
     await this.writeFolders(folders);

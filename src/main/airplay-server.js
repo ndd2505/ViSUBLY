@@ -832,6 +832,19 @@ class AirplayServer extends EventEmitter {
                 res.status(500).json({ ok: false, code: 'failed' });
             }
         });
+        // The 6-digit code after a right PIN (bảo mật Kho, 1.11): same rules as the PIN.
+        this.app.post('/api/vault/unlock-code', requireVault, async (req, res) => {
+            res.setHeader('Cache-Control', 'no-store');
+            if (!req.remoteAuth.device || !this.vaultRemote || typeof this.vaultRemote.unlockCode !== 'function') return res.status(401).json({ ok: false });
+            if (!req.socket.encrypted) return res.status(403).json({ ok: false, code: 'https-only' });
+            if (!this.allowUnlockAttempt(req.socket.remoteAddress || '')) return res.status(429).json({ ok: false, code: 'wait', waitMs: 60000 });
+            try {
+                const r = await this.vaultRemote.unlockCode(String((req.body && req.body.code) || ''), { device: req.remoteAuth.device.name });
+                res.status(r.ok ? 200 : r.code === 'wrong-code' ? 403 : r.code === 'wait' ? 429 : 409).json(r);
+            } catch {
+                res.status(500).json({ ok: false, code: 'failed' });
+            }
+        });
         this.app.get('/api/vault/:key/*rest', async (req, res) => {
             if (!this.vaultRemote) return res.status(404).end();
             const rest = Array.isArray(req.params.rest) ? req.params.rest.join('/') : String(req.params.rest || '');

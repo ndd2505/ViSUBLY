@@ -27,6 +27,9 @@ const { hideVaultFolder } = require("./vault-hide");
 const dups = require("./download-dups");
 const { lowerPriority } = require("./proc-priority");
 const diskHealth = require("./disk-health");
+const totp = require("./vault-totp");
+const { UnlockLog } = require("./vault-unlock-log");
+const QRCode = require("qrcode");
 
 const { vaultError } = vc;
 const SCHEME = "visubly-vault";
@@ -117,6 +120,12 @@ function sanitizeVaultSettings(input, base) {
   next.vaultDeleteOriginal = typeof input.vaultDeleteOriginal === "boolean" ? input.vaultDeleteOriginal : base.vaultDeleteOriginal;
   next.vaultRemote = typeof input.vaultRemote === "boolean" ? input.vaultRemote : base.vaultRemote;
   next.vaultRemoteUnlock = typeof input.vaultRemoteUnlock === "boolean" ? input.vaultRemoteUnlock : base.vaultRemoteUnlock;
+  // Bảo mật Kho (1.11): when the PC asks the 6-digit code, lock on "hide to tray", the panic hotkey, wrong-try notices.
+  next.vaultTotpAsk = totp.ASK_MODES.includes(input.vaultTotpAsk) ? input.vaultTotpAsk : base.vaultTotpAsk || totp.ASK_DEFAULT;
+  next.vaultLockOnTray = typeof input.vaultLockOnTray === "boolean" ? input.vaultLockOnTray : base.vaultLockOnTray !== false;
+  next.vaultPanicOn = typeof input.vaultPanicOn === "boolean" ? input.vaultPanicOn : base.vaultPanicOn !== false;
+  next.vaultPanicKey = sanitizeAccelerator(input.vaultPanicKey) || sanitizeAccelerator(base.vaultPanicKey) || PANIC_KEY_DEFAULT;
+  next.vaultNotifyWrong = typeof input.vaultNotifyWrong === "boolean" ? input.vaultNotifyWrong : base.vaultNotifyWrong !== false;
   next.vaultEmbedCover = typeof input.vaultEmbedCover === "boolean" ? input.vaultEmbedCover : base.vaultEmbedCover;
   next.vaultPreview = typeof input.vaultPreview === "boolean" ? input.vaultPreview : base.vaultPreview;
   next.vaultPreviewSec = Number.isFinite(Number(input.vaultPreviewSec)) && Number(input.vaultPreviewSec) >= 5 && Number(input.vaultPreviewSec) <= 60 ? Math.round(Number(input.vaultPreviewSec)) : base.vaultPreviewSec;
@@ -134,6 +143,22 @@ function sanitizeVaultSettings(input, base) {
     ? [...new Set(input.vaultStagingLeftovers.filter((p) => typeof p === "string" && path.isAbsolute(p) && /[\\/]\.incoming[\\/][^\\/]+$/i.test(p)).map((p) => path.normalize(p)))].slice(0, 200)
     : base.vaultStagingLeftovers || [];
   return next;
+}
+
+const PANIC_KEY_DEFAULT = "Control+Alt+L";
+const ACCEL_MODS = ["Control", "Alt", "Shift", "Super"];
+/**
+ * "Phím khẩn cấp": an Electron accelerator of 1-3 modifiers (Control or Alt among them) and one key A-Z, 0-9 or
+ * F1-F24, e.g. "Control+Alt+L". Anything else -> null.
+ */
+function sanitizeAccelerator(input) {
+  if (typeof input !== "string" || input.length > 40) return null;
+  const parts = input.split("+").map((p) => p.trim());
+  const key = (parts.pop() || "").toUpperCase();
+  if (!/^([A-Z0-9]|F([1-9]|1[0-9]|2[0-4]))$/.test(key)) return null;
+  const mods = ACCEL_MODS.filter((m) => parts.some((p) => p.toLowerCase() === m.toLowerCase() || (m === "Control" && /^ctrl$/i.test(p))));
+  if (mods.length !== parts.length || !mods.length || mods.length > 3 || !(mods.includes("Control") || mods.includes("Alt"))) return null;
+  return [...mods, key].join("+");
 }
 
 /** "encoder|profile|720|1080|1440|2160" -> { fps, analyzeSec, n }: measured speed of this PC, for the queue's estimate. */
@@ -210,6 +235,14 @@ const VAULT_SETTING_DEFAULTS = Object.freeze({
   vaultRemote: true,
   // The iPhone Remote may take the PIN (HTTPS only; wrong tries count with the PC's).
   vaultRemoteUnlock: true,
+  // Bảo mật Kho (1.11): the PC asks the 6-digit code at the first unlock after the app starts, then 12 h after the
+  // last code ("each" / "day" too); hiding to the tray locks the Kho; the panic hotkey locks and hides; the PC tells
+  // about wrong tries from the iPhone.
+  vaultTotpAsk: totp.ASK_DEFAULT,
+  vaultLockOnTray: true,
+  vaultPanicOn: true,
+  vaultPanicKey: PANIC_KEY_DEFAULT,
+  vaultNotifyWrong: true,
   // Exported MP4/M4V/MOV files get the item's cover as embedded cover art (Explorer, iPhone, TVs show it).
   vaultEmbedCover: true,
   // Hover preview clip made when a video comes in (seconds: 5-60).
@@ -270,6 +303,17 @@ function setupVault(ctx) {
     log
   });
   const limiter = new AttemptLimiter({ store: deviceStore });
+  // Bảo mật Kho (1.11). pendingUnlock: the key a right PIN opened while the 6-digit code is still to come (3 min).
+  // totpEnrol: the new secret between "quét mã QR" and the first right code. recoveryAt: the recovery code opened
+  // the Kho (it may then move the code to a new phone without the old phone's code, for 15 min).
+  const unlockLog = new UnlockLog({ file: path.join(ctx.userDataDir, "vault-unlock-log.json"), log });
+  const totpGate = new totp.TotpGate({ mode: ctx.getSettings().vaultTotpAsk });
+  let pendingUnlock = null;
+  let pendingTimer = null;
+  let totpEnrol = null;
+  let recoveryAt = 0;
+  let lastWrongNotice = 0;
+  let panicProblem = ""; // the panic key another app holds (Cài đặt shows it)
 
   let vault = null;
   let status = "unconfigured"; // unconfigured | missing | in-use | broken | ready
@@ -379,11 +423,22 @@ function setupVault(ctx) {
       // PIN typed on the iPhone (1.6.1): only while the vault would show there once open, and the PC allows it.
       canUnlock: () => Boolean(vault && status === "ready" && vault.hasLock && vault.isLocked && !jobs.hasMove()
         && settings().vaultRemote !== false && settings().vaultRemoteUnlock !== false),
+      // 1.11: the kind of PIN (cells on the phone) and whether the 6-digit code follows (always, when it is on).
+      unlockInfo: () => ({ pin: vault ? vault.pinSpecFor(device().id) : { ...vc.DEFAULT_PIN_SPEC }, code: Boolean(vault && vault.hasTotp) }),
       unlock: async (pin, info) => {
-        await unlockWithPin(pin);
+        const r = await unlockWithPin(pin, { via: "iphone" });
+        if (r && r.needCode) return { needCode: true };
         const name = String((info && info.device) || "iPhone").slice(0, 60);
         log("info", `vault unlocked from the iPhone Remote (${name})`);
         send("vault:remoteUnlocked", { device: name });
+        return {};
+      },
+      unlockCode: async (code, info) => {
+        await unlockWithCode(code, { via: "iphone" });
+        const name = String((info && info.device) || "iPhone").slice(0, 60);
+        log("info", `vault unlocked from the iPhone Remote with the 6-digit code (${name})`);
+        send("vault:remoteUnlocked", { device: name });
+        return {};
       }
     },
     ffmpegPath: ctx.ffmpegPath,
@@ -634,7 +689,7 @@ function setupVault(ctx) {
       stats: null,
       free: dir ? await freeFor(dir) : null,
       knownDirs: (s.vaultKnownDirs || []).map((d) => ({ dir: d, exists: store.isVaultFolderSync(d) })),
-      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, sleepKeepsWork: s.vaultSleepKeepsWork !== false, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same", diskHealth: s.vaultDiskHealth !== false },
+      prefs: { format: s.vaultFormat, quality: s.vaultQuality || "visual", autoLockMin: s.vaultAutoLockMin, lockOnScreenLock: s.vaultLockOnScreenLock, sleepKeepsWork: s.vaultSleepKeepsWork !== false, deleteOriginal: s.vaultDeleteOriginal, remote: s.vaultRemote !== false, remoteUnlock: s.vaultRemoteUnlock !== false, embedCover: s.vaultEmbedCover !== false, preview: s.vaultPreview !== false, previewSec: s.vaultPreviewSec || 15, targetRule: s.vaultTargetRule || "same", diskHealth: s.vaultDiskHealth !== false, totpAsk: s.vaultTotpAsk || totp.ASK_DEFAULT, lockOnTray: s.vaultLockOnTray !== false, panicOn: s.vaultPanicOn !== false, panicKey: sanitizeAccelerator(s.vaultPanicKey) || PANIC_KEY_DEFAULT, notifyWrong: s.vaultNotifyWrong !== false },
       healthSnooze: sanitizeSnooze(s.vaultHealthSnooze, {}),
       lastCheck: readCheckSummary(),
       healthNextAt: healthNextAt || 0,
@@ -660,6 +715,13 @@ function setupVault(ctx) {
       locked: vault.isLocked,
       devicePin: dev ? vault.hasDevicePin(dev.id) : false,
       deviceProtected: dev ? dev.protected : false,
+      // Bảo mật Kho: the kind of PIN this PC types (cells on the PIN screen), the 6-digit code step.
+      pin: dev ? vault.pinSpecFor(dev.id) : { ...vc.DEFAULT_PIN_SPEC },
+      totp: vault.hasLock && vault.hasTotp
+        ? { on: true, codeNext: totpGate.needsCode({ via: "pc" }), pending: Boolean(pendingUnlock && pendingUnlock.via === "pc" && pendingUnlock.vaultId === vault.id), nextAskAt: totpGate.nextAskAt(), recoveryMove: Boolean(recoveryAt && Date.now() - recoveryAt < RECOVERY_GRACE_MS) }
+        : { on: false, codeNext: false, pending: false, nextAskAt: 0, recoveryMove: false },
+      unlockAlert: vault.isLocked ? null : unlockLog.alert(),
+      panicProblem: panicProblem || null,
       stats: await vaultStats(),
       members: await memberStates(),
       // Own PC only (scripts/vault-admin.js install-pub): the "Chìa quản trị" line in Cài đặt.
@@ -688,6 +750,8 @@ function setupVault(ctx) {
 
   async function openCurrent({ carryKeyFrom = null } = {}) {
     statsCache = null;
+    dropPending();
+    dropEnrol();
     const dir = settings().vaultDir;
     if (!dir) {
       status = "unconfigured";
@@ -903,6 +967,8 @@ function setupVault(ctx) {
   const sleepKeepsWork = () => settings().vaultSleepKeepsWork !== false;
 
   function doLock(reason) {
+    if (dropPending()) send("vault:codeExpired", {});
+    dropEnrol();
     if (!vault || !vault.hasLock) return;
     if (vault.isLocked) {
       // Screens already locked with the keys kept for jobs: going to sleep keeps them ("Máy ngủ vẫn chạy tiếp"), or
@@ -941,6 +1007,7 @@ function setupVault(ctx) {
     heldStaging = "";
     sweepStagingLeftovers().catch(() => {});
     send("vault:locked", { reason, background: hold });
+    logLine({ kind: "lock", where: reason === "remote" ? "iphone" : "pc", reason: String(reason || "manual") });
     broadcast();
     if (hold) {
       clearInterval(heldTimer);
@@ -1016,23 +1083,148 @@ function setupVault(ctx) {
     broadcast();
   }
 
-  /** Runs a PIN check through the wrong-PIN back-off. */
-  async function withPin(v, fn) {
+  /**
+   * Runs a PIN check through the wrong-PIN back-off. where: "pc" | "iphone" (unlock log, notices). keep: the 6-digit
+   * code comes next, so a right PIN does not clear the wrong tries yet (PIN and code count together).
+   */
+  async function withPin(v, fn, { where = "pc", keep = false } = {}) {
     const gate = limiter.check(v.id);
-    if (!gate.allowed) throw Object.assign(vaultError("wait", `Nhập sai nhiều lần. Thử lại sau ${Math.ceil(gate.waitMs / 1000)} giây.`), { waitMs: gate.waitMs });
+    if (!gate.allowed) throw waitError(gate.waitMs);
     try {
       const result = await fn();
-      limiter.success(v.id);
+      if (!keep) limiter.success(v.id);
       return result;
     } catch (error) {
       if (error.code === "wrong-pin") {
         const { waitMs, failures } = limiter.fail(v.id);
         error.waitMs = waitMs;
         error.failures = failures;
-        if (waitMs) error.message = `Sai mã PIN. Thử lại sau ${Math.ceil(waitMs / 1000)} giây.`;
+        if (waitMs) error.message = `Sai mã PIN. Thử lại sau ${waitText(waitMs)}.`;
+        logLine({ kind: "wrong-pin", where, waitMs });
+        noticeWrong(where, "pin", failures, waitMs);
       }
       throw error;
     }
+  }
+
+  // ---- bảo mật Kho (1.11): the 6-digit code, two-step unlock, unlock log --------------------------------
+
+  const PENDING_MS = 3 * 60 * 1000;
+  const ENROL_MS = 15 * 60 * 1000;
+  const RECOVERY_GRACE_MS = 15 * 60 * 1000;
+
+  const waitText = (ms) => {
+    const sec = Math.ceil(ms / 1000);
+    return sec < 90 ? `${sec} giây` : `${Math.ceil(sec / 60)} phút`;
+  };
+  const waitError = (waitMs) => Object.assign(vaultError("wait", `Nhập sai nhiều lần. Thử lại sau ${waitText(waitMs)}.`), { waitMs });
+
+  function logLine(entry) {
+    try {
+      unlockLog.add(entry);
+    } catch (error) {
+      log("warn", `unlock log: ${error.message}`);
+    }
+  }
+
+  /** Windows notification for wrong tries from the iPhone (on the PC the person typing sees the screen). */
+  function noticeWrong(where, what, failures, waitMs) {
+    if (where !== "iphone" || settings().vaultNotifyWrong === false || !Notification) return;
+    const now = Date.now();
+    if (now - lastWrongNotice < 60000 && !waitMs) return;
+    lastWrongNotice = now;
+    const time = new Date(now).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+    const title = what === "code" ? "Có người nhập sai mã 6 số của Kho riêng" : "Có người nhập sai mã PIN Kho riêng";
+    const body = `${failures} lần từ iPhone lúc ${time}. Kho vẫn khoá${waitMs ? `, phải chờ ${waitText(waitMs)} mới thử tiếp được.` : "."}`;
+    try { new Notification({ title, body, icon: ctx.notificationIcon }).show(); } catch {}
+  }
+
+  /** Forgets the key of a PIN still waiting for its code. True when there was one. */
+  function dropPending() {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+    if (!pendingUnlock) return false;
+    vc.wipe(pendingUnlock.mk);
+    pendingUnlock = null;
+    return true;
+  }
+
+  function holdPending(v, mk, via) {
+    dropPending();
+    pendingUnlock = { mk, via, vaultId: v.id, at: Date.now() };
+    pendingTimer = setTimeout(() => {
+      if (!dropPending()) return;
+      send("vault:codeExpired", {});
+      broadcast();
+    }, PENDING_MS);
+    pendingTimer.unref?.();
+  }
+
+  function dropEnrol() {
+    if (totpEnrol) vc.wipe(totpEnrol.secret);
+    totpEnrol = null;
+  }
+
+  const clockMessage = (driftMin) => `Mã khớp với giờ lệch ${Math.abs(driftMin)} phút: đồng hồ của máy này hoặc của điện thoại đang chạy sai. Bật "Đặt giờ tự động" trong Cài đặt Windows rồi nhập lại.`;
+
+  /**
+   * The 6-digit code against the Kho's secret (opened with mk, default the key in memory). Wrong codes count with
+   * wrong PINs; a code from a clock a few minutes off or one used already does not count (it took a real code).
+   */
+  function checkCode(v, code, mk, where = "pc") {
+    const gate = limiter.check(v.id);
+    if (!gate.allowed) throw waitError(gate.waitMs);
+    const secret = v.openTotp(mk || undefined);
+    let r;
+    try {
+      r = totp.verifyTotp(secret, code, { lastStep: totpGate.lastStep });
+    } finally {
+      vc.wipe(secret);
+    }
+    if (r.ok) {
+      totpGate.passed(r.step);
+      limiter.success(v.id);
+      return r;
+    }
+    if (r.reason === "format") throw vaultError("bad-code", "Mã gồm đúng 6 chữ số.");
+    if (r.reason === "clock") {
+      logLine({ kind: "wrong-code", where, clock: true });
+      throw Object.assign(vaultError("clock", clockMessage(r.driftMin)), { driftMin: r.driftMin });
+    }
+    if (r.reason === "used") throw vaultError("code-used", "Mã này vừa dùng rồi. Chờ mã mới trên điện thoại rồi nhập.");
+    const { waitMs, failures } = limiter.fail(v.id);
+    logLine({ kind: "wrong-code", where, waitMs });
+    noticeWrong(where, "code", failures, waitMs);
+    const message = `Mã không đúng hoặc đã hết hạn. ${waitMs ? `Thử lại sau ${waitText(waitMs)}.` : "Chờ mã mới trên điện thoại rồi nhập lại."}`;
+    throw Object.assign(vaultError("wrong-code", message), { waitMs, failures });
+  }
+
+  /** Opens the Kho with a key unwrapped by the PIN (and checked by the code when it was asked). */
+  async function openWithKey(v, mk, { via = "pc", method = "pin" } = {}) {
+    try {
+      await v.unlockWithKey(mk);
+    } catch (error) {
+      vc.wipe(mk);
+      throw error;
+    }
+    limiter.success(v.id);
+    logLine({ kind: "ok", where: via, method });
+    afterUnlock();
+    await broadcast();
+  }
+
+  /**
+   * Sensitive actions (đổi khoá, xuất video ra ngoài…): a fresh 6-digit code when it is on, even right after an
+   * unlock; else the PIN. A Kho without a lock asks nothing.
+   */
+  async function stepUp(v, { pin, code } = {}) {
+    if (!v.hasLock) return;
+    if (v.hasTotp) {
+      v.requireKey();
+      checkCode(v, code, null, "pc");
+      return;
+    }
+    await withPin(v, () => v.verifyPin(pin, device()));
   }
 
   function afterUnlock() {
@@ -2180,8 +2372,8 @@ function setupVault(ctx) {
       const result = await fn(arg || {});
       return { ok: true, ...(result || {}) };
     } catch (error) {
-      if (!["wrong-pin", "wait", "locked", "cancelled"].includes(error.code)) log("warn", `${channel}: ${error.code || ""} ${error.message}`);
-      return { ok: false, error: { code: error.code || "failed", message: error.message, waitMs: error.waitMs || 0, failures: error.failures || 0 } };
+      if (!["wrong-pin", "wait", "locked", "cancelled", "wrong-code", "bad-code", "bad-pin", "clock", "code-used", "code-expired"].includes(error.code)) log("warn", `${channel}: ${error.code || ""} ${error.message}`);
+      return { ok: false, error: { code: error.code || "failed", message: error.message, waitMs: error.waitMs || 0, failures: error.failures || 0, driftMin: error.driftMin || 0 } };
     }
   });
 
@@ -2322,7 +2514,31 @@ function setupVault(ctx) {
     if (Number(prefs.previewSec) >= 5 && Number(prefs.previewSec) <= 60) partial.vaultPreviewSec = Math.round(Number(prefs.previewSec));
     if (prefs.parallel === 1 || prefs.parallel === 2 || prefs.parallel === null) partial.vaultParallel = prefs.parallel;
     if (typeof prefs.diskHealth === "boolean") partial.vaultDiskHealth = prefs.diskHealth;
+    if (totp.ASK_MODES.includes(prefs.totpAsk)) partial.vaultTotpAsk = prefs.totpAsk;
+    if (typeof prefs.lockOnTray === "boolean") partial.vaultLockOnTray = prefs.lockOnTray;
+    if (typeof prefs.panicOn === "boolean") partial.vaultPanicOn = prefs.panicOn;
+    if (prefs.panicKey !== undefined) {
+      const key = sanitizeAccelerator(prefs.panicKey);
+      if (!key) throw vaultError("bad-key", "Phím khẩn cấp cần Ctrl hoặc Alt và một chữ cái, chữ số hay phím F.");
+      partial.vaultPanicKey = key;
+    }
+    if (typeof prefs.notifyWrong === "boolean") partial.vaultNotifyWrong = prefs.notifyWrong;
+    const oldPanicKey = settings().vaultPanicKey;
     await ctx.saveSettings(partial);
+    if (partial.vaultTotpAsk) totpGate.configure({ mode: partial.vaultTotpAsk });
+    if ("vaultPanicOn" in partial || "vaultPanicKey" in partial) {
+      const problem = ctx.onPanicKeyChanged ? ctx.onPanicKeyChanged() : "";
+      panicProblem = problem || "";
+      if (problem) {
+        // Another app holds the new key: keep the one that worked.
+        if ("vaultPanicKey" in partial && partial.vaultPanicKey !== oldPanicKey) {
+          await ctx.saveSettings({ vaultPanicKey: oldPanicKey });
+          panicProblem = ctx.onPanicKeyChanged() || "";
+        }
+        await broadcast();
+        throw vaultError("key-taken", problem);
+      }
+    }
     if ("vaultDiskHealth" in partial) scheduleHealth(0);
     if ("vaultParallel" in partial) jobs._pump(); // a second slot may start a waiting import right away
     await broadcast();
@@ -2408,24 +2624,65 @@ function setupVault(ctx) {
     await broadcast();
   });
 
-  /** PIN from the PC's keypad or the iPhone Remote: one limiter for both (wrong tries count together). */
-  async function unlockWithPin(pin) {
+  /**
+   * PIN from the PC's keypad or the iPhone Remote: one limiter for both (wrong tries count together). With the
+   * 6-digit code on and due (always on the iPhone), a right PIN keeps the key aside for 3 minutes and answers
+   * { needCode: true }: the Kho opens after unlockWithCode.
+   */
+  async function unlockWithPin(pin, { via = "pc" } = {}) {
     const v = requireVault();
-    if (!v.hasLock || !v.isLocked) return;
-    await withPin(v, () => v.unlockWithPin(pin, device()));
-    afterUnlock();
-    await broadcast();
+    if (!v.hasLock || !v.isLocked) return {};
+    dropPending();
+    const needCode = v.hasTotp && totpGate.needsCode({ via });
+    const mk = await withPin(v, () => v.unwrapWithPin(pin, device()), { where: via, keep: needCode });
+    if (needCode) {
+      holdPending(v, mk, via);
+      await broadcast();
+      return { needCode: true };
+    }
+    await openWithKey(v, mk, { via, method: "pin" });
+    return {};
   }
-  handle("vault:unlock", async ({ pin }) => {
-    await unlockWithPin(pin);
+
+  /** Second step: the code for the key a right PIN left aside (same place, within 3 minutes). */
+  async function unlockWithCode(code, { via = "pc" } = {}) {
+    const v = requireVault();
+    if (!v.hasLock || !v.isLocked) {
+      dropPending();
+      return {};
+    }
+    const p = pendingUnlock;
+    if (!p || p.vaultId !== v.id || p.via !== via || Date.now() - p.at > PENDING_MS) {
+      if (!p || p.via === via) dropPending();
+      throw vaultError("code-expired", "Đã quá lâu sau khi nhập mã PIN. Hãy nhập lại mã PIN.");
+    }
+    checkCode(v, code, p.mk, via);
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+    pendingUnlock = null;
+    await openWithKey(v, p.mk, { via, method: "pin+code" });
+    return {};
+  }
+
+  handle("vault:unlock", async ({ pin }) => unlockWithPin(pin));
+  handle("vault:unlockCode", async ({ code }) => unlockWithCode(code));
+  // "Quay lại" on the code step: the PIN's key leaves memory.
+  handle("vault:unlockCancel", async () => {
+    if (pendingUnlock && pendingUnlock.via === "pc" && dropPending()) await broadcast();
   });
-  handle("vault:unlockRecovery", async ({ code, newPin }) => {
+  handle("vault:unlockRecovery", async ({ code, newPin, pinSpec }) => {
     const v = requireVault();
     if (!v.hasLock) return {};
-    if (newPin !== undefined && !vc.normalizePin(newPin)) throw vaultError("bad-pin", "Mã PIN mới phải gồm đúng 4 chữ số.");
+    const spec = vc.sanitizePinSpec(pinSpec) || v.pinSpecFor(device().id);
+    if (newPin !== undefined && !vc.normalizePin(newPin, spec)) throw vaultError("bad-pin", vc.pinRule(spec, { fresh: true }));
+    dropPending();
     await v.unlockWithRecovery(code);
-    if (newPin !== undefined) await v.setDevicePin(newPin, device());
+    if (newPin !== undefined) await v.setDevicePin(newPin, device(), spec);
     limiter.success(v.id);
+    // The recovery code stands in for the 6-digit code, and may move it to a new phone for a while.
+    totpGate.passed();
+    recoveryAt = Date.now();
+    logLine({ kind: "ok", where: "pc", method: "recovery" });
     afterUnlock();
     await broadcast();
   });
@@ -2436,9 +2693,11 @@ function setupVault(ctx) {
     doLock("manual");
   });
   // encryptExisting: false keeps the videos already in the vault readable without the PIN until "Mã hoá ngay".
-  handle("vault:enableLock", async ({ pin, encryptExisting = true }) => {
+  handle("vault:enableLock", async ({ pin, encryptExisting = true, pinSpec = null }) => {
     const v = requireOpen();
-    const { recoveryCode } = await v.enableLock(pin, device());
+    const { recoveryCode } = await v.enableLock(pin, device(), vc.sanitizePinSpec(pinSpec) || vc.pinSpecOf(pin));
+    totpGate.reset();
+    logLine({ kind: "change", what: "lock-on" });
     afterUnlock();
     const plain = (await v.listItems()).filter((item) => !item.encrypted && !item.broken);
     let jobId = null;
@@ -2456,11 +2715,21 @@ function setupVault(ctx) {
     await broadcast();
     return { jobId, count: plain.length };
   });
-  handle("vault:disableLock", async ({ pin }) => {
+  handle("vault:disableLock", async ({ pin, code }) => {
     const v = requireVault();
     if (!v.hasLock) return {};
     if (jobs.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
-    await withPin(v, () => (v.isLocked ? v.unlockWithPin(pin, device()) : v.verifyPin(pin, device())));
+    const mk = await withPin(v, () => v.unwrapWithPin(pin, device()), { keep: v.hasTotp });
+    try {
+      if (v.hasTotp) checkCode(v, code, mk, "pc");
+    } catch (error) {
+      vc.wipe(mk);
+      throw error;
+    }
+    dropPending();
+    if (v.isLocked) await v.unlockWithKey(mk);
+    else vc.wipe(mk);
+    logLine({ kind: "change", what: "lock-off" });
     afterUnlock();
     const encryptedCount = (await v.listItems()).filter((item) => item.encrypted).length;
     if (!encryptedCount) {
@@ -2473,16 +2742,104 @@ function setupVault(ctx) {
     await broadcast();
     return { jobId, toDecrypt: encryptedCount };
   });
-  handle("vault:changePin", async ({ oldPin, newPin }) => {
+  // pinSpec: change the PIN's kind too (4 / 6 / 8 digits or a password); none = keep it.
+  handle("vault:changePin", async ({ oldPin, newPin, code, pinSpec = null }) => {
     const v = requireVault();
-    await withPin(v, () => v.changePin(oldPin, newPin, device()));
+    const spec = vc.sanitizePinSpec(pinSpec) || v.pinSpecFor(device().id);
+    if (!vc.normalizePin(newPin, spec)) throw vaultError("bad-pin", vc.pinRule(spec, { fresh: true }));
+    const mk = await withPin(v, () => v.unwrapWithPin(oldPin, device()), { keep: v.hasTotp });
+    try {
+      if (v.hasTotp) checkCode(v, code, mk, "pc");
+      await v.setDevicePin(newPin, device(), spec, mk);
+    } finally {
+      vc.wipe(mk);
+    }
+    logLine({ kind: "change", what: "pin" });
     await broadcast();
   });
-  handle("vault:newRecoveryCode", async ({ pin }) => {
+  handle("vault:newRecoveryCode", async ({ pin, code }) => {
     const v = requireVault();
-    await withPin(v, () => v.verifyPin(pin, device()));
+    const mk = await withPin(v, () => v.unwrapWithPin(pin, device()), { keep: v.hasTotp });
+    try {
+      if (v.hasTotp) checkCode(v, code, mk, "pc");
+    } finally {
+      vc.wipe(mk);
+    }
     v.requireUnlocked();
-    return { recoveryCode: await v.newRecoveryCode() };
+    const recoveryCode = await v.newRecoveryCode();
+    logLine({ kind: "change", what: "recovery" });
+    return { recoveryCode };
+  });
+
+  // ---- mã một lần 6 số (bật, chuyển sang điện thoại khác, tắt), nhật ký mở khoá ----------------------------
+
+  // Step 1: a new secret + its QR. Turning it on asks the PIN; moving it to another phone asks the old phone's code,
+  // or nothing in the 15 minutes after the recovery code opened the Kho (the old phone is lost).
+  handle("vault:totpBegin", async ({ pin, code } = {}) => {
+    const v = requireOpen();
+    if (!v.hasLock) throw vaultError("no-lock", "Hãy đặt mã PIN cho Kho trước.");
+    const move = v.hasTotp;
+    if (move) {
+      if (!(recoveryAt && Date.now() - recoveryAt < RECOVERY_GRACE_MS)) checkCode(v, code, null, "pc");
+    } else {
+      await withPin(v, () => v.verifyPin(pin, device()));
+    }
+    dropEnrol();
+    const secret = totp.generateSecret();
+    totpEnrol = { secret, at: Date.now(), vaultId: v.id };
+    const qr = await QRCode.toDataURL(totp.otpauthUri(secret), { width: 240, margin: 1, errorCorrectionLevel: "M" });
+    return { secret: totp.formatSecret(secret), qr, move };
+  });
+  // Step 2: the code the phone shows now proves it saved the secret; then the Kho keeps it.
+  handle("vault:totpConfirm", async ({ code } = {}) => {
+    const v = requireOpen();
+    const e = totpEnrol;
+    if (!e || e.vaultId !== v.id || Date.now() - e.at > ENROL_MS) {
+      dropEnrol();
+      throw vaultError("code-expired", "Đã quá lâu. Hãy bắt đầu lại để có mã QR mới.");
+    }
+    const r = totp.verifyTotp(e.secret, code);
+    if (r.reason === "format") throw vaultError("bad-code", "Mã gồm đúng 6 chữ số.");
+    if (r.reason === "clock") throw Object.assign(vaultError("clock", clockMessage(r.driftMin)), { driftMin: r.driftMin });
+    if (!r.ok) throw vaultError("wrong-code", "Mã chưa đúng. Nhập mã đang hiện trong ứng dụng (mã đổi mỗi 30 giây).");
+    const moved = v.hasTotp;
+    await v.setTotp(e.secret);
+    dropEnrol();
+    totpGate.reset();
+    totpGate.passed(r.step);
+    recoveryAt = 0;
+    logLine({ kind: "change", what: moved ? "totp-moved" : "totp-on" });
+    await broadcast();
+    return {};
+  });
+  handle("vault:totpCancel", async () => {
+    dropEnrol();
+  });
+  handle("vault:totpDisable", async ({ code } = {}) => {
+    const v = requireOpen();
+    if (!v.hasTotp) return {};
+    checkCode(v, code, null, "pc");
+    await v.clearTotp();
+    totpGate.reset();
+    logLine({ kind: "change", what: "totp-off" });
+    await broadcast();
+    return {};
+  });
+  handle("vault:unlockLog", async () => {
+    requireOpen();
+    return { lines: unlockLog.list() };
+  });
+  handle("vault:ackUnlockAlert", async () => {
+    unlockLog.ackAlert();
+    await broadcast();
+  });
+  // "Xoá nhật ký": the 6-digit code (or the PIN); the cleared log starts with a line saying so.
+  handle("vault:clearUnlockLog", async ({ pin, code } = {}) => {
+    const v = requireOpen();
+    await stepUp(v, { pin, code });
+    unlockLog.clear();
+    logLine({ kind: "change", what: "log-cleared" });
+    return { lines: unlockLog.list() };
   });
 
   handle("vault:list", async () => {
@@ -2599,6 +2956,11 @@ function setupVault(ctx) {
     if (FORMATS.includes(format)) await ctx.saveSettings({ vaultFormat: format, vaultQuality: q });
     return { jobIds: jobs.enqueueImport(clean, { deleteOriginal, purge, format, quality: q }) };
   });
+  // "Mở Cài đặt thời gian của Windows" (code from a clock that is off), "Mở Cài đặt Windows" (Windows Hello PIN).
+  handle("vault:openWindowsSettings", async ({ page = "" } = {}) => {
+    const url = { time: "ms-settings:dateandtime", hello: "ms-settings:signinoptions" }[page];
+    if (url && shell && shell.openExternal) await shell.openExternal(url);
+  });
   handle("vault:selectExportDir", async () => {
     const w = ctx.getMainWindow();
     const result = await dialog.showOpenDialog(w, { title: "Chọn nơi lưu video lấy ra khỏi Kho", properties: ["openDirectory", "createDirectory"] });
@@ -2619,9 +2981,11 @@ function setupVault(ctx) {
     const items = (await v.listItems()).filter((item) => !item.broken && (ids ? ids.includes(item.id) : item.previewSec !== sec));
     return { jobIds: jobs.enqueuePreviews(items.map((item) => item.id), { sec }), count: items.length };
   });
-  handle("vault:export", async ({ ids = [], destDir, removeFromVault = false }) => {
+  // Videos leave the Kho unencrypted: the 6-digit code (or the PIN) first (bảo mật Kho, bảng T · B).
+  handle("vault:export", async ({ ids = [], destDir, removeFromVault = false, pin, code }) => {
     const v = requireOpen();
     if (!destDir || !path.isAbsolute(destDir)) throw vaultError("no-dest", "Chưa chọn thư mục để lấy video ra.");
+    await stepUp(v, { pin, code });
     const items = (await v.listItems()).filter((item) => ids.includes(item.id) && !item.broken);
     return { jobIds: jobs.enqueueExport(items, { destDir, removeFromVault, embedCover: settings().vaultEmbedCover !== false }) };
   });
@@ -2877,7 +3241,28 @@ function setupVault(ctx) {
     },
     onSettingsChanged(next) {
       session.configure({ autoLockMin: next.vaultAutoLockMin, lockOnScreenLock: next.vaultLockOnScreenLock });
+      totpGate.configure({ mode: next.vaultTotpAsk });
     },
+    /** "Phím khẩn cấp": lock now (no animation: the renderer reads reason "panic"). True when it locked. */
+    panicLock() {
+      if (!vault || !vault.hasLock || vault.isLocked) {
+        dropPending();
+        return false;
+      }
+      doLock("panic");
+      return true;
+    },
+    /** The window went to the tray ("Chạy ẩn"): lock when "Khoá khi thu xuống khay" is on. */
+    trayLock() {
+      if (settings().vaultLockOnTray === false || !vault || !vault.hasLock || vault.isLocked) return false;
+      doLock("tray");
+      return true;
+    },
+    /** main.js: the panic key could not be taken at start (another app holds it). */
+    setPanicProblem: (text) => {
+      panicProblem = String(text || "");
+    },
+    panicSettings: () => ({ on: settings().vaultPanicOn !== false, key: sanitizeAccelerator(settings().vaultPanicKey) || PANIC_KEY_DEFAULT }),
     /** Payload for "app:close-request" while vault jobs run, else null. */
     closeInfo() {
       if (!jobs.isActive()) return null;
@@ -2929,6 +3314,8 @@ function setupVault(ctx) {
         try { powerSaveBlocker.stop(blockerId); } catch {}
         blockerId = null;
       }
+      dropPending();
+      dropEnrol();
       if (vault) {
         vault.lock();
         vault.releaseSync();
@@ -2937,4 +3324,4 @@ function setupVault(ctx) {
   };
 }
 
-module.exports = { setupVault, SCHEME, SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings, sanitizeEncodeStats, qualityHintFrom, parseRange };
+module.exports = { setupVault, SCHEME, SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings, sanitizeEncodeStats, sanitizeAccelerator, qualityHintFrom, parseRange };

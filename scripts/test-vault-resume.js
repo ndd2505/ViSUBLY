@@ -294,7 +294,7 @@ async function scenario(tmp, { name, pin, stops, src, duration, mode = "quit" })
     fs.mkdirSync(dest, { recursive: true });
     const list = await h.call("vault:list");
     const item = list.items && list.items[0];
-    r = await h.call("vault:export", { ids: [item.id], destDir: dest });
+    r = await h.call("vault:export", { ids: [item.id], destDir: dest, pin }); // 1.11: out of a Kho with a PIN asks it
     await until(async () => ((await h.call("vault:jobs")).jobs || []).some((x) => x.type === "export" && x.status === "done"), 60000);
     out.file = fs.readdirSync(dest).filter((f) => f.endsWith(".mp4")).map((f) => path.join(dest, f))[0];
     check(`${name}: exported`, Boolean(out.file), JSON.stringify(r));

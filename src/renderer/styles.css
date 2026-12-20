@@ -4924,6 +4924,39 @@ body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
 .vault-restored-icon { display: grid; place-items: center; flex: none; color: var(--mint); }
 .vault-restored-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; line-height: 1.5; }
 .vault-restored-actions { display: flex; gap: 8px; flex: none; }
+/* Bảo mật Kho (1.11): settings, mã một lần, nhật ký, phím khẩn cấp (bảng S, T). */
+.vault-unlock-alert { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 12px; border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--warn) 9%, transparent); }
+.vault-unlock-alert-icon { display: grid; place-items: center; flex: none; color: var(--warn); }
+.vault-pill-inline { height: 20px; margin-left: 6px; vertical-align: 1px; font-size: 11px; }
+.vault-row-flat { padding: 0; border: 0; }
+.vault-panic-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.vault-kbd-row { display: inline-flex; gap: 4px; }
+.vault-kbd { display: inline-grid; place-items: center; min-width: 30px; height: 28px; padding: 0 8px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 7px; background: var(--panel-2, var(--hover)); font: 600 12.5px var(--font-mono); color: var(--text); }
+.vault-panic-capture { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 64px; border: 1px dashed var(--line); border-radius: 12px; outline: none; }
+.vault-panic-capture:focus-visible, .vault-panic-capture:focus { border-color: var(--accent); border-style: solid; }
+.vault-pin-kind .segmented { margin-top: 2px; }
+.vault-export-auth { margin-top: 4px; }
+.vault-totp-steps { display: flex; gap: 6px; }
+.vault-totp-step { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 600; }
+.vault-totp-step.is-on { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.vault-totp-title { margin: 0; font-size: 16px; }
+.vault-totp-scan { display: flex; gap: 20px; align-items: flex-start; }
+.vault-totp-qr { flex: none; width: 200px; height: 200px; padding: 10px; border-radius: 12px; background: #fff; image-rendering: pixelated; }
+.vault-totp-side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.vault-totp-secret { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; }
+.vault-totp-secret .mono { flex: 1; min-width: 0; font-size: 13px; letter-spacing: 0.06em; word-break: break-all; }
+.vault-log-dialog { width: min(640px, 92vw); }
+.vault-log { display: flex; flex-direction: column; max-height: min(420px, 55vh); overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; }
+.vault-log-row { display: grid; grid-template-columns: 10px 112px 70px 1fr; align-items: center; gap: 10px; padding: 9px 12px; font-size: 13px; }
+.vault-log-row + .vault-log-row { border-top: 1px solid var(--line); }
+.vault-log-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.vault-log-dot.is-ok { background: var(--mint); }
+.vault-log-dot.is-warn { background: var(--warn); }
+.vault-log-dot.is-bad { background: var(--danger); }
+.vault-log-dot.is-quiet { background: color-mix(in srgb, var(--muted) 60%, transparent); }
+.vault-log-when { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.vault-log-where { color: var(--muted); font-size: 12px; }
+.vault-log-what { min-width: 0; }
 @media (max-width: 760px) { .vault-restored { flex-wrap: wrap; } .vault-restored-actions { width: 100%; justify-content: flex-end; } }
 /* Tiến trình theo làn (bảng L) */
 .vault-lanes-card { display: flex; flex-direction: column; gap: 10px; }
@@ -5396,6 +5429,28 @@ body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
 .vlk-forgot { color: #e2b04a; font-weight: 600; }
 [data-theme="light"] .vlk-forgot { color: #8a5d0c; }
 .vlk-note { color: var(--muted); font-size: 12px; }
+/* Bảo mật Kho (1.11): PIN of 6 / 8 digits, a password, the 6-digit code step (bảng R). */
+.vlk-cells.is-long { gap: 8px; }
+.vlk-cells.is-long .vlk-cell { width: 48px; height: 58px; }
+.vlk-cells.is-code .vlk-cell { width: 52px; }
+.vlk-gap { width: 6px; flex: none; }
+.vlk-digit { font: 600 24px var(--font-mono); color: var(--text); animation: vfxPop 0.2s cubic-bezier(0.3, 1.6, 0.5, 1); }
+.vlk-cells.is-wrong .vlk-digit { color: var(--lock-text); }
+.vlk-steps { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.vlk-step { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); }
+.vlk-step.is-done { border-color: rgba(127, 224, 192, 0.6); color: #7fe0c0; }
+.vlk-step.is-now { border-color: #e2b04a; color: #f3d58e; }
+[data-theme="light"] .vlk-step.is-done { color: #1d7a5c; }
+[data-theme="light"] .vlk-step.is-now { color: #8a5d0c; }
+.vlk-hint { max-width: 560px; line-height: 1.5; }
+.vlk-hint.is-warn { color: #f5c842; }
+[data-theme="light"] .vlk-hint.is-warn { color: #8a6500; }
+.vlk-passrow { display: flex; gap: 10px; }
+.vlk-passrow.is-wrong { animation: vfxRattle 0.5s ease-in-out; }
+.vlk-passrow.is-wrong .vlk-pass { border-color: var(--lock); }
+.vlk-pass { width: 320px; height: 48px; font-size: 16px; }
+.vlk-pad[hidden] { display: none; }
+.vlk-clock { display: flex; gap: 10px; }
 @keyframes vfxRattle { 0%, 100% { transform: none; } 15% { transform: translateX(-11px) rotate(-3deg); } 30% { transform: translateX(10px) rotate(3deg); } 45% { transform: translateX(-7px) rotate(-2deg); } 60% { transform: translateX(5px) rotate(1deg); } 80% { transform: translateX(-2px); } }
 @keyframes vfxSettle { 0% { transform: translateY(-6px); } 100% { transform: none; } }
 @keyframes vfxPop { 0% { transform: scale(0.3); } 100% { transform: none; } }
@@ -5406,7 +5461,7 @@ body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
   .vlk-key { height: 42px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .vlk-hero .vfx-ebody, .vlk-cells, .vlk-mini, .nav-item.vault-ql, .vault-ql .vql-sh { animation: none !important; transition: none !important; }
+  .vlk-hero .vfx-ebody, .vlk-cells, .vlk-mini, .vlk-digit, .vlk-passrow, .nav-item.vault-ql, .vault-ql .vql-sh { animation: none !important; transition: none !important; }
 }
 
 /* ---------- Kho riêng: "Đang chờ mã hoá" (downloads not encrypted yet) + the question when one finishes ---------- */

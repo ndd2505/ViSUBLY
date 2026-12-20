@@ -285,6 +285,7 @@ function isVaultFolderSync(dir) {
 
 const aadDevice = (vaultId, deviceId) => `visubly-vault:${vaultId}:device:${deviceId}`;
 const aadRecovery = (vaultId) => `visubly-vault:${vaultId}:recovery`;
+const aadTotp = (vaultId) => `visubly-vault:${vaultId}:totp`;
 
 // ---- the vault ----------------------------------------------------------------------------------------
 
@@ -370,6 +371,18 @@ class Vault {
 
   hasDevicePin(deviceId) {
     return Boolean(this.hasLock && this.header.lock.devices.some((entry) => entry.id === deviceId));
+  }
+
+  /** The kind of PIN this device types: its entry's (4 digits for one made before 1.11), else the default for a new one. */
+  pinSpecFor(deviceId) {
+    const entry = this.hasLock ? this.header.lock.devices.find((d) => d.id === deviceId) : null;
+    if (!entry) return { ...vc.DEFAULT_PIN_SPEC };
+    return vc.sanitizePinSpec(entry.pin) || { ...vc.LEGACY_PIN_SPEC };
+  }
+
+  /** "Mã một lần 6 số" is on: its secret is sealed in the lock part (bảo mật Kho, 1.11). */
+  get hasTotp() {
+    return Boolean(this.hasLock && this.header.lock.totp && this.header.lock.totp.key);
   }
 
   requireUnlocked() {
@@ -466,16 +479,22 @@ class Vault {
     this.uiLocked = false;
   }
 
-  async _deviceEntry(mk, pin, device, header) {
+  /** An entry made now: the PIN's kind and the stronger scrypt are kept in it (older entries use lock.kdf, 4 digits). */
+  async _deviceEntry(mk, pin, device, header, spec = vc.DEFAULT_PIN_SPEC) {
+    const pinSpec = vc.sanitizePinSpec(spec) || { ...vc.DEFAULT_PIN_SPEC };
+    if (!vc.normalizePin(pin, pinSpec)) throw vaultError("bad-pin", vc.pinRule(pinSpec, { fresh: true }));
     const salt = crypto.randomBytes(16);
-    const kek = await vc.derivePinKey(pin, device.secret, salt, header.lock.kdf);
+    const kdf = { alg: "scrypt", ...vc.SCRYPT_PARAMS_STRONG };
+    const kek = await vc.derivePinKey(pin, device.secret, salt, kdf, pinSpec);
     try {
       return {
         id: device.id,
         name: String(device.name || "").slice(0, 64),
         salt: salt.toString("base64"),
         key: vc.seal(kek, mk, aadDevice(keyIdOf(header), device.id)),
-        addedAt: new Date().toISOString()
+        addedAt: new Date().toISOString(),
+        pin: pinSpec,
+        kdf
       };
     } finally {
       vc.wipe(kek);
@@ -492,12 +511,14 @@ class Vault {
     }
   }
 
-  async _unwrapWithPin(pin, device) {
+  /** The master key from this device's PIN; the caller owns it (wipe it or hand it to unlockWithKey). */
+  async unwrapWithPin(pin, device) {
     if (!this.hasLock) throw vaultError("no-lock", "Kho này không có khoá.");
-    if (!vc.normalizePin(pin)) throw vaultError("bad-pin", "Mã PIN phải gồm đúng 4 chữ số.");
     const entry = this.header.lock.devices.find((d) => d.id === device.id);
     if (!entry) throw vaultError("no-device-pin", "Máy này chưa có mã PIN cho Kho này. Hãy mở bằng mã khôi phục.");
-    const kek = await vc.derivePinKey(pin, device.secret, Buffer.from(entry.salt, "base64"), this.header.lock.kdf);
+    const spec = vc.sanitizePinSpec(entry.pin) || vc.LEGACY_PIN_SPEC;
+    if (!vc.normalizePin(pin, spec)) throw vaultError("bad-pin", vc.pinRule(spec));
+    const kek = await vc.derivePinKey(pin, device.secret, Buffer.from(entry.salt, "base64"), entry.kdf || this.header.lock.kdf, spec);
     try {
       return vc.unseal(kek, entry.key, aadDevice(this.keyId, device.id));
     } catch {
@@ -507,15 +528,16 @@ class Vault {
     }
   }
 
-  /** Turns the lock on (empty or plain vault). Returns the recovery code (shown once). */
-  async enableLock(pin, device) {
+  /** Turns the lock on (empty or plain vault). Returns the recovery code (shown once). spec: the PIN's kind (none: read from the PIN). */
+  async enableLock(pin, device, spec = null) {
     if (this.hasLock) throw vaultError("already-locked", "Kho đã có khoá.");
-    if (!vc.normalizePin(pin)) throw vaultError("bad-pin", "Mã PIN phải gồm đúng 4 chữ số.");
+    const pinSpec = vc.sanitizePinSpec(spec) || vc.pinSpecOf(pin);
+    if (!vc.normalizePin(pin, pinSpec)) throw vaultError("bad-pin", vc.pinRule(pinSpec));
     const folders = await this.readFolders();
     const mk = vc.randomKey();
     const recoveryCode = vc.generateRecoveryCode();
-    const header = { ...this.header, lock: { kdf: { alg: "scrypt", ...vc.SCRYPT_PARAMS }, devices: [], recovery: null } };
-    header.lock.devices = [await this._deviceEntry(mk, pin, device, header)];
+    const header = { ...this.header, lock: { kdf: { alg: "scrypt", ...vc.SCRYPT_PARAMS_STRONG }, devices: [], recovery: null } };
+    header.lock.devices = [await this._deviceEntry(mk, pin, device, header, pinSpec)];
     header.lock.recovery = this._recoveryEntry(mk, recoveryCode, header);
     await this._saveHeader(header);
     this._setMasterKey(mk);
@@ -524,12 +546,17 @@ class Vault {
   }
 
   async unlockWithPin(pin, device) {
-    this._setMasterKey(await this._unwrapWithPin(pin, device));
+    this._setMasterKey(await this.unwrapWithPin(pin, device));
+  }
+
+  /** Second step of a two-step unlock: the key unwrapped earlier by the PIN, once the code checked out. */
+  unlockWithKey(mk) {
+    this._setMasterKey(mk);
   }
 
   /** Checks a PIN without changing the lock state. Throws wrong-pin / no-device-pin. */
   async verifyPin(pin, device) {
-    vc.wipe(await this._unwrapWithPin(pin, device));
+    vc.wipe(await this.unwrapWithPin(pin, device));
     return true;
   }
 
@@ -548,26 +575,62 @@ class Vault {
     }
   }
 
-  /** Sets (or replaces) this device's PIN. Needs the vault unlocked. */
-  async setDevicePin(pin, device) {
-    this.requireUnlocked();
+  /**
+   * Sets (or replaces) this device's PIN. Needs the vault unlocked, or mk (a key just unwrapped by the old PIN).
+   * spec: the PIN's kind; default: the kind this device has now (a device without a PIN: read from the PIN).
+   */
+  async setDevicePin(pin, device, spec = null, mk = null) {
+    if (!mk) this.requireUnlocked();
     if (!this.hasLock) throw vaultError("no-lock", "Kho này không có khoá.");
-    const entry = await this._deviceEntry(this.mk, pin, device, this.header);
+    const kind = spec || (this.hasDevicePin(device.id) ? this.pinSpecFor(device.id) : vc.pinSpecOf(pin));
+    const entry = await this._deviceEntry(mk || this.mk, pin, device, this.header, kind);
     const others = this.header.lock.devices.filter((d) => d.id !== device.id);
     const header = { ...this.header, lock: { ...this.header.lock, devices: [entry, ...others].slice(0, MAX_DEVICES) } };
     await this._saveHeader(header);
   }
 
-  async changePin(oldPin, newPin, device) {
-    if (!vc.normalizePin(newPin)) throw vaultError("bad-pin", "Mã PIN mới phải gồm đúng 4 chữ số.");
-    const mk = await this._unwrapWithPin(oldPin, device);
+  /** spec: the new PIN's kind (4/6/8 digits or a password); default: the kind it has now. */
+  async changePin(oldPin, newPin, device, spec = null) {
+    const nextSpec = vc.sanitizePinSpec(spec) || this.pinSpecFor(device.id);
+    if (!vc.normalizePin(newPin, nextSpec)) throw vaultError("bad-pin", vc.pinRule(nextSpec, { fresh: true }));
+    const mk = await this.unwrapWithPin(oldPin, device);
     try {
-      const entry = await this._deviceEntry(mk, newPin, device, this.header);
-      const others = this.header.lock.devices.filter((d) => d.id !== device.id);
-      await this._saveHeader({ ...this.header, lock: { ...this.header.lock, devices: [entry, ...others] } });
+      await this.setDevicePin(newPin, device, nextSpec, mk);
     } finally {
       vc.wipe(mk);
     }
+  }
+
+  /** The secret of the mã một lần, opened with mk (default: the key in memory). The caller wipes it. */
+  openTotp(mk = this.mk) {
+    if (!this.hasTotp) throw vaultError("no-totp", "Kho chưa bật mã một lần.");
+    if (!mk) throw vaultError("locked", "Kho riêng đang khoá.");
+    const key = vc.deriveTotpKey(mk, this.keyId);
+    try {
+      return vc.unseal(key, this.header.lock.totp.key, aadTotp(this.keyId));
+    } finally {
+      vc.wipe(key);
+    }
+  }
+
+  /** Turns the mã một lần on (or moves it to a new phone): the secret sealed with the master key. Needs the keys. */
+  async setTotp(secret) {
+    if (!this.hasLock) throw vaultError("no-lock", "Kho này không có khoá.");
+    this.requireKey();
+    const key = vc.deriveTotpKey(this.mk, this.keyId);
+    let totp;
+    try {
+      totp = { key: vc.seal(key, secret, aadTotp(this.keyId)), createdAt: new Date().toISOString() };
+    } finally {
+      vc.wipe(key);
+    }
+    await this._saveHeader({ ...this.header, lock: { ...this.header.lock, totp } });
+  }
+
+  async clearTotp() {
+    if (!this.hasTotp) return;
+    const { totp, ...rest } = this.header.lock;
+    await this._saveHeader({ ...this.header, lock: rest });
   }
 
   /** New recovery code; the old one stops working. Needs the vault unlocked. */

@@ -648,6 +648,8 @@ const vaultApi = gotSingleInstanceLock
       sendToRenderer,
       log: logMain,
       notificationIcon: notificationIconPath,
+      // "Phím khẩn cấp" changed in Cài đặt › Kho riêng: register it again; a problem comes back as a sentence.
+      onPanicKeyChanged: () => applyPanicKey(),
       otherProgressActive: () => Boolean(upscale && upscale.isBusy()),
       onJobsActivity: () => { if (afterAll) afterAll.check(); },
       // A library video waiting for or in the Kho leaves "Xem tiếp" on every device (watch-state.js hide).
@@ -797,8 +799,44 @@ function trayIcon() {
   return nativeImage.createFromPath(appIconPath);
 }
 
-function hideToTray() {
+// "Phím khẩn cấp" (bảo mật Kho, 1.11): from any app, locks the Kho at once (no animation), stops its video and hides
+// ViSUBLY to the tray without a notice. Held while the setting is on; when another app holds the keys, Cài đặt says so.
+let panicKey = "";
+function applyPanicKey() {
+  if (!vaultApi) return "";
+  const want = vaultApi.panicSettings();
+  const key = want.on ? want.key : "";
+  if (key === panicKey) return "";
+  if (panicKey) {
+    try { globalShortcut.unregister(panicKey); } catch {}
+    panicKey = "";
+  }
+  if (!key) return "";
+  let taken = false;
+  try {
+    taken = globalShortcut.register(key, onPanicKey);
+  } catch {
+    taken = false;
+  }
+  if (!taken) {
+    logMain("warn", `Panic key not taken (another app holds it?): ${key}`);
+    return `Phím ${key.replace(/Control/g, "Ctrl").split("+").join(" + ")} đang được chương trình khác dùng. Hãy chọn phím khác.`;
+  }
+  panicKey = key;
+  return "";
+}
+
+function onPanicKey() {
+  const locked = vaultApi ? vaultApi.panicLock() : false;
+  sendToRenderer("vault:panic", { locked });
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) hideToTray({ quiet: true });
+  logMain("info", `Panic key: ${locked ? "the Kho locked, " : ""}window hidden`);
+}
+
+function hideToTray({ quiet = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  // "Khoá khi thu xuống khay" (on by default): the Kho locks its screens; work in Tiến trình goes on.
+  try { if (vaultApi) vaultApi.trayLock(); } catch (error) { logMain("warn", `Tray lock failed: ${error.message}`); }
   if (!backgroundTray) {
     backgroundTray = createBackgroundTray({
       Tray,
@@ -821,7 +859,8 @@ function hideToTray() {
   backgroundTray.show();
   logMain("info", "Window hidden: running in the notification area.");
   // Once per launch: where ViSUBLY went (Windows 11 may put new icons behind the ^ of the notification area).
-  if (!trayHintShown && Notification.isSupported()) {
+  // Never after the panic key: nothing may pop up then.
+  if (!quiet && !trayHintShown && Notification.isSupported()) {
     trayHintShown = true;
     try {
       const n = new Notification({
@@ -854,7 +893,7 @@ if (gotSingleInstanceLock) {
     // The protocol handler is registered synchronously at the start of start(), before the page loads.
     if (vaultApi) {
       vaultApi.start({ protocol, powerMonitor: require("electron").powerMonitor })
-        .then(() => resumeVaultHandoffs())
+        .then(() => { vaultApi.setPanicProblem(applyPanicKey()); return resumeVaultHandoffs(); })
         .catch((error) => logMain("warn", `Vault start failed: ${error.message}`));
     }
     createWindow();

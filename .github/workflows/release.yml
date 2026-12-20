@@ -75,6 +75,7 @@ jobs:
           node scripts/test-modal-stability.js --static
           # The download queue is read after every declaration of main.js (1.9.0 lost it at each start); app part local.
           node scripts/test-download-queue.js --static
+          node scripts/test-download-control.js
           node scripts/test-safe-json.js
           node scripts/test-keep-awake.js
           python engine/downloader/test_fastdl.py

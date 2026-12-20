@@ -34,6 +34,7 @@ THROTTLE_CODES = ("429", "403", "503")
 THROTTLE_ABORT = 3  # that many throttled answers in one pass -> retry with fewer connections
 IDLE_ABORT = 45  # seconds with no new bytes and no finished transfer -> stop curl (never hang)
 MISSING_CODES = ("404", "410")  # the server no longer has the file
+RANGE_CHUNK = 32 * 1024 * 1024  # download_ranges: a paused run loses at most the chunks in flight
 
 
 class FastPathUnsupported(Exception):
@@ -61,6 +62,12 @@ def find_curl() -> str | None:
 
 def _quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def range_chunk(size: int) -> int:
+    """Chunk size for download_ranges: from the file size only, so a run with fewer connections (after HTTP 429)
+    splits the file the same way and reuses the chunks already in the ledger."""
+    return min(RANGE_CHUNK, max(4 * 1024 * 1024, -(-size // 16)))
 
 
 def human_speed(bytes_per_sec: float) -> str:
@@ -100,7 +107,10 @@ def curl_parallel(
         f"connect-timeout = {CONNECT_TIMEOUT}",
         f"speed-limit = {SPEED_LIMIT}", f"speed-time = {SPEED_TIME}",
         "retry = 2", "retry-delay = 1",
-        'write-out = "%{exitcode} %{http_code} %{filename_effective}\\n"',
+        # %{stderr}: stderr is not buffered, so each finished transfer reaches the ledger at once (stdout into a pipe
+        # is written in 4 KB blocks: a run stopped by Tạm dừng lost every chunk it had finished, 20/12). A curl
+        # older than 7.63 prints the word itself on stdout: both streams are read, the word is dropped.
+        'write-out = "%{stderr}%{exitcode} %{http_code} %{filename_effective}\\n"',
     ] + [f"header = {_quote(h)}" for h in header_lines]
     blocks = []
     for url, out, rng in jobs:
@@ -121,13 +131,15 @@ def curl_parallel(
     throttled = [0]  # 429/403/503 answers: the server limits connections
     lock = threading.Lock()
 
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
 
-    def reader() -> None:
-        assert process.stdout is not None
-        for raw in process.stdout:
-            parts = raw.strip().split(" ", 2)
+    def reader(stream) -> None:
+        for raw in stream:
+            line = raw.strip()
+            if line.startswith("%{stderr}"):
+                line = line[len("%{stderr}"):]
+            parts = line.split(" ", 2)
             if len(parts) < 3:
                 continue
             index = by_output.get(parts[2].replace("\\", "/").lower())
@@ -145,8 +157,9 @@ def curl_parallel(
                     if parts[1] in THROTTLE_CODES:
                         throttled[0] += 1
 
-    thread = threading.Thread(target=reader, daemon=True)
-    thread.start()
+    threads = [threading.Thread(target=reader, args=(stream,), daemon=True) for stream in (process.stdout, process.stderr)]
+    for thread in threads:
+        thread.start()
     last_bytes, last_time = 0, time.time()
     last_activity, last_seen = time.time(), (0, 0)
     while process.poll() is None:
@@ -177,7 +190,8 @@ def curl_parallel(
             with lock:
                 done = len(ok)
             on_progress(done, len(jobs), rate)
-    thread.join(timeout=5)
+    for thread in threads:
+        thread.join(timeout=5)
     try:
         config.unlink()
     except OSError:
@@ -448,22 +462,24 @@ def download_ranges(
     fetch_one: Callable[[str, str | None], bytes] | None = None,
     on_retry: Callable[[int, int, int], None] | None = None,
     ledger: Path | None = None,
+    on_join: Callable[[], None] | None = None,
 ) -> None:
-    """Splits [0, size) into `parts` ranges, downloads them in parallel, joins them into output."""
+    """Splits [0, size) into ranges of at most RANGE_CHUNK, downloads them `parts` at a time, joins them into output.
+    Visubly: fixed-size chunks (not `parts` equal slices) so a paused or stopped run keeps every finished chunk in
+    the ledger; with 16 slices of a 4 GB file every slice was still half done when the user paused."""
     parts = max(1, min(parts, 16, size // (4 * 1024 * 1024) or 1))
-    step = -(-size // parts)
+    step = range_chunk(size)
     jobs = []
-    for i in range(parts):
-        start = i * step
+    for i, start in enumerate(range(0, size, step)):
         end = min(size, start + step) - 1
-        if start > end:
-            break
-        jobs.append((url, work_dir / f"part{i:02d}.bin", f"{start}-{end}"))
+        jobs.append((url, work_dir / f"part{i:05d}.bin", f"{start}-{end}"))
     download_all(jobs, header_lines, parts, work_dir=work_dir, on_progress=on_progress,
                  fetch_one=fetch_one, on_retry=on_retry, ledger=ledger)
     got = sum(path.stat().st_size for _, path, _ in jobs)
     if got != size:
         raise RuntimeError(f"downloaded {got} of {size} bytes")
+    if on_join:
+        on_join()  # Visubly: the app stops offering Tạm dừng while the chunks become the file
     tmp = output.with_name(output.name + ".part")
     with tmp.open("wb") as joined:
         for _, path, _ in jobs:

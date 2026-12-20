@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard, globalShortcut, Tray, Menu } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, shell, Notification, nativeImage, nativeTheme, protocol, safeStorage, clipboard, globalShortcut, Tray, Menu, net } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -15,6 +15,7 @@ const { setupUpscale } = require("./upscale-ipc");
 const { setupVault, SCHEME: VAULT_SCHEME, SCHEME_PRIVILEGES: VAULT_SCHEME_PRIVILEGES, VAULT_SETTING_DEFAULTS, sanitizeVaultSettings } = require("./vault-ipc");
 const { isVaultFolderSync } = require("./vault-store");
 const dups = require("./download-dups");
+const dlControl = require("./download-control");
 const megaLinks = require("./mega");
 const { lowerPriority } = require("./proc-priority");
 const { createSeekPreviewStore } = require("./seek-preview");
@@ -42,7 +43,10 @@ let mainWindow;
 let airplayPowerBlockerId = null;
 let downloadPowerBlockerId = null;
 // "recording" = Ghi từ trình phát (recorder.js): keeps the PC awake and holds "Khi xong tất cả" like a download.
-const downloadBusyStatuses = new Set(["queued", "active", "preparing", "muxing", "recording"]);
+// "retrying" = waiting to try again by itself (download-control.js). "paused" (Tạm dừng, 20/12) is not busy: it does not
+// keep the PC awake, does not ask before closing and does not hold "Khi xong tất cả".
+const downloadBusyStatuses = new Set(["queued", "retrying", "active", "preparing", "muxing", "recording"]);
+const downloadRunningStatuses = new Set(["active", "preparing", "muxing", "recording"]);
 let airplayPowerBlockerStopTimer = null;
 let appQuitting = false;
 // settings.json held at start (loadSettings): not written over this run until the user changes a setting. Declared
@@ -103,9 +107,11 @@ const airplayPowerBlockerMode =
   process.env.VISUBLY_AIRPLAY_KEEP_DISPLAY_AWAKE === "1" ? "prevent-display-sleep" : "prevent-app-suspension";
 const downloadStatePath = path.join(runtimePaths.userData, "download-queue.json");
 const maxParallelDownloadProcesses = 3;
+// "Tải ngay" starts a row beyond the parallel setting, up to this many downloads at once.
+const maxRunNowDownloads = 4;
 const downloadStateFlushMs = 300;
-// Progress ticks reach the window every 300 ms but the queue file at most every 2 s: a restart re-queues active
-// items from 0 %, so their progress on disk is never read back. Status changes are still written at once.
+// Progress ticks reach the window every 300 ms but the queue file at most every 2 s: a restart continues active
+// items from their kept parts and the engine's first progress says where they are. Status changes are written at once.
 const downloadPersistMs = 2000;
 const defaultSettings = Object.freeze({
   downloadDir: "",
@@ -164,6 +170,9 @@ let megaQuotaUntil = 0;
 let queueWakeTimer = null;
 let downloadPersistTimer = null;
 const activeNotifications = new Set();
+// "Đang tải tiếp 2 video dừng khi đóng app lúc 23:40": shown once after a start that continued downloads (2A, 20/12).
+let downloadRestart = null;
+let downloadNetOnline = true;
 
 // Browser capture bridge (src/main/capture-bridge.js is optional; the app runs without it).
 const captureBridgeModulePath = path.join(__dirname, "capture-bridge.js");
@@ -722,9 +731,13 @@ function closeRequestInfo() {
 function downloadCloseInfo() {
   const busy = downloadQueue.items.filter((item) => downloadBusyStatuses.has(item.status));
   if (!busy.length) return null;
-  const running = busy.filter((item) => item.status !== "queued");
+  const running = busy.filter((item) => downloadRunningStatuses.has(item.status));
   const percent = running.length ? running.reduce((sum, item) => sum + (Number(item.progress) || 0), 0) / running.length : 0;
   return { kind: "download", count: busy.length, running: running.length, percent: Math.floor(percent) };
+}
+
+function downloadPausedCount() {
+  return downloadQueue.items.filter((item) => item.status === "paused").length;
 }
 
 /**
@@ -768,7 +781,7 @@ function backgroundStatus() {
   const u = upscale ? upscale.closeInfo() : null;
   return {
     vault: v ? { count: v.count, percent: v.percent, etaSec: v.etaSec, paused: Boolean(vaultApi.jobsPaused && vaultApi.jobsPaused()), locked: Boolean(v.locked) } : null,
-    downloads: d ? { active: d.running, queued: d.count - d.running, percent: d.percent } : null,
+    downloads: d || downloadPausedCount() ? { active: d ? d.running : 0, queued: d ? d.count - d.running : 0, percent: d ? d.percent : 0, paused: downloadPausedCount() } : null,
     upscale: u ? { percent: u.percent, etaSec: u.etaSec } : null
   };
 }
@@ -846,6 +859,9 @@ if (gotSingleInstanceLock) {
     }
     createWindow();
     startDownloadDriveWatch();
+    continueDownloadsAfterRestart();
+    makeDownloadThumbs();
+    require("electron").powerMonitor.on("resume", () => retryDownloadsSoon("resume"));
     detectVideoEnhanceSupport();
     // Plugging in / unplugging switches Chromium's super resolution: keep the player's status live.
     const { powerMonitor } = require("electron");
@@ -888,9 +904,17 @@ app.on("before-quit", () => {
   for (const [itemId, child] of downloadQueue.processes.entries()) {
     const item = getDownloadItem(itemId);
     if (item && item.status !== "done") {
-      item.status = "queued";
-      item.phase = "queued";
-      appendDownloadLog(item, "App closed while this item was active; queued for retry.");
+      if (item.pauseRequested) {
+        setDownloadPaused(item);
+      } else {
+        // 2A (20/12): continues by itself at the next start, from the parts kept.
+        item.status = "queued";
+        item.phase = "queued";
+        item.wasRunning = true;
+        item.speed = "";
+        item.eta = null;
+        appendDownloadLog(item, "App closed while this item was active; it continues at the next start.");
+      }
     }
     killProcessTree(child);
   }
@@ -1771,6 +1795,7 @@ ipcMain.handle("download:prepare", async (_event, payload = {}) => {
 ipcMain.handle("download:enqueue", async (_event, items = []) => {
   const list = Array.isArray(items) ? items : [items];
   const added = list.map((item) => addDownloadItem(item));
+  setTimeout(makeDownloadThumbs, 50);
   persistAndBroadcastDownloadState();
   return { ok: true, items: added, state: downloadSnapshot() };
 });
@@ -1785,6 +1810,8 @@ ipcMain.handle("download:start", async (_event, _options = {}) => {
 ipcMain.handle("download:cancel", async (_event, itemId) => {
   const item = getDownloadItem(itemId);
   if (!item) return { ok: false, error: "Download item not found." };
+  if (item.status === "done" || vaultHandoffPending(item)) return { ok: false, error: "Video này đã tải xong." };
+  if (item.blocked && item.blocked.moving) return { ok: false, error: "Đang chuyển phần đã tải sang ổ khác: chờ xong rồi huỷ." };
   if (item.kind === "recording") { if (pageRecorder) pageRecorder.cancel(item.id); recorder.cancel(item.id); }
   item.cancelRequested = true;
   item.status = "canceled";
@@ -1797,44 +1824,257 @@ ipcMain.handle("download:cancel", async (_event, itemId) => {
   item.blocked = null;
   delete item.blockReason;
   removeDownloadWorkDirs(item);
+  forgetDownloadedParts(item);
   persistAndBroadcastDownloadState({ immediate: true });
   pumpDownloadQueue();
   return { ok: true, state: downloadSnapshot() };
 });
 
-ipcMain.handle("download:retry", async (_event, itemId) => {
-  const item = getDownloadItem(itemId);
-  if (!item) return { ok: false, error: "Download item not found." };
-  if (item.kind === "recording") return { ok: false, error: "Bản ghi không thử lại được: hãy ghi lại từ tiện ích trên Chrome." };
-  if (downloadQueue.processes.has(item.id)) return { ok: false, error: "Download item is already active." };
-  item.status = "queued";
-  item.phase = "queued";
+/** The kept parts were deleted: the row no longer shows their % / bytes (Thử lại then starts from 0). */
+function forgetDownloadedParts(item) {
   item.progress = 0;
-  item.error = "";
-  item.cancelRequested = false;
-  delete item.missing;
-  delete item.notBefore;
-  appendDownloadLog(item, "Queued for retry.");
+  item.bytesDone = 0;
+  item.speed = "";
+  item.eta = null;
+  item.rateBps = 0;
+}
+
+ipcMain.handle("download:retry", async (_event, itemId) => {
+  const error = retryDownload(getDownloadItem(itemId));
+  if (error) return { ok: false, error };
   persistAndBroadcastDownloadState();
   pumpDownloadQueue();
   return { ok: true, state: downloadSnapshot() };
 });
 
 ipcMain.handle("download:remove", async (_event, itemId) => {
-  const item = getDownloadItem(itemId);
-  if (!item) return { ok: false, error: "Download item not found." };
-  if (vaultHandoffPending(item)) return { ok: false, error: "Video đang được chuyển vào Kho riêng. Nếu cần, huỷ việc đó trong mục Kho riêng." };
-  if (missingReviewPending(item)) return { ok: false, error: "Video này thiếu nhiều đoạn: chọn Vẫn lưu hoặc Xoá video trước." };
+  const error = removeDownload(getDownloadItem(itemId));
+  if (error) return { ok: false, error };
+  persistAndBroadcastDownloadState({ immediate: true });
+  pumpDownloadQueue();
+  return { ok: true, state: downloadSnapshot() };
+});
+
+// ---- Tạm dừng / Tiếp tục / Tải ngay / thứ tự hàng đợi (20/12) ----
+ipcMain.handle("download:pause", async (_event, itemId) => downloadOpResult(pauseDownload(getDownloadItem(itemId))));
+ipcMain.handle("download:resume", async (_event, itemId) => downloadOpResult(resumeDownload(getDownloadItem(itemId))));
+ipcMain.handle("download:startNow", async (_event, itemId) => downloadOpResult(startDownloadNow(getDownloadItem(itemId))));
+
+// "Đưa lên đầu" / "Xuống cuối hàng đợi": the queue starts rows in list order.
+ipcMain.handle("download:move", async (_event, itemId, where) => {
+  const index = downloadQueue.items.findIndex((entry) => entry.id === itemId);
+  if (index < 0) return { ok: false, error: "Không tìm thấy mục tải." };
+  const [item] = downloadQueue.items.splice(index, 1);
+  if (where === "bottom") downloadQueue.items.push(item);
+  else downloadQueue.items.unshift(item);
+  persistAndBroadcastDownloadState({ immediate: true });
+  return { ok: true, state: downloadSnapshot() };
+});
+
+/**
+ * One action on many rows: ids = the selection, or null for every row it applies to ("Tạm dừng tất cả",
+ * "Tiếp tục tất cả", "Thử lại tất cả lỗi"). Rows it does not apply to are skipped without an error.
+ */
+ipcMain.handle("download:bulk", async (_event, op, ids) => {
+  const wanted = Array.isArray(ids) ? new Set(ids.map(String)) : null;
+  const rows = downloadQueue.items.filter((item) => !wanted || wanted.has(item.id));
+  const run = {
+    pause: (item) => (downloadPausable(item) ? pauseDownload(item) : null),
+    resume: (item) => (item.status === "paused" ? resumeDownload(item) : null),
+    retry: (item) => (["failed", "canceled"].includes(item.status) && item.kind !== "recording" ? retryDownload(item) : null),
+    remove: (item) => (wanted ? removeDownload(item) : null)
+  }[String(op)];
+  if (!run) return { ok: false, error: "Unknown action." };
+  let changed = 0;
+  const errors = new Set();
+  for (const item of rows) {
+    const error = run(item);
+    if (error === null) continue;
+    if (error) errors.add(error);
+    else changed += 1;
+  }
+  persistAndBroadcastDownloadState({ immediate: true });
+  pumpDownloadQueue();
+  return { ok: true, changed, errors: [...errors], state: downloadSnapshot() };
+});
+
+ipcMain.handle("download:dismissRestart", async () => {
+  downloadRestart = null;
+  persistAndBroadcastDownloadState({ immediate: true });
+  return { ok: true };
+});
+
+function downloadOpResult(error) {
+  if (error) return { ok: false, error };
+  persistAndBroadcastDownloadState({ immediate: true });
+  pumpDownloadQueue();
+  return { ok: true, state: downloadSnapshot() };
+}
+
+function retryDownload(item) {
+  if (!item) return "Không tìm thấy mục tải.";
+  if (item.kind === "recording") return "Bản ghi không thử lại được: hãy ghi lại từ tiện ích trên Chrome.";
+  if (downloadQueue.processes.has(item.id)) return "Mục này đang tải.";
+  item.status = "queued";
+  item.phase = "queued";
+  item.error = "";
+  item.cancelRequested = false;
+  item.paused = null;
+  item.retry = null;
+  delete item.missing;
+  delete item.notBefore;
+  appendDownloadLog(item, "Queued for retry.");
+  return "";
+}
+
+function removeDownload(item) {
+  if (!item) return "Không tìm thấy mục tải.";
+  if (vaultHandoffPending(item)) return "Video đang được chuyển vào Kho riêng. Nếu cần, huỷ việc đó trong mục Kho riêng.";
+  if (missingReviewPending(item)) return "Video này thiếu nhiều đoạn: chọn Vẫn lưu hoặc Xoá video trước.";
+  if (item.blocked && item.blocked.moving) return "Đang chuyển phần đã tải sang ổ khác: chờ xong rồi xoá.";
   if (item.kind === "recording" && item.status === "recording") { if (pageRecorder) pageRecorder.cancel(item.id); recorder.cancel(item.id); }
   const child = downloadQueue.processes.get(item.id);
   if (child) killProcessTree(child);
   downloadQueue.activeIds.delete(item.id);
   downloadQueue.processes.delete(item.id);
   downloadQueue.items = downloadQueue.items.filter((entry) => entry.id !== item.id);
-  if (item.status !== "done") removeDownloadWorkDirs(item);
-  persistAndBroadcastDownloadState({ immediate: true });
-  return { ok: true, state: downloadSnapshot() };
-});
+  if (item.status !== "done") {
+    removePartialOutput(item);
+    removeDownloadWorkDirs(item);
+  }
+  return "";
+}
+
+/** Rows "Tạm dừng" applies to: not while ghép / gắn ảnh bìa / chuyển vào Kho, not a recording. */
+function downloadPausable(item) {
+  return Boolean(item) && item.kind !== "recording" && ["queued", "retrying", "active", "preparing"].includes(item.status);
+}
+
+/**
+ * Tạm dừng: a running download is stopped (the whole process tree, so the engine's work folder with its ledger stays
+ * and Tiếp tục fetches only what is missing); a waiting one just stops waiting. Progress is kept.
+ */
+function pauseDownload(item) {
+  if (!item) return "Không tìm thấy mục tải.";
+  if (item.status === "paused") return "";
+  if (!downloadPausable(item)) {
+    if (item.kind === "recording") return "Bản ghi không tạm dừng được: bấm Dừng và lưu.";
+    return item.status === "muxing" ? "Video đang được ghép, sắp xong rồi." : "Mục này không tạm dừng được.";
+  }
+  const child = downloadQueue.processes.get(item.id);
+  if (child) {
+    item.pauseRequested = true;
+    appendDownloadLog(item, "Pause requested.");
+    killProcessTree(child);
+  } else {
+    setDownloadPaused(item);
+  }
+  return "";
+}
+
+function setDownloadPaused(item) {
+  item.status = "paused";
+  item.phase = "paused";
+  item.speed = "";
+  item.eta = null;
+  item.rateBps = 0;
+  item.paused = { at: Date.now(), resumable: item.resumable !== false };
+  item.retry = null;
+  delete item.pauseRequested;
+  delete item.startNow;
+  delete item.wasRunning;
+  delete item.blockReason;
+  appendDownloadLog(item, item.paused.resumable ? "Paused; the parts downloaded so far are kept." : "Paused; this link cannot continue: Tiếp tục downloads it again from the start.");
+}
+
+function resumeDownload(item) {
+  if (!item || item.status !== "paused") return "Mục này không ở trạng thái tạm dừng.";
+  item.status = "queued";
+  item.phase = "queued";
+  item.paused = null;
+  appendDownloadLog(item, "Resumed.");
+  return "";
+}
+
+/**
+ * "Tải ngay" (also "Thử ngay" on a row waiting to try again): starts now. Under the parallel setting it only goes to the
+ * head of the queue; over it, it runs as an extra download (item.startNow, "Tải ngay" chip), up to maxRunNowDownloads.
+ */
+function startDownloadNow(item) {
+  if (!item) return "Không tìm thấy mục tải.";
+  if (downloadQueue.processes.has(item.id)) return "";
+  if (!["queued", "paused", "retrying"].includes(item.status) || item.kind === "recording") return "Mục này không tải ngay được.";
+  const until = downloadWaitsUntil(item);
+  if (until) return `MEGA cho tải tiếp lúc ${new Date(until).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })}.`;
+  if (downloadDriveGone(item)) return "Chưa thấy ổ lưu của video này.";
+  const normal = downloadNormalActiveCount();
+  if (normal >= downloadQueue.parallelItems && downloadQueue.activeIds.size >= maxRunNowDownloads) {
+    return `Đang tải ${downloadQueue.activeIds.size} video cùng lúc (tối đa ${maxRunNowDownloads}). Tạm dừng một video trước.`;
+  }
+  item.status = "queued";
+  item.phase = "queued";
+  item.paused = null;
+  if (item.retry) item.retry.at = 0;
+  downloadQueue.items = [item, ...downloadQueue.items.filter((entry) => entry !== item)];
+  if (normal < downloadQueue.parallelItems) return ""; // the pump after this starts it first
+  if (downloadSpaceLow(item)) {
+    setDownloadBlocked(item, "space");
+    return "";
+  }
+  item.startNow = true;
+  appendDownloadLog(item, "Started now (Tải ngay), beyond the parallel downloads setting.");
+  startDownloadProcess(item);
+  return "";
+}
+
+/** Running downloads that count against the parallel setting ("Tải ngay" ones do not). */
+function downloadNormalActiveCount() {
+  let count = 0;
+  for (const id of downloadQueue.activeIds) {
+    const item = getDownloadItem(id);
+    if (!(item && item.startNow)) count += 1;
+  }
+  return count;
+}
+
+/** Tự thử lại (A1): network / 5xx / 429 failures wait and try again by themselves (download-control.js). */
+function scheduleDownloadRetry(item) {
+  if (item.kind === "recording" || item.isLive) return false;
+  const reason = dlControl.retryReason(`${item.error || ""}\n${runLogText(item)}`);
+  if (!reason) return false;
+  const tries = ((item.retry && item.retry.tries) || 0) + 1;
+  const delay = dlControl.retryDelay(tries, reason);
+  if (delay === null) {
+    appendDownloadLog(item, `Gave up after ${tries - 1} automatic tries.`);
+    item.retry = null;
+    return false;
+  }
+  if (reason === "busy") item.workers = Math.max(2, Math.floor((Number(item.workers) || 8) / 2));
+  item.retry = { tries, reason, at: Date.now() + delay * 1000 };
+  item.status = "retrying";
+  item.phase = "retrying";
+  item.speed = "";
+  item.eta = null;
+  item.rateBps = 0;
+  const why = reason === "network" ? "Network error" : reason === "busy" ? `Server busy (HTTP 429); next run uses ${item.workers} connections` : "Server error";
+  appendDownloadLog(item, `${why}: trying again by itself in ${delay} s (try ${tries}/${dlControl.RETRY_DELAYS.length}).`);
+  return true;
+}
+
+/** The network came back or Windows woke up: rows waiting to try again go in a few seconds. */
+function retryDownloadsSoon(why) {
+  const soon = Date.now() + 5000;
+  let changed = false;
+  for (const item of downloadQueue.items) {
+    if (item.status !== "retrying" || !item.retry || item.retry.at <= soon) continue;
+    item.retry.at = soon;
+    appendDownloadLog(item, why === "resume" ? "Windows woke up: trying again now." : "The network is back: trying again now.");
+    changed = true;
+  }
+  if (!changed) return;
+  scheduleQueueWake();
+  persistAndBroadcastDownloadState();
+}
 
 // "Dừng và lưu" on a recording row: close the page windows and keep what was recorded.
 ipcMain.handle("download:stopRecording", async (_event, itemId) => {
@@ -1978,6 +2218,14 @@ function startDownloadProcess(item) {
   delete item.missing; // this run reports its own missing segments
   delete item.notBefore;
   delete item.quotaSec;
+  delete item.wasRunning;
+  delete item.pauseRequested;
+  delete item.blockReason;
+  item.paused = null;
+  item.error = "";
+  item.rateBps = 0;
+  item.resumable = true; // false once the engine falls back to ffmpeg (that run cannot continue after a pause)
+  item.progressReset = true; // the first progress of this run says how much the kept parts already cover
   try {
     // Re-check the target right before starting: another item or an older file may now own the name.
     const desired = item.output || "";
@@ -2048,24 +2296,35 @@ function startDownloadProcess(item) {
     downloadQueue.activeIds.delete(item.id);
     downloadQueue.processes.delete(item.id);
     delete item.pid;
+    delete item.startNow;
+    delete item.progressReset;
+    item.rateBps = 0;
     if (!itemStillTracked) {
       removePartialOutput(item);
       pumpDownloadQueue();
       return;
     }
-    const stoppedFor = item.blockReason || (code !== 0 && !item.cancelRequested ? downloadBlockWhy(item) : "");
+    // The engine said "done" (the file is complete) before a pause / disk stop's kill landed: that is a success.
+    const engineDone = !spawnError && (item.status === "done" || (item.status === "muxing" && item.phase === "cover"));
+    const stoppedFor = engineDone ? "" : item.blockReason || (code !== 0 && !item.cancelRequested ? downloadBlockWhy(item) : "");
+    if (engineDone) delete item.blockReason;
     if (item.status === "canceled" || item.cancelRequested) {
       item.status = "canceled";
       item.phase = "canceled";
       appendDownloadLog(item, "Runner stopped after cancel.");
       removePartialOutput(item);
       removeDownloadWorkDirs(item);
+    } else if (item.pauseRequested && code !== 0 && !engineDone) {
+      setDownloadPaused(item);
+      removePartialOutput(item);
     } else if (item.type === "mega" && code === 3 && item.quotaSec) {
       waitForMegaQuota(item);
     } else if (stoppedFor) {
       setDownloadBlocked(item, stoppedFor);
       removePartialOutput(item);
-    } else if (code === 0 && !spawnError) {
+    } else if (engineDone || (code === 0 && !spawnError)) {
+      delete item.pauseRequested;
+      item.retry = null;
       if (downloadCoverWanted(item)) {
         // Cover art step: the row stays "muxing" (phase "cover") until the cover is in the file.
         item.status = "muxing";
@@ -2085,7 +2344,7 @@ function startDownloadProcess(item) {
       item.error = item.error || `Runner exited with code ${code}.`;
       appendDownloadLog(item, item.error);
       removePartialOutput(item);
-      notifyDownloadFinished(item, false);
+      if (!scheduleDownloadRetry(item)) notifyDownloadFinished(item, false);
     }
     item.updatedAt = new Date().toISOString();
     persistAndBroadcastDownloadState();
@@ -2100,6 +2359,7 @@ function startDownloadProcess(item) {
 // stay in the engine's work folder (named by the item id, fastdl ledger): "Chuyển phần đã tải sang ổ F: rồi tải
 // tiếp" moves that folder to another drive of the Kho, a drive that comes back downloads again by itself.
 const DL_LOW_SPACE = 5 * 1024 ** 3;
+const DL_SPACE_MARGIN = 1024 ** 3;
 const DL_WORK_PREFIXES = ["hls_", "hlsfast_", "mp4fast_", "mega_"];
 let downloadDriveTimer = null;
 let downloadDriveBusy = false;
@@ -2184,9 +2444,9 @@ function downloadDriveGone(item) {
   return downloadTestState(dir) === "gone" || !fs.existsSync(dir);
 }
 
-/** Why a vault download that just failed should wait instead: its drive went away or filled up. */
+/** Why a download that just failed should wait instead: its drive filled up, or (Kho) went away. */
 function downloadBlockWhy(item) {
-  if (!item || !item.toVault || !item.output) return "";
+  if (!item || !item.output) return "";
   if (downloadDriveGone(item)) return "drive";
   const free = freeBytesSync(path.dirname(item.output));
   return free !== null && free < DL_LOW_SPACE ? "space" : "";
@@ -2239,12 +2499,19 @@ function requeueBlocked(item, note) {
   appendDownloadLog(item, note);
 }
 
-/** Every 4 s while a vault download runs or waits: free space and presence of its drive. */
+/**
+ * Every 4 s: free space of the drive each download writes to (all downloads since 20/12), presence of a Kho drive,
+ * and whether the network came back for rows waiting to try again.
+ */
 function downloadDriveTick() {
   if (downloadDriveBusy) return;
   let changed = false;
+  let online = true;
+  try { online = net.isOnline(); } catch {}
+  if (online && !downloadNetOnline) retryDownloadsSoon("network");
+  downloadNetOnline = online;
   for (const item of downloadQueue.items) {
-    if (!item.toVault || !item.output) continue;
+    if (!item.output) continue;
     const dir = path.dirname(item.output);
     const running = downloadQueue.processes.has(item.id) && !item.blockReason && (item.status === "active" || item.status === "preparing" || (item.status === "muxing" && item.phase !== "cover"));
     if (running) {
@@ -2253,7 +2520,7 @@ function downloadDriveTick() {
         const free = freeBytesSync(dir);
         if (free !== null && free < DL_LOW_SPACE) blockDownload(item, "space");
       }
-    } else if (item.status === "queued" && !downloadQueue.processes.has(item.id) && downloadDriveGone(item)) {
+    } else if ((item.status === "queued" || item.status === "retrying") && !downloadQueue.processes.has(item.id) && downloadDriveGone(item)) {
       setDownloadBlocked(item, "drive");
       changed = true;
     } else if (item.status === "blocked" && item.blocked && !item.blocked.moving) {
@@ -2262,7 +2529,11 @@ function downloadDriveTick() {
         changed = true;
       } else if (item.blocked.reason === "space") {
         const free = freeBytesSync(dir);
-        if (free !== null && Math.abs(free - (item.blocked.free || 0)) > 256 * 1024 ** 2) {
+        if (free !== null && free >= DL_LOW_SPACE + DL_SPACE_MARGIN) {
+          // Room again (1 GB over the limit, so it does not stop again at once): it continues by itself (A2).
+          requeueBlocked(item, `Drive ${driveLetterOf(item.output)} has room again; continuing.`);
+          changed = true;
+        } else if (free !== null && Math.abs(free - (item.blocked.free || 0)) > 256 * 1024 ** 2) {
           item.blocked.free = free;
           changed = true;
         }
@@ -2319,7 +2590,7 @@ async function unblockDownload(item, { memberId = "", fresh = false } = {}) {
       }
       await fs.promises.rmdir(downloadWorkRoot(item)).catch(() => {});
     } catch (error) {
-      item.blocked.moving = false;
+      if (item.blocked) item.blocked.moving = false;
       persistAndBroadcastDownloadState({ immediate: true });
       throw new Error(`Không chuyển được phần đã tải sang ổ ${target.letter}: ${error.message}`);
     }
@@ -2625,8 +2896,44 @@ function missingSegmentsNote(missing) {
   return `Thiếu ${length} (${why})${ask}`;
 }
 
+// Downloads that finish close together share one notice (A5, download-control.js createNotifyGrouper).
+let downloadNotices = null;
+
 function notifyDownloadFinished(item, ok) {
   if (!settings.notifyOnComplete) return;
+  if (!downloadNotices) {
+    downloadNotices = dlControl.createNotifyGrouper({
+      windowMs: Number(process.env.VISUBLY_TEST_NOTICE_GROUP_MS) || 30000,
+      isBusy: () => downloadQueue.items.some((entry) => entry.kind !== "recording" && downloadBusyStatuses.has(entry.status)),
+      show: (batch) => (batch.length === 1 ? showDownloadNotice(batch[0].item, batch[0].ok) : showGroupedDownloadNotice(batch))
+    });
+  }
+  // A video waiting for Vẫn lưu / Xoá video saves itself after a minute: its notice is not held back.
+  downloadNotices.add({ item, ok, urgent: Boolean(ok && missingReviewPending(item)) });
+}
+
+function showGroupedDownloadNotice(batch) {
+  try {
+    if (!Notification.isSupported()) return;
+    const { title, body } = dlControl.groupedNotice(batch);
+    const notification = new Notification({ title, body, icon: fs.existsSync(notificationIconPath) ? notificationIconPath : undefined });
+    activeNotifications.add(notification);
+    const release = () => activeNotifications.delete(notification);
+    notification.on("click", () => {
+      release();
+      focusMainWindow();
+      sendToRenderer("download:focus", {});
+    });
+    notification.on("close", release);
+    notification.on("failed", release);
+    notification.show();
+    setTimeout(release, 5 * 60 * 1000);
+  } catch (error) {
+    logMain("warn", `Notification failed: ${error.message}`);
+  }
+}
+
+function showDownloadNotice(item, ok) {
   try {
     if (!Notification.isSupported()) return;
     const notification = new Notification({
@@ -2656,12 +2963,47 @@ function notifyDownloadFinished(item, ok) {
 
 function pumpDownloadQueue() {
   const now = Date.now();
-  while (downloadQueue.activeIds.size < downloadQueue.parallelItems) {
-    const next = downloadQueue.items.find((item) => item.status === "queued" && !downloadDriveGone(item) && !downloadWaitsUntil(item, now));
+  let blocked = false;
+  while (downloadNormalActiveCount() < downloadQueue.parallelItems && downloadQueue.activeIds.size < maxRunNowDownloads) {
+    const next = downloadQueue.items.find((item) => downloadStartable(item, now));
     if (!next) break;
+    if (downloadSpaceLow(next)) {
+      // Under 5 GB free on its drive (A2): it waits as "Ổ E: sắp đầy" and goes by itself once there is room.
+      setDownloadBlocked(next, "space");
+      blocked = true;
+      continue;
+    }
     startDownloadProcess(next);
   }
   scheduleQueueWake(now);
+  if (blocked) persistAndBroadcastDownloadState();
+  if (downloadNotices) downloadNotices.poke();
+}
+
+/** A row the queue may start now: waiting (or waiting to try again, once its time came), its drive here. */
+function downloadStartable(item, now = Date.now()) {
+  if (downloadQueue.processes.has(item.id)) return false;
+  if (item.status === "retrying") {
+    if (item.retry && item.retry.at > now) return false;
+  } else if (item.status !== "queued") {
+    return false;
+  }
+  return !downloadDriveGone(item) && !downloadWaitsUntil(item, now);
+}
+
+/** The drive a download writes to has under 5 GB free (every download since 20/12, not only the Kho's). */
+function downloadSpaceLow(item) {
+  const dir = item.output ? path.dirname(item.output) : settings.downloadDir;
+  const free = dir ? freeBytesAt(dir) : null;
+  return free !== null && free < DL_LOW_SPACE;
+}
+
+/** Free bytes at dir, or at its drive when the folder is not made yet; null when unknown. */
+function freeBytesAt(dir) {
+  const free = freeBytesSync(dir);
+  if (free !== null) return free;
+  const root = path.parse(path.resolve(dir)).root;
+  return root && root !== dir ? freeBytesSync(root) : null;
 }
 
 /** When a queued row may start (a MEGA row while the MEGA quota is used up), or 0 when it may start now. */
@@ -2675,6 +3017,11 @@ function scheduleQueueWake(now = Date.now()) {
   queueWakeTimer = null;
   if (appQuitting) return;
   const times = downloadQueue.items.filter((item) => item.status === "queued").map((item) => downloadWaitsUntil(item, now)).filter(Boolean);
+  for (const item of downloadQueue.items) {
+    if (item.status !== "retrying" || !item.retry) continue;
+    const at = Math.max(item.retry.at, downloadWaitsUntil(item, now));
+    if (at > now) times.push(at);
+  }
   if (!times.length) return;
   queueWakeTimer = setTimeout(() => {
     queueWakeTimer = null;
@@ -2815,11 +3162,20 @@ function applyRunnerEvent(itemId, event) {
   } else if (event.event === "phase") {
     item.phase = event.phase || item.phase;
     if (event.status === "started") item.status = statusForPhase(event.phase);
+    if (event.status === "started" && event.phase === "ffmpeg_download") item.resumable = false;
     appendDownloadLog(item, `${event.phase || "phase"} ${event.status || ""}`.trim());
   } else if (event.event === "progress") {
     item.phase = event.phase || item.phase;
     item.status = statusForPhase(event.phase);
-    item.progress = normalizeProgress(event.phase, event.percent, item.progress);
+    // A run that continues from kept parts (or starts over) says where it is: its first value is taken as it is.
+    const fresh = item.progressReset && Number.isFinite(Number(event.percent));
+    item.progress = normalizeProgress(event.phase, event.percent, fresh ? 0 : item.progress);
+    if (fresh) delete item.progressReset;
+    if (event.rate_bps !== undefined) item.rateBps = Math.max(0, Number(event.rate_bps) || 0);
+    if (Number(event.bytes_total) > 0) {
+      item.bytesTotal = Number(event.bytes_total);
+      item.bytesDone = Math.max(0, Math.min(item.bytesTotal, Number(event.bytes_done) || 0));
+    }
     item.speed = event.speed || item.speed || "";
     item.eta = event.eta ?? item.eta ?? null;
     item.elapsed = event.elapsed ?? item.elapsed ?? null;
@@ -2997,10 +3353,16 @@ async function findDownloadDuplicates(capture, name) {
   for (const item of downloadQueue.items) {
     if (item.replacedBy) continue;
     if (item.output) outputs.add(path.resolve(item.output).toLowerCase());
-    if (item.status === "failed" || item.status === "canceled") continue;
+    // B6 (20/12): a paused or failed row with parts kept can continue with the new link ("Tải tiếp dòng cũ").
+    const partsKept = ["failed", "paused", "retrying"].includes(item.status) && !downloadQueue.processes.has(item.id) && downloadWorkDirs(item).some((dir) => fs.existsSync(dir));
+    if (item.status === "canceled" || (item.status === "failed" && !partsKept)) continue;
     const keys = item.srcKeys || dups.urlKeys({ pageUrl: item.pageUrl, url: item.url });
     const m = dups.compare(probe, { ...keys, name: dups.usableName(item.name, item.host) });
     if (!m) continue;
+    if (partsKept) {
+      out.push({ kind: "download", id: item.id, name: item.name, height: dups.heightOf(item.selectedQuality) || 0, state: "resumable", status: item.status, progress: Math.floor(Number(item.progress) || 0), doneBytes: item.bytesDone || 0, totalBytes: item.bytesTotal || downloadSizeEstimate(item), toVault: Boolean(item.toVault), at: item.updatedAt || item.createdAt || "", group: (item.toVault && item.toVault.group) || "", ...m });
+      continue;
+    }
     const state = item.status !== "done" ? "active" : vaultHandoffPending(item) ? "vault-pending" : "done";
     const exists = Boolean(item.output) && fs.existsSync(item.output);
     if (state === "done" && !exists) continue; // the file is gone: nothing to warn about
@@ -3399,6 +3761,17 @@ function normalizeDownloadItem(raw = {}, overrides = {}) {
     mega: raw.mega && typeof raw.mega === "object" && typeof raw.mega.link === "string" && raw.mega.handle ? { link: raw.mega.link.slice(0, 600), handle: String(raw.mega.handle).slice(0, 16), size: Number(raw.mega.size) || 0, path: String(raw.mega.path || "").slice(0, 500) } : null,
     // A MEGA row waiting for the transfer quota: not started before this time (ms).
     notBefore: Number(raw.notBefore) || 0,
+    // Tạm dừng (20/12): when, and whether the parts kept let Tiếp tục continue (false: ffmpeg run, starts over).
+    paused: raw.paused && typeof raw.paused === "object" ? { at: Number(raw.paused.at) || 0, resumable: raw.paused.resumable !== false } : null,
+    // Tự thử lại: tries made, why ("network" | "server" | "busy") and when the next one starts (ms).
+    retry: raw.retry && typeof raw.retry === "object" ? { tries: Number(raw.retry.tries) || 0, reason: String(raw.retry.reason || ""), at: Number(raw.retry.at) || 0 } : null,
+    resumable: raw.resumable !== false,
+    // Running when the app closed: continues by itself at the next start (2A).
+    wasRunning: Boolean(raw.wasRunning),
+    bytesDone: Number(raw.bytesDone) || 0,
+    bytesTotal: Number(raw.bytesTotal) || 0,
+    // Small copy of the page image for the row (cache/dl-thumbs); "-" = none could be made.
+    thumb: String(raw.thumb || "").slice(0, 600),
     finishedAt: raw.finishedAt || "",
     createdAt: raw.createdAt || now,
     updatedAt: raw.updatedAt || now
@@ -3465,6 +3838,16 @@ function clampInt(value, min, max, fallback) {
   return Math.max(min, Math.min(max, next));
 }
 
+/** The log lines of the latest run (from its "Started runner process" line), at most the last 40. */
+function runLogText(item) {
+  const logs = Array.isArray(item.logs) ? item.logs : [];
+  let from = 0;
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    if (/\] Started runner process \d+\.$/.test(logs[i])) { from = i; break; }
+  }
+  return logs.slice(Math.max(from, logs.length - 40)).join("\n");
+}
+
 function appendDownloadLog(item, message) {
   const text = String(message || "").trim();
   if (!text) return;
@@ -3492,16 +3875,43 @@ function downloadSnapshot() {
     items: downloadQueue.items.map((item) => {
       const copy = { ...item };
       delete copy.cancelRequested;
+      delete copy.pauseRequested;
+      delete copy.progressReset;
       delete copy.headers;
+      if (!downloadRunningStatuses.has(copy.status)) copy.rateBps = 0;
+      if (copy.thumb && copy.thumb !== "-") copy.thumbUrl = pathToFileURL(copy.thumb).toString();
+      if (!copy.bytesTotal && copy.status !== "done") copy.sizeEst = downloadSizeEstimate(item);
       if (copy.mega) copy.mega = { handle: copy.mega.handle, size: copy.mega.size, path: copy.mega.path }; // no key
-      if (copy.status !== "failed" && copy.status !== "canceled") delete copy.logs;
+      // Logs travel only for rows that do not tick ("Xem log" in their ⋯ menu).
+      if (!["failed", "canceled", "paused", "retrying", "blocked"].includes(copy.status)) delete copy.logs;
       return copy;
     }),
     parallelItems: downloadQueue.parallelItems,
     localWorkers: downloadQueue.localWorkers,
     runnerPath: app.isPackaged ? bundledEnginePath : runnerScript,
-    downloadDir: settings.downloadDir
+    downloadDir: settings.downloadDir,
+    maxRunNow: maxRunNowDownloads,
+    restart: downloadRestart,
+    disk: downloadDiskInfo()
   };
+}
+
+let downloadDiskCache = { at: 0, value: null };
+
+/** Free space of the download folder's drive and what the queue still has to fetch there ("Ổ E: còn trống 412 GB"). */
+function downloadDiskInfo() {
+  const now = Date.now();
+  if (now - downloadDiskCache.at < 3000) return downloadDiskCache.value;
+  const dir = settings.downloadDir || "";
+  const free = dir ? freeBytesAt(dir) : null;
+  let need = 0;
+  for (const item of downloadQueue.items) {
+    if (item.toVault || !["queued", "retrying", "active", "preparing", "paused", "blocked"].includes(item.status)) continue;
+    const total = item.bytesTotal || downloadSizeEstimate(item);
+    need += Math.max(0, total - (item.bytesDone || 0));
+  }
+  downloadDiskCache = { at: now, value: free === null ? null : { letter: driveLetterOf(dir), free, need, low: DL_LOW_SPACE } };
+  return downloadDiskCache.value;
 }
 
 function persistAndBroadcastDownloadState(options = {}) {
@@ -3628,11 +4038,17 @@ function restoreDownloadItem(item) {
     normalized.status = "queued";
     normalized.phase = "queued";
   }
-  if (["active", "preparing", "muxing"].includes(normalized.status)) {
+  if (["active", "preparing", "muxing", "retrying"].includes(normalized.status)) {
+    // Running (or about to try again) when the app stopped without before-quit (crash, Windows ending the
+    // session): it continues by itself from the parts kept, like a row before-quit put back (2A, 20/12).
     normalized.status = "queued";
     normalized.phase = "queued";
-    normalized.progress = 0;
-    appendDownloadLog(normalized, "Recovered from previous app session.");
+    normalized.wasRunning = true;
+    appendDownloadLog(normalized, "Recovered from previous app session; continues from the parts kept.");
+  }
+  if (normalized.status === "queued" && normalized.wasRunning) {
+    normalized.speed = "";
+    normalized.eta = null;
   }
   // An interrupted run leaves a partial file that this app created; drop it so the retry reuses the name.
   if (normalized.status !== "done") removePartialOutput(normalized);
@@ -3681,6 +4097,71 @@ function loadDownloadQueue() {
   // A clean read is the copy to fall back on next time.
   if (downloadQueueLoad.clean && fs.existsSync(downloadStatePath)) {
     try { fs.copyFileSync(downloadStatePath, backupPath); } catch {}
+  }
+}
+
+/**
+ * 2A (20/12): downloads that were running when the app closed continue by themselves at the start, from the parts
+ * kept, up to the parallel setting (the others stay first in the queue). Rows the user paused stay paused. The window
+ * shows "Đang tải tiếp 2 video dừng khi đóng app lúc 23:40" once (snapshot.restart).
+ */
+function continueDownloadsAfterRestart() {
+  const rows = downloadQueue.items.filter((item) => item.status === "queued" && item.wasRunning);
+  if (!rows.length) return;
+  const at = Math.max(0, ...rows.map((item) => Date.parse(item.updatedAt) || 0));
+  downloadRestart = { resumed: rows.length, paused: downloadPausedCount(), at };
+  downloadQueue.items = [...rows, ...downloadQueue.items.filter((item) => !rows.includes(item))];
+  for (const item of rows) {
+    if (downloadNormalActiveCount() >= downloadQueue.parallelItems) break;
+    if (!downloadStartable(item)) continue;
+    if (downloadSpaceLow(item)) setDownloadBlocked(item, "space");
+    else startDownloadProcess(item);
+  }
+  logMain("info", `Continuing ${rows.length} download(s) that were running when the app closed.`);
+  persistAndBroadcastDownloadState({ immediate: true });
+}
+
+// ---- Ảnh nhỏ cho dòng tải (A3): the page image, made small, in cache/dl-thumbs (never for a Kho download) ----
+const downloadThumbDir = path.join(runtimePaths.cache, "dl-thumbs");
+let downloadThumbsBusy = false;
+let downloadThumbsSwept = false;
+
+function makeDownloadThumbs() {
+  if (downloadThumbsBusy || !ffmpegPath) return;
+  if (!downloadThumbsSwept) {
+    downloadThumbsSwept = true;
+    // Thumbnails of rows no longer in the list go.
+    const ids = new Set(downloadQueue.items.map((item) => String(item.id)));
+    fs.promises.readdir(downloadThumbDir).then((names) => {
+      for (const name of names) if (!ids.has(name.replace(/\.(jpg|img)$/i, ""))) fs.promises.rm(path.join(downloadThumbDir, name), { force: true }).catch(() => {});
+    }).catch(() => {});
+  }
+  const item = downloadQueue.items.find((entry) => entry.pageImage && !entry.thumb && !entry.toVault && /^https?:/i.test(entry.pageImage));
+  if (!item) return;
+  downloadThumbsBusy = true;
+  makeDownloadThumb(item)
+    .catch(() => "")
+    .then((file) => {
+      item.thumb = file || "-";
+      persistAndBroadcastDownloadState({ deferred: true });
+    })
+    .finally(() => {
+      downloadThumbsBusy = false;
+      setTimeout(makeDownloadThumbs, 200);
+    });
+}
+
+async function makeDownloadThumb(item) {
+  const tag = String(item.id || "").replace(/[^0-9A-Za-z-]/g, "").slice(0, 64);
+  if (!tag) return "";
+  await fs.promises.mkdir(downloadThumbDir, { recursive: true });
+  const raw = path.join(downloadThumbDir, `${tag}.img`);
+  const out = path.join(downloadThumbDir, `${tag}.jpg`);
+  try {
+    if (!(await fetchPageImage(item, raw))) return "";
+    return (await ffmpegToJpeg(["-i", raw, "-vf", "scale=320:-2:flags=lanczos", "-frames:v", "1"], out)) ? out : "";
+  } finally {
+    fs.promises.rm(raw, { force: true }).catch(() => {});
   }
 }
 
@@ -4521,6 +5002,7 @@ async function confirmCapture(payload = {}) {
   }
 
   const variant = pickVariant(prepared.variants, quality);
+  if (payload.continueId) return continueCaptureOnOldRow(captureId, capture, name, prepared, variant, payload);
   const item = normalizeDownloadItem(
     {
       ...prepared,
@@ -4582,11 +5064,54 @@ async function confirmCapture(payload = {}) {
   );
   const added = addDownloadItem(item);
   pendingCaptures.delete(captureId);
+  setTimeout(makeDownloadThumbs, 50);
   if (item.replaces) startReplacing(item);
   // "Thêm vào hàng đợi" passes start:false; the item then waits for the queue to run.
   if (payload.start !== false) pumpDownloadQueue();
   persistAndBroadcastDownloadState({ immediate: true });
   return { ok: true, item: added, state: downloadSnapshot() };
+}
+
+/**
+ * B6 "Tải tiếp dòng cũ bằng link mới": the paused / failed row takes the new link (a signed link that expired is the
+ * usual case) and keeps its id, so the engine finds its work folder; the parts are reused when they come from the same
+ * file (reuse_work_dir), else it starts over. Only a row the duplicate check finds again now.
+ */
+async function continueCaptureOnOldRow(captureId, capture, name, prepared, variant, payload) {
+  const matches = await findDownloadDuplicates(capture, name).catch(() => []);
+  const match = matches.find((m) => m.kind === "download" && m.state === "resumable" && m.id === String(payload.continueId));
+  const old = match ? getDownloadItem(match.id) : null;
+  if (!old || downloadQueue.processes.has(old.id)) return { ok: false, error: "Dòng cũ không còn tải tiếp được. Chọn Tải mới." };
+  if (Boolean(payload.toVault) !== Boolean(old.toVault)) {
+    return { ok: false, error: old.toVault ? "Dòng cũ tải vào Kho riêng: tải tiếp thì vẫn vào Kho. Muốn lưu chỗ khác, chọn Tải mới." : "Dòng cũ tải ra thư mục thường: muốn đưa vào Kho riêng, chọn Tải mới." };
+  }
+  // The old row's quality: another one is another file, and the engine would drop the parts kept.
+  const same = old.selectedQuality ? pickVariant(prepared.variants, old.selectedQuality) : null;
+  const use = same || variant;
+  const fresh = normalizeDownloadItem({ ...prepared, ...(use ? { selectedUrl: use.url, selectedQuality: use.resolution || null } : {}) }, { name });
+  old.url = fresh.url || old.url;
+  old.headers = fresh.headers;
+  old.selectedUrl = fresh.selectedUrl || old.selectedUrl;
+  old.selectedQuality = fresh.selectedQuality || old.selectedQuality;
+  old.variants = fresh.variants.length ? fresh.variants : old.variants;
+  old.segmentCount = fresh.segmentCount || old.segmentCount;
+  old.estimatedDuration = fresh.estimatedDuration ?? old.estimatedDuration;
+  old.pageUrl = capture.pageUrl || old.pageUrl;
+  old.pageImage = capture.pageImage || old.pageImage;
+  old.srcKeys = captureSrcKeys(capture);
+  old.status = "queued";
+  old.phase = "queued";
+  old.error = "";
+  old.paused = null;
+  old.retry = null;
+  old.cancelRequested = false;
+  delete old.missing;
+  delete old.notBefore;
+  appendDownloadLog(old, "Continues with a new link from a capture (parts kept are reused when they come from the same file).");
+  pendingCaptures.delete(captureId);
+  if (payload.start !== false) pumpDownloadQueue();
+  persistAndBroadcastDownloadState({ immediate: true });
+  return { ok: true, item: old, continued: true, state: downloadSnapshot() };
 }
 
 function pickVariant(variants, quality) {

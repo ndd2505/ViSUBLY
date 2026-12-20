@@ -1,3 +1,18 @@
+## What's new in 1.10.0
+
+- **Pause and resume downloads.** Each row has **Tạm dừng** and **Tiếp tục**. The parts already downloaded are kept, and resuming fetches only what is missing (HLS, MP4 and MEGA links). Links that can only be downloaded in one go (some DASH or live streams) say so before you pause: they restart from the beginning.
+- **Tải ngay** on a waiting row starts it at once, even when the parallel limit is reached (up to 4 downloads at a time).
+- **⋯ menu on each row**: move it to the top or bottom of the queue, open the source page, show the log, cancel or remove. Cancelling asks first when downloaded parts would be deleted.
+- **Select several rows** (tick boxes, Shift for a range) to pause, resume, retry or remove them together. **Tạm dừng tất cả**, **Tiếp tục tất cả** and **Thử lại tất cả lỗi** sit above the list.
+- **Downloads continue after a restart.** Rows that were downloading when the app closed carry on by themselves from where they were. Rows you paused stay paused.
+- **Tries again by itself** after a network error, a server error or a busy server: after 30 s, then 2, 5, 10 and 30 min. When the network comes back or Windows wakes up, it tries again right away. Expired links (403/404) are not retried: the row says **Link hết hạn** and offers to open the source page.
+- **Continue with a new link.** Grab the same video again in Chrome and the dialog offers **Tải tiếp dòng cũ bằng link mới**: the old row continues with the new link and keeps its quality, its parts and where it saves to.
+- **Full drive.** Every download (not only those for the Kho) pauses when its drive has under 5 GB free, keeps its parts and continues by itself once the drive has more than 6 GB free. The download dialog warns when the queue would fill the drive.
+- **Overview strip**: total speed, what is left to download, when everything should be done, free space on the drive, and **Khi xong tất cả**. Each row shows the size downloaded ("1.2 GB / 3.4 GB") and the page's picture as a thumbnail (never for Kho downloads).
+- **Grouped notifications.** Downloads that finish together give one notification ("Đã tải xong 5 video · 1 lỗi"); clicking it opens Tải xuống. Kho downloads are never named.
+- **Fix: a stopped download lost the parts it had finished.** The downloader recorded finished parts only when its whole run ended, so stopping halfway (or the Kho's "drive full" stop) threw them away. Each part is now recorded as soon as it is done.
+- **Fixes from an independent QC pass**: removing selected rows no longer touches rows hidden by the filter; a finished download can no longer be cancelled by an old question left on its row; retrying a row ignores errors from its earlier runs.
+
 ## What's new in 1.9.2
 
 1.9.1 was never published (its build failed), so 1.9.2 brings its changes, with FFmpeg updated to 8.1.4.

@@ -18,7 +18,7 @@ function etaText(sec) {
 }
 
 /**
- * status: { vault: { count, percent, etaSec, paused, locked } | null, downloads: { active, queued, percent } | null,
+ * status: { vault: { count, percent, etaSec, paused, locked } | null, downloads: { active, queued, percent, paused } | null,
  *           upscale: { percent, etaSec } | null }
  * -> the lines the menu shows (one per kind of work), never a video name (the screen may be shared).
  */
@@ -32,8 +32,8 @@ function statusLines(status = {}) {
     lines.push(["Kho riêng:", `${v.count} việc`, v.paused ? "đang tạm dừng" : `${Math.floor(v.percent || 0)} %`, v.paused ? "" : etaText(v.etaSec)].filter(Boolean).join(" "));
   }
   const d = status.downloads;
-  if (d && (d.active > 0 || d.queued > 0)) {
-    const parts = [d.active > 0 ? `${d.active} video` : "", d.active > 0 ? `${Math.floor(d.percent || 0)} %` : "", d.queued > 0 ? `${d.queued} chờ` : ""].filter(Boolean);
+  if (d && (d.active > 0 || d.queued > 0 || d.paused > 0)) {
+    const parts = [d.active > 0 ? `${d.active} video` : "", d.active > 0 ? `${Math.floor(d.percent || 0)} %` : "", d.queued > 0 ? `${d.queued} chờ` : "", d.paused > 0 ? `${d.paused} tạm dừng` : ""].filter(Boolean);
     lines.push(`Tải xuống: ${parts.join(" · ")}`);
   }
   const u = status.upscale;

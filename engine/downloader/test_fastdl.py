@@ -7,6 +7,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -86,6 +87,7 @@ class CurlConfig(unittest.TestCase):
 
         class FakeProc:
             stdout = iter(())
+            stderr = iter(())
 
             def __init__(self, command, **_kw):
                 cfg = pathlib.Path(command[command.index("-K") + 1])
@@ -136,6 +138,8 @@ class Ledger(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 hits.append(self.path)
+                if self.path.startswith("/slow"):
+                    time.sleep(2.5)
                 body = (self.path * 50).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -188,8 +192,101 @@ class Ledger(unittest.TestCase):
         fastdl.download_all([(url, self.dir / "part00.bin", "0-19")], [], 1, work_dir=self.dir, ledger=ledger)
         self.assertEqual(len(self.hits), 1)
 
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_ledger_written_while_curl_runs(self) -> None:
+        # 20/12: curl's write-out went to a pipe in 4 KB blocks, so finished pieces reached the ledger only when curl
+        # ended; a paused run lost them all. Now each one is there as soon as it is done.
+        import threading
+
+        ledger = self.dir / "done.list"
+        jobs = self.jobs(3) + [(f"{self.base}/slow.ts", self.dir / "segment_slow.ts", None)]
+        worker = threading.Thread(target=lambda: fastdl.download_all(jobs, [], 4, work_dir=self.dir, ledger=ledger))
+        worker.start()
+        deadline = time.time() + 2.0
+        lines: list[str] = []
+        while time.time() < deadline and len(lines) < 3:
+            time.sleep(0.1)
+            lines = ledger.read_text(encoding="utf-8").split() if ledger.exists() else []
+        still_running = worker.is_alive()
+        worker.join(10)
+        self.assertTrue(still_running)
+        self.assertEqual(sorted(lines), sorted(f"segment_{i:06d}.ts|" for i in range(3)))
+
     def test_without_ledger_unchanged(self) -> None:
         self.assertIn("ledger", fastdl.download_all.__code__.co_varnames)
+
+
+class RangeChunks(unittest.TestCase):
+    """Visubly 20/12: download_ranges fetches fixed-size chunks (from the file size only), so a paused run keeps every
+    finished chunk and a run with fewer connections (after HTTP 429) reuses them."""
+
+    SIZE = 20 * 1024 * 1024 + 12345
+
+    def setUp(self) -> None:
+        import http.server
+        import threading
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.body = bytes((i * 7 + i // 4096) % 251 for i in range(self.SIZE))
+        self.ranges: list[str] = []
+        body, ranges = self.body, self.ranges
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                rng = self.headers.get("Range", "")
+                ranges.append(rng)
+                start, end = 0, len(body) - 1
+                if rng.startswith("bytes="):
+                    a, b = rng[6:].split("-")
+                    start, end = int(a), min(int(b), len(body) - 1)
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+                else:
+                    self.send_response(200)
+                chunk = body[start:end + 1]
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/movie.mp4"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_chunk_size_depends_on_the_size_only(self) -> None:
+        mb = 1024 * 1024
+        self.assertEqual(fastdl.range_chunk(20 * mb), 4 * mb)
+        self.assertEqual(fastdl.range_chunk(160 * mb), 10 * mb)
+        self.assertEqual(fastdl.range_chunk(4096 * mb), fastdl.RANGE_CHUNK)
+
+    @unittest.skipUnless(fastdl.find_curl(), "curl.exe not found")
+    def test_stopped_run_continues_with_fewer_connections(self) -> None:
+        work = self.dir / "mp4fast_x"
+        work.mkdir()
+        ledger = work / "done.list"
+        out = self.dir / "movie.mp4"
+        step = fastdl.range_chunk(self.SIZE)
+        chunks = [(start, min(self.SIZE, start + step) - 1) for start in range(0, self.SIZE, step)]
+        self.assertEqual(len(chunks), 6)
+        # a paused run (8 connections): the first three chunks finished and are in the ledger
+        for i, (a, b) in enumerate(chunks[:3]):
+            (work / f"part{i:05d}.bin").write_bytes(self.body[a:b + 1])
+        ledger.write_text("".join(f"part{i:05d}.bin|{a}-{b}\n" for i, (a, b) in enumerate(chunks[:3])), encoding="utf-8")
+        seen = []
+        fastdl.download_ranges(self.url, [], self.SIZE, out, 4, work_dir=work, ledger=ledger,
+                               on_progress=lambda done, total, _r: seen.append((done, total)))
+        self.assertEqual(sorted(self.ranges), sorted(f"bytes={a}-{b}" for a, b in chunks[3:]))
+        self.assertEqual(seen[0], (3, 6))
+        self.assertEqual(out.read_bytes(), self.body)
+        self.assertEqual(list(work.glob("part*.bin")), [])
 
 
 class GoneOnServer(unittest.TestCase):

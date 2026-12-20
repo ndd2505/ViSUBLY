@@ -36,6 +36,12 @@ const desktop = window.visublyDesktop || {
     startQueue: desktopOnly,
     cancelItem: desktopOnly,
     retryItem: desktopOnly,
+    pauseItem: desktopOnly,
+    resumeItem: desktopOnly,
+    startNow: desktopOnly,
+    moveItem: desktopOnly,
+    bulk: desktopOnly,
+    dismissRestart: desktopOnly,
     removeItem: desktopOnly,
     clearCompleted: desktopOnly,
     openOutput: desktopOnly,
@@ -107,10 +113,19 @@ const state = {
     downloadDir: "",
     filter: "all",
     expandedLogId: "",
-    actionError: ""
+    actionError: "",
+    // 20/12: ticked rows, the last one ticked (Shift range), the row whose ⋯ menu is open, an inline ask
+    // ({ id, kind: "cancel" | "pause" } or { kind: "pauseAll" | "selRemove" }), main's restart / disk info.
+    selected: [],
+    lastSelected: "",
+    menu: "",
+    confirm: null,
+    restart: null,
+    disk: null,
+    maxRunNow: 4
   },
   paste: { home: "", download: "", busy: "", error: "", errorFor: "" },
-  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, cover: true, vaultGroup: "", vaultNewName: "", lastVaultGroup: "", dups: [], replaceOn: null, busy: false, error: "" },
+  capture: { queue: [], handled: 0, name: "", quality: "", toVault: false, cover: true, vaultGroup: "", vaultNewName: "", lastVaultGroup: "", dups: [], replaceOn: null, continueMode: "old", busy: false, error: "" },
   pairing: { code: "", expiresAt: 0, loading: false, error: "", confirmRevoke: false, notice: "", showGuide: false },
   // Settings: which groups are open (null = not loaded from localStorage yet) and the search box text.
   settingsOpen: null,
@@ -224,6 +239,7 @@ const iconPaths = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/>',
   retry: '<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4.6h4.6"/>',
   arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
+  arrowDown: '<path d="M12 5v14"/><path d="m6 13 6 6 6-6"/>',
   arrowL: '<path d="M19 12H5"/><path d="m11 6-6 6 6 6"/>',
   plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
@@ -574,7 +590,7 @@ function renderTitlebar() {
 }
 
 function renderSidebar() {
-  const pending = state.download.items.filter((item) => item.status === "queued" || activeStatuses.has(item.status)).length;
+  const pending = state.download.items.filter((item) => item.status === "queued" || item.status === "retrying" || activeStatuses.has(item.status)).length;
   const version = state.info?.version || desktop.boot?.version || "";
   return `
     <aside class="sidebar ${state.sidebarCollapsed ? "is-collapsed" : ""}" data-sidebar>
@@ -678,7 +694,8 @@ function renderHome() {
   const counts = downloadCounts();
   const hideVault = typeof vaultHidesDownloads === "function" && vaultHidesDownloads();
   const activeAll = state.download.items.filter((item) => activeStatuses.has(item.status));
-  const active = (hideVault ? activeAll.filter((item) => !isPrivateDownload(item)) : activeAll).slice(0, 2);
+  const pausedAll = state.download.items.filter((item) => item.status === "paused" && !(hideVault && isPrivateDownload(item)));
+  const active = [...(hideVault ? activeAll.filter((item) => !isPrivateDownload(item)) : activeAll), ...pausedAll].slice(0, 2);
   const privateActive = hideVault ? activeAll.filter(isPrivateDownload).length : 0;
   const resumeOn = state.settings?.saveResume !== false;
   const recent = resumeOn ? state.recent.slice(0, maxRecentEntries) : [];
@@ -753,6 +770,14 @@ function renderPrivateDownloadsRow(count, compact = false) {
 }
 
 function renderHomeDownload(item) {
+  if (item.status === "paused") {
+    return `
+    <div class="home-dl">
+      <div class="home-dl-top"><strong title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</strong><span class="row-status is-paused">Tạm dừng · ${progressPercent(item)}%</span></div>
+      ${progressBar(progressPercent(item), "is-paused")}
+      <div class="home-dl-sub"><span>${escapeHtml([qualityText(item), item.bytesDone ? `Đã tải ${downloadBytesText(item)}` : ""].filter(Boolean).join(" · ") || "Đã tạm dừng")}</span><button type="button" class="text-link" data-action="resume-download" data-id="${escapeAttr(item.id)}">Tiếp tục</button></div>
+    </div>`;
+  }
   const muxing = item.status === "muxing";
   const preparing = item.status === "preparing";
   const percent = progressPercent(item);
@@ -834,6 +859,10 @@ function progressBar(percent, classes = "") {
 }
 
 // ---------- Downloads ----------
+// Tải xuống (20/12): Tạm dừng / Tiếp tục / Tải ngay on every row, an overview strip, a ⋯ menu per row, inline asks
+// before losing work, many rows at once (tick boxes, Shift for a range) and grouped actions (main.js download:*).
+const dlLowSpace = 5 * 1024 ** 3;
+
 function renderDownload() {
   const d = state.download;
   const counts = downloadCounts();
@@ -847,7 +876,13 @@ function renderDownload() {
   const items = filteredDownloadItems();
   const dir = currentDownloadDir();
   const parallel = state.settings?.maxParallelDownloads || d.parallelItems || 2;
-  const idleQueue = counts.queued - counts.blocked > 0 && counts.active === 0;
+  const idleQueue = counts.waiting > 0 && counts.active === 0;
+  const canPauseAll = d.items.some(downloadPausableRow);
+  const retryable = d.items.filter((item) => (item.status === "failed" || item.status === "canceled") && item.kind !== "recording").length;
+  // Kho riêng locked: its downloads stay private (no title, site or path), one summary row instead.
+  const shown = shownDownloadItems(items);
+  const hidden = items.length - shown.length;
+  const selected = shownDownloadSelection(shown);
   return `
     <section class="screen downloads-screen">
       <header class="page-head is-row">
@@ -857,31 +892,106 @@ function renderDownload() {
         </div>
         <div class="head-actions">
           ${idleQueue ? `<button type="button" class="btn primary" data-action="start-queue">${icon("download")}<span>Tải hàng đợi</span></button>` : ""}
-          ${renderAfterAllSelect("dl")}
-          <button type="button" class="btn outline" data-action="open-download-dir">${icon("library", { size: 16, stroke: 2 })}<span>Mở thư mục</span></button>
+          ${canPauseAll ? `<button type="button" class="btn outline" data-action="pause-all-downloads">${icon("pause", { size: 15 })}<span>Tạm dừng tất cả</span></button>` : ""}
+          ${counts.paused ? `<button type="button" class="btn primary" data-action="resume-all-downloads">${icon("play", { size: 14 })}<span>Tiếp tục tất cả · ${counts.paused}</span></button>` : ""}
           <button type="button" class="btn outline" data-action="clear-finished-downloads" ${counts.done ? "" : "disabled"}>Xóa mục đã xong</button>
         </div>
       </header>
+      ${renderDownloadRestartBanner()}
+      ${d.confirm && d.confirm.kind === "pauseAll" ? renderPauseAllConfirm() : ""}
+      ${renderDownloadOverview()}
       ${renderPasteBar("download")}
       ${d.actionError ? `<div class="inline-error" role="alert">${escapeHtml(d.actionError)}</div>` : ""}
-      <div class="filter-pills" role="group" aria-label="Lọc danh sách tải">
-        ${filters.map(([key, label, count]) => `<button type="button" class="pill ${d.filter === key ? "is-on" : ""}" data-action="filter-downloads" data-value="${key}" aria-pressed="${d.filter === key}">${label} · ${count}</button>`).join("")}
+      <div class="dl-filter-row">
+        <div class="filter-pills" role="group" aria-label="Lọc danh sách tải">
+          ${filters.map(([key, label, count]) => `<button type="button" class="pill ${d.filter === key ? "is-on" : ""}" data-action="filter-downloads" data-value="${key}" aria-pressed="${d.filter === key}">${label} · ${count}</button>`).join("")}
+        </div>
+        ${retryable ? `<button type="button" class="btn ghost small" data-action="retry-all-downloads">${icon("retry", { size: 15 })}<span>Thử lại tất cả lỗi · ${retryable}</span></button>` : ""}
       </div>
-      <div class="card dl-list">
+      <div class="card dl-list ${selected.length ? "is-selecting" : ""}">
         <div class="dl-list-inner">
-          ${(() => {
-            // Kho riêng locked: its downloads stay private (no title, site or path), one summary row instead.
-            const hide = typeof vaultHidesDownloads === "function" && vaultHidesDownloads();
-            const shown = hide ? items.filter((item) => !isPrivateDownload(item)) : items;
-            const hidden = hide ? items.length - shown.length : 0;
-            if (!shown.length && !hidden) return renderDownloadEmpty(counts);
-            return `${hidden ? renderPrivateDownloadsRow(hidden) : ""}${shown.map((item) => renderDownloadRow(item)).join("")}`;
-          })()}
+          ${!shown.length && !hidden ? renderDownloadEmpty(counts) : `${hidden ? renderPrivateDownloadsRow(hidden) : ""}${shown.map((item) => renderDownloadRow(item)).join("")}`}
         </div>
       </div>
+      ${selected.length ? renderDownloadSelectionBar(selected) : ""}
       ${renderDownloadFooter()}
     </section>
   `;
+}
+
+/** "Đang tải tiếp 2 video dừng khi đóng app lúc 23:40." once after a start that continued downloads (main 2A). */
+function renderDownloadRestartBanner() {
+  const r = state.download.restart;
+  if (!r || !r.resumed) return "";
+  const when = r.at ? ` lúc ${formatTimeOfDay(r.at)}` : "";
+  const paused = r.paused ? ` ${r.paused} video bạn đã tạm dừng vẫn để tạm dừng.` : "";
+  return `
+    <div class="dl-banner" role="status">
+      <span class="dl-banner-icon" aria-hidden="true">${icon("download", { size: 16 })}</span>
+      <span class="dl-banner-text">Đang tải tiếp ${r.resumed} video dừng khi đóng app${escapeHtml(when)}.${escapeHtml(paused)}</span>
+      <button type="button" class="btn ghost small" data-action="dismiss-download-restart">Ẩn</button>
+    </div>`;
+}
+
+function renderPauseAllConfirm() {
+  const lost = state.download.items.filter((item) => downloadPausableRow(item) && item.resumable === false && activeStatuses.has(item.status)).length;
+  return `
+    <div class="dl-banner is-warn" role="alert">
+      <span class="dl-banner-icon" aria-hidden="true">${icon("warn", { size: 16 })}</span>
+      <span class="dl-banner-text">${lost} video đang tải không tải tiếp được: bấm Tiếp tục sẽ tải lại từ đầu. Vẫn tạm dừng tất cả?</span>
+      <button type="button" class="btn ghost small" data-action="download-confirm-no">Thôi</button>
+      <button type="button" class="btn primary small" data-action="pause-all-downloads" data-force="1">Vẫn tạm dừng</button>
+    </div>`;
+}
+
+function formatSpeed(bps) {
+  const value = Number(bps) || 0;
+  if (value <= 0) return "";
+  const mb = value / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB/s` : `${Math.max(1, Math.round(value / 1024))} KB/s`;
+}
+
+/** Bytes a row still has to fetch, or null when its size is not known yet. */
+function downloadBytesLeft(item) {
+  const total = Number(item.bytesTotal) || Number(item.sizeEst) || Number(item.mega && item.mega.size) || 0;
+  if (!total) return null;
+  const done = Number(item.bytesTotal) ? Number(item.bytesDone) || 0 : (total * Math.min(100, Number(item.progress) || 0)) / 100;
+  return Math.max(0, total - done);
+}
+
+function renderDownloadOverview() {
+  const d = state.download;
+  const items = d.items.filter((item) => item.kind !== "recording");
+  const running = items.filter((item) => item.status === "active" || item.status === "preparing" || item.status === "muxing");
+  const speed = running.reduce((sum, item) => sum + (Number(item.rateBps) || 0), 0);
+  let left = 0;
+  let unknown = 0;
+  let rows = 0;
+  for (const item of items) {
+    if (!["active", "preparing", "muxing", "queued", "retrying"].includes(item.status)) continue;
+    rows += 1;
+    const rest = downloadBytesLeft(item);
+    if (rest === null) unknown += 1;
+    else left += rest;
+  }
+  const paused = items.filter((item) => item.status === "paused").length;
+  const finish = speed > 0 && left > 0 ? formatTimeOfDay(Date.now() + (left / speed) * 1000) : "";
+  const disk = d.disk;
+  let diskSub = "";
+  if (disk) {
+    const after = disk.free - (disk.need || 0);
+    const [cls, text] = disk.free < dlLowSpace ? ["is-danger", "dưới 5 GB · tải sẽ tự dừng"] : after < dlLowSpace ? ["is-warn", "có thể không đủ cho hàng đợi"] : ["is-ok", "đủ cho hàng đợi"];
+    diskSub = `<span class="dl-ov-dot ${cls}"><span class="status-dot ${cls}"></span>${text}</span>`;
+  }
+  const cell = (label, value, sub) => `<div class="dl-ov-cell"><span class="dl-ov-label">${label}</span><strong class="dl-ov-value">${value}</strong><span class="dl-ov-sub">${sub}</span></div>`;
+  return `
+    <section class="dl-overview" aria-label="Tổng quan hàng tải">
+      ${cell("Tốc độ", escapeHtml(formatSpeed(speed) || "—"), running.length ? `${running.length} video đang tải` : "Không có video đang tải")}
+      ${cell("Còn phải tải", escapeHtml(left ? formatBytes(left) : rows ? "—" : "0 B"), escapeHtml(rows ? `${rows} video${unknown ? ` · ${unknown} chưa rõ dung lượng` : ""}${paused ? ` · ${paused} tạm dừng` : ""}` : paused ? `${paused} video tạm dừng` : "Hàng đợi trống"))}
+      ${cell("Xong lúc", escapeHtml(finish ? `~${finish}` : "—"), finish ? (unknown ? "chưa tính video chưa rõ dung lượng" : "nếu giữ tốc độ này") : "Chưa ước tính được")}
+      ${cell(escapeHtml(disk ? `Ổ ${disk.letter}\\ còn trống` : "Thư mục lưu"), escapeHtml(disk ? formatBytes(disk.free) || "0 B" : "—"), `${diskSub}<button type="button" class="text-link dl-ov-link" data-action="open-download-dir">Mở thư mục</button>`)}
+      <div class="dl-ov-cell is-after">${renderAfterAllSelect("dl")}</div>
+    </section>`;
 }
 
 function renderDownloadEmpty(counts) {
@@ -891,21 +1001,76 @@ function renderDownloadEmpty(counts) {
   return `<div class="dl-empty">${icon("download", { size: 22, stroke: 2 })}<span>${text}</span></div>`;
 }
 
+/** Rows "Tạm dừng" applies to (main.js downloadPausable). */
+function downloadPausableRow(item) {
+  return Boolean(item) && item.kind !== "recording" && ["queued", "retrying", "active", "preparing"].includes(item.status);
+}
+
+function downloadRunningCount() {
+  return state.download.items.filter((item) => item.status === "active" || item.status === "preparing" || item.status === "muxing").length;
+}
+
+function downloadBytesText(item) {
+  const total = Number(item.bytesTotal) || 0;
+  const done = Number(item.bytesDone) || 0;
+  if (total && done) return `${formatBytes(done)} / ${formatBytes(total)}`;
+  return sizeText(item);
+}
+
+function retryStatusText(item) {
+  const r = item.retry || {};
+  const why = r.reason === "busy" ? "Máy chủ bận" : r.reason === "server" ? "Máy chủ lỗi" : "Mất mạng";
+  const left = Math.ceil(((Number(r.at) || 0) - Date.now()) / 1000);
+  return left > 0 ? `${why} · thử lại sau ${formatClock(left)}` : `${why} · đang thử lại…`;
+}
+
+function retryMetaText(item) {
+  const r = item.retry || {};
+  const tail = r.reason === "busy" ? `lần sau dùng ${item.workers} kết nối` : r.reason === "server" ? "máy chủ video đang gặp sự cố" : "tự thử ngay khi có mạng lại";
+  return [`Tự thử lại lần ${r.tries || 1}/6`, tail, downloadBytesText(item)].filter(Boolean).join(" · ");
+}
+
+/** A download (not for the Kho) stopped because its drive got under 5 GB free (main A2): goes on by itself. */
+function plainBlockedRow(item) {
+  const b = item.blocked || {};
+  const letter = b.letter || "?";
+  return {
+    status: `Ổ ${letter} sắp đầy · đã dừng`,
+    cls: "is-warn",
+    meta: `Còn ${formatBytes(b.free) || "dưới 5 GB"} trống. Phần đã tải được giữ, tự tải tiếp khi ổ ${letter} còn trên 6 GB.`,
+    actions: `<button type="button" class="btn secondary" data-action="open-download-dir">${icon("folder", { size: 15, stroke: 2 })}<span>Mở thư mục</span></button>`
+  };
+}
+
+function downloadThumb(item) {
+  const isDone = item.status === "done";
+  const img = item.thumbUrl ? `<img class="dl-thumb-img" src="${escapeAttr(item.thumbUrl)}" alt="" loading="lazy" decoding="async">` : "";
+  const badge = isDone ? "" : `<span class="type-badge">${escapeHtml(typeLabel(item.type))}</span>`;
+  const overlay = isDone && img ? `<span class="dl-thumb-mark">${playGlyph(12)}</span>` : item.status === "paused" ? `<span class="dl-thumb-mark">${icon("pause", { size: 12 })}</span>` : "";
+  return `<span class="thumb dl-thumb ${isDone && !img ? "is-done" : ""} ${img ? "has-img" : ""}">${img}${isDone && !img ? playGlyph(20) : badge}${overlay}</span>`;
+}
+
 function renderDownloadRow(item) {
+  const d = state.download;
   const status = item.status;
   const isActive = activeStatuses.has(status);
   const isQueued = status === "queued";
+  const isPaused = status === "paused";
+  const isRetrying = status === "retrying";
   const isDone = status === "done";
   const isFailed = status === "failed";
   const isCanceled = status === "canceled";
   const percent = progressPercent(item);
   const failure = isFailed ? describeItemFailure(item) : null;
+  const expired = Boolean(failure && /^Lỗi 40[13]$/.test(failure.code));
   // Saved with over 5 minutes missing: the row asks Vẫn lưu / Xoá video first (main.js resolveMissingReview).
   const reviewRow = isDone && item.missing && item.missing.review === "pending";
   const vaultRow = !reviewRow && typeof vaultDownloadStatus === "function" ? vaultDownloadStatus(item) : null;
-  // A vault download the app stopped: drive under 5 GB free or gone (vault.js, bảng P).
-  const blockedRow = status === "blocked" && typeof vaultDownloadBlocked === "function" ? vaultDownloadBlocked(item) : null;
+  // Stopped by the app: drive under 5 GB free, or a Kho drive gone (vault.js, bảng P, for the Kho's downloads).
+  const blockedRow = status !== "blocked" ? null : item.toVault && typeof vaultDownloadBlocked === "function" ? vaultDownloadBlocked(item) : plainBlockedRow(item);
   const isRecording = item.kind === "recording";
+  const megaWait = isQueued && Number(item.notBefore) > Date.now();
+  const id = escapeAttr(item.id);
   let statusText = "";
   let statusClass = "";
   if (status === "recording") {
@@ -921,7 +1086,13 @@ function renderDownloadRow(item) {
     statusText = "Đang kiểm tra link…";
   } else if (status === "active") {
     statusText = [`${percent}%`, item.speed, etaShort(item.eta)].filter(Boolean).join(" · ");
-  } else if (isQueued && Number(item.notBefore) > Date.now()) {
+  } else if (isPaused) {
+    statusText = `Tạm dừng · ${percent}%`;
+    statusClass = "is-paused";
+  } else if (isRetrying) {
+    statusText = retryStatusText(item);
+    statusClass = "is-warn";
+  } else if (megaWait) {
     // MEGA gave each computer a few GB, then a wait (main.js waitForMegaQuota): the queue starts it again by itself.
     statusText = `Hết hạn mức MEGA · tự tải tiếp lúc ${formatTimeOfDay(item.notBefore)}`;
     statusClass = "is-warn";
@@ -939,6 +1110,9 @@ function renderDownloadRow(item) {
   } else if (isFailed && isRecording) {
     statusText = "Ghi lỗi";
     statusClass = "is-danger";
+  } else if (expired) {
+    statusText = "Link hết hạn";
+    statusClass = "is-danger";
   } else if (isFailed) {
     statusText = failure.code;
     statusClass = "is-danger";
@@ -955,73 +1129,195 @@ function renderDownloadRow(item) {
     ? ["Kho riêng", qualityText(item), sizeText(item)]
     : isDone
       ? [pathBaseName(item.output), qualityText(item), sizeText(item), isRecording && item.recording?.gaps ? `thiếu ${item.recording.gaps} đoạn (xem log)` : ""]
-      : [item.host, item.toVault ? "→ Kho riêng" : "", qualityText(item), sizeText(item)];
+      : isPaused
+        ? [item.bytesDone ? `Đã tải ${downloadBytesText(item)}` : "", item.host, qualityText(item), item.toVault ? "→ Kho riêng" : ""]
+        : [item.host, item.toVault ? "→ Kho riêng" : "", qualityText(item), downloadBytesText(item)];
   const meta = reviewRow
     ? `${missingSegmentsLine(item)}<span class="row-meta">${escapeHtml(missingReviewText(item))}</span>`
     : blockedRow
     ? `<span class="row-meta is-warn">${escapeHtml(blockedRow.meta)}</span>`
+    : isRetrying
+    ? `<span class="row-meta">${escapeHtml(retryMetaText(item))}</span>`
     : isFailed && isRecording
     ? `<span class="row-meta is-danger">${escapeHtml(item.error || "Không ghi được video.")}</span>`
     : isFailed
-    ? `<span class="row-meta is-danger">${escapeHtml(failure.message)}</span>`
+    ? `<span class="row-meta is-danger">${escapeHtml(expired ? `${failure.message} Phần đã tải được giữ: dán link mới hoặc bấm Tải bằng ViSUBLY để tải tiếp.` : failure.message)}</span>`
     : vaultRow && vaultRow.error
       ? `<span class="row-meta is-danger">${escapeHtml(vaultRow.error)}${item.output && !/[\\/]\.incoming[\\/]/i.test(item.output) ? " File đã lưu ở thư mục tải." : ""}</span>`
     : `<span class="row-meta" title="${escapeAttr(isDone ? item.output || "" : item.pageUrl || item.url || "")}">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</span>${isDone ? missingSegmentsLine(item) : ""}`;
-  const bar = isActive ? progressBar(status === "muxing" ? 100 : percent, status === "muxing" ? "is-warn" : "") : isQueued && Number(item.notBefore) > Date.now() ? progressBar(percent, "is-warn") : isQueued ? progressBar(0) : blockedRow ? progressBar(percent, "is-warn") : "";
-  const logOpen = state.download.expandedLogId === item.id;
+  const barCls = status === "muxing" ? "is-warn" : isPaused ? "is-paused" : isRetrying || megaWait || blockedRow ? "is-warn" : "";
+  const bar = isActive
+    ? progressBar(status === "muxing" ? 100 : percent, barCls)
+    : isQueued || isPaused || isRetrying || blockedRow ? progressBar(percent, barCls) : "";
+  const logOpen = d.expandedLogId === item.id;
+  const hasLogs = Array.isArray(item.logs) && item.logs.length > 0;
+  const running = downloadRunningCount();
+  const maxNow = Number(d.maxRunNow) || 4;
 
   let actions = "";
   if (status === "recording") {
     const stopping = Boolean(item.recording?.stopRequested);
     actions = `
-      <button type="button" class="btn secondary" data-action="stop-recording" data-id="${escapeAttr(item.id)}" ${stopping ? "disabled" : ""}>${stopping ? "Đang dừng…" : "Dừng và lưu"}</button>
-      <button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy và bỏ phần đã ghi" title="Hủy và bỏ phần đã ghi">${icon("x", { size: 16 })}</button>
+      <button type="button" class="btn secondary" data-action="stop-recording" data-id="${id}" ${stopping ? "disabled" : ""}>${stopping ? "Đang dừng…" : "Dừng và lưu"}</button>
+      <button type="button" class="icon-btn" data-action="cancel-download" data-id="${id}" aria-label="Hủy và bỏ phần đã ghi" title="Hủy và bỏ phần đã ghi">${icon("x", { size: 16 })}</button>
     `;
   } else if (blockedRow) {
-    actions = `${blockedRow.actions}<button type="button" class="btn ghost" data-action="cancel-download" data-id="${escapeAttr(item.id)}" ${blockedRow.busy ? "disabled" : ""}>Hủy</button>`;
-  } else if (isActive || isQueued) {
-    actions = `<button type="button" class="icon-btn" data-action="cancel-download" data-id="${escapeAttr(item.id)}" aria-label="Hủy" title="Hủy">${icon("x", { size: 16 })}</button>`;
+    actions = blockedRow.actions || "";
+  } else if (status === "active" || status === "preparing") {
+    actions = `<button type="button" class="btn secondary" data-action="pause-download" data-id="${id}">${icon("pause", { size: 14 })}<span>Tạm dừng</span></button>`;
+  } else if (isPaused) {
+    actions = `<button type="button" class="btn primary" data-action="resume-download" data-id="${id}">${icon("play", { size: 13 })}<span>Tiếp tục</span></button>`;
+  } else if (isRetrying) {
+    actions = `<button type="button" class="btn secondary" data-action="start-download-now" data-id="${id}">${icon("retry", { size: 15 })}<span>Thử ngay</span></button>`;
+  } else if (isQueued) {
+    const full = running >= maxNow;
+    const why = megaWait ? "MEGA chưa cho tải tiếp" : full ? `Đang tải ${running} video cùng lúc (tối đa ${maxNow}). Tạm dừng một video trước.` : "Bắt đầu ngay, không chờ hàng đợi";
+    actions = `<button type="button" class="btn secondary" data-action="start-download-now" data-id="${id}" title="${escapeAttr(why)}" ${full || megaWait ? "disabled" : ""}>${icon("download", { size: 15 })}<span>Tải ngay</span></button>`;
   } else if (reviewRow) {
     actions = `
-      <button type="button" class="btn primary" data-action="missing-keep" data-id="${escapeAttr(item.id)}">Vẫn lưu</button>
-      <button type="button" class="btn ghost" data-action="missing-delete" data-id="${escapeAttr(item.id)}">Xoá video</button>
+      <button type="button" class="btn primary" data-action="missing-keep" data-id="${id}">Vẫn lưu</button>
+      <button type="button" class="btn ghost" data-action="missing-delete" data-id="${id}">Xoá video</button>
     `;
   } else if (vaultRow && vaultRow.pending) {
     actions = `<button type="button" class="btn secondary" data-action="open-vault">${icon("lock", { size: 15 })}<span>Mở Kho riêng</span></button>`;
   } else if (isDone) {
     actions = `
-      <button type="button" class="btn primary" data-action="play-download" data-id="${escapeAttr(item.id)}">${playGlyph(14)}<span>Xem</span></button>
-      <button type="button" class="icon-btn" data-action="reveal-download-output" data-id="${escapeAttr(item.id)}" aria-label="Mở thư mục chứa file" title="Mở thư mục chứa file">${icon("folder", { size: 16, stroke: 2 })}</button>
+      <button type="button" class="btn primary" data-action="play-download" data-id="${id}">${playGlyph(14)}<span>Xem</span></button>
+      <button type="button" class="icon-btn" data-action="reveal-download-output" data-id="${id}" aria-label="Mở thư mục chứa file" title="Mở thư mục chứa file">${icon("folder", { size: 16, stroke: 2 })}</button>
     `;
-  } else if ((isFailed || isCanceled) && isRecording) {
-    actions = `
-      <button type="button" class="btn ghost" data-action="toggle-download-log" data-id="${escapeAttr(item.id)}" aria-expanded="${logOpen}">${logOpen ? "Ẩn log" : "Xem log"}</button>
-      <button type="button" class="icon-btn ghost" data-action="remove-download" data-id="${escapeAttr(item.id)}" aria-label="Xóa khỏi danh sách" title="Xóa khỏi danh sách">${icon("x", { size: 16 })}</button>
-    `;
-  } else if (isFailed || isCanceled) {
-    actions = `
-      <button type="button" class="btn secondary" data-action="retry-download" data-id="${escapeAttr(item.id)}">Thử lại</button>
-      <button type="button" class="btn ghost" data-action="toggle-download-log" data-id="${escapeAttr(item.id)}" aria-expanded="${logOpen}">${logOpen ? "Ẩn log" : "Xem log"}</button>
-      <button type="button" class="icon-btn ghost" data-action="remove-download" data-id="${escapeAttr(item.id)}" aria-label="Xóa khỏi danh sách" title="Xóa khỏi danh sách">${icon("x", { size: 16 })}</button>
-    `;
+  } else if ((isFailed || isCanceled) && !isRecording) {
+    actions = `${expired && item.pageUrl ? `<button type="button" class="btn secondary" data-action="open-download-page" data-id="${id}">${icon("out", { size: 15 })}<span>Mở trang gốc</span></button>` : ""}
+      <button type="button" class="btn secondary" data-action="retry-download" data-id="${id}">Thử lại</button>`;
   }
 
+  // ⋯: the rest (queue order, source page, log, the action that loses work last and in red).
+  const menuOpen = d.menu === item.id && !reviewRow && status !== "recording";
+  const inQueue = isQueued || isPaused || isRetrying || status === "blocked";
+  const entries = [];
+  if (inQueue) entries.push(["move-download-top", "arrowUp", "Đưa lên đầu hàng đợi"], ["move-download-bottom", "arrowDown", "Xuống cuối hàng đợi"]);
+  if (item.pageUrl && !(expired && actions.includes("open-download-page"))) entries.push(["open-download-page", "out", "Mở trang gốc"]);
+  if (hasLogs || logOpen) entries.push(["toggle-download-log", "list", logOpen ? "Ẩn log" : "Xem log"]);
+  const moving = Boolean(item.blocked && item.blocked.moving);
+  if (!(vaultRow && vaultRow.pending) && !moving) {
+    if ((isFailed || isCanceled) && downloadHasParts(item)) entries.push(null, ["ask-remove-download", "trash", "Xoá khỏi danh sách", true]);
+    else if (isDone || isFailed || isCanceled) entries.push(null, ["remove-download", "trash", "Xoá khỏi danh sách", true]);
+    else if (isQueued && !percent) entries.push(null, ["remove-download", "trash", "Bỏ khỏi hàng đợi", true]);
+    else entries.push(null, ["ask-cancel-download", "trash", "Huỷ và xoá phần đã tải", true]);
+  }
+  const showMenu = status !== "recording" && !reviewRow && entries.some(Boolean);
+  const label = `Thêm thao tác cho ${item.name}`;
+  const menu = showMenu ? `
+    <div class="vault-menu-wrap dl-menu-wrap">
+      <button type="button" class="icon-btn dl-more" data-action="download-menu" data-id="${id}" aria-haspopup="menu" aria-expanded="${menuOpen}" aria-label="${escapeAttr(label)}" title="Thêm thao tác">${icon("more", { size: 16 })}</button>
+      ${menuOpen ? `<div class="vault-menu dl-menu" role="menu" aria-label="${escapeAttr(label)}" data-steady="dlmenu:${id}">${entries.map((e, i) => (e
+        ? `<button type="button" class="vault-menu-item ${e[3] ? "is-danger" : ""}" role="menuitem" tabindex="-1" data-action="${e[0]}" data-id="${id}">${icon(e[1], { size: 16 })}<span>${escapeHtml(e[2])}</span></button>`
+        : i ? `<div class="vault-menu-sep" role="separator"></div>` : "")).join("")}</div>` : ""}
+    </div>` : "";
+
+  const confirm = d.confirm && d.confirm.id === item.id && downloadConfirmFits(item, d.confirm.kind) ? renderDownloadRowConfirm(item, d.confirm.kind) : "";
+  const selectable = !isRecording && !moving;
+  const selected = d.selected.includes(item.id);
+  const chip = item.startNow && isActive ? `<span class="dl-chip">Tải ngay</span>` : isPaused && item.paused && item.paused.resumable === false ? `<span class="dl-chip is-muted" title="Link này không tải tiếp được">Tải lại từ đầu</span>` : "";
   const logs = Array.isArray(item.logs) ? item.logs : [];
   return `
-    <div class="dl-row ${logOpen ? "has-log" : ""}" data-download-row="${escapeAttr(item.id)}">
+    <div class="dl-row ${logOpen ? "has-log" : ""} ${selected ? "is-selected" : ""}" data-download-row="${id}">
       <div class="dl-row-main">
-        <span class="thumb dl-thumb ${isDone ? "is-done" : ""}">${isDone ? playGlyph(20) : `<span class="type-badge">${escapeHtml(typeLabel(item.type))}</span>`}</span>
+        ${selectable ? `<input type="checkbox" class="dl-check" data-action="select-download" data-id="${id}" aria-label="Chọn ${escapeAttr(item.name)}" ${selected ? "checked" : ""}>` : `<span class="dl-check-gap" aria-hidden="true"></span>`}
+        ${downloadThumb(item)}
         <div class="dl-info">
-          <div class="dl-top"><strong title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</strong><span class="row-status ${statusClass}">${escapeHtml(statusText)}</span></div>
+          <div class="dl-top"><strong title="${escapeAttr(item.name)}">${escapeHtml(item.name)}</strong><span class="dl-top-right">${chip}<span class="row-status ${statusClass}">${escapeHtml(statusText)}</span></span></div>
           ${bar}
           ${meta}
           ${typeof renderAudioDownloadLine === "function" ? renderAudioDownloadLine(item) : ""}
         </div>
-        <div class="dl-actions">${actions}</div>
+        <div class="dl-actions">${actions}${menu}</div>
       </div>
+      ${confirm}
       ${logOpen ? `<pre class="dl-log" tabindex="0" aria-label="Log tải của ${escapeAttr(item.name)}">${escapeHtml([typeof vaultDownloadDriveLine === "function" ? vaultDownloadDriveLine(item) : "", item.error ? `Lỗi: ${item.error}` : "", ...logs].filter(Boolean).join("\n") || "Chưa có log.")}</pre>` : ""}
     </div>
   `;
+}
+
+/** Asked in the row before work is lost: Huỷ (parts deleted) or Tạm dừng on a link that cannot continue. */
+function renderDownloadRowConfirm(item, kind) {
+  const id = escapeAttr(item.id);
+  if (kind === "pause") {
+    return `
+      <div class="dl-confirm is-warn" role="alert">
+        ${icon("warn", { size: 16 })}
+        <span class="dl-confirm-text">Link này không tải tiếp được: bấm Tiếp tục sẽ tải lại từ đầu. Vẫn tạm dừng?</span>
+        <button type="button" class="btn ghost small" data-action="download-confirm-no">Thôi</button>
+        <button type="button" class="btn primary small" data-action="pause-download" data-id="${id}" data-force="1">Vẫn tạm dừng</button>
+      </div>`;
+  }
+  const done = Number(item.bytesDone) || 0;
+  if (kind === "remove") {
+    return `
+    <div class="dl-confirm is-danger" role="alert">
+      ${icon("warn", { size: 16 })}
+      <span class="dl-confirm-text">Xoá “${escapeHtml(item.name)}” khỏi danh sách? ${done ? `${escapeHtml(formatBytes(done))} đã tải sẽ bị xoá.` : "Phần đã tải sẽ bị xoá."}</span>
+      <button type="button" class="btn ghost small" data-action="download-confirm-no">Giữ lại</button>
+      <button type="button" class="btn danger small" data-action="remove-download" data-id="${id}">Xoá</button>
+    </div>`;
+  }
+  return `
+    <div class="dl-confirm is-danger" role="alert">
+      ${icon("warn", { size: 16 })}
+      <span class="dl-confirm-text">Huỷ “${escapeHtml(item.name)}”? ${done ? `${escapeHtml(formatBytes(done))} đã tải sẽ bị xoá.` : "Phần đã tải sẽ bị xoá."}</span>
+      <button type="button" class="btn ghost small" data-action="download-confirm-no">Giữ lại</button>
+      <button type="button" class="btn danger small" data-action="cancel-download" data-id="${id}">Huỷ và xoá</button>
+    </div>`;
+}
+
+/** The rows on screen: the filter's, minus the Kho's while the Kho is locked. */
+function shownDownloadItems(items = filteredDownloadItems()) {
+  const hide = typeof vaultHidesDownloads === "function" && vaultHidesDownloads();
+  return hide ? items.filter((item) => !isPrivateDownload(item)) : items;
+}
+
+/** The ticked rows that are on screen: what the bar counts and what its buttons act on. */
+function shownDownloadSelection(shown = shownDownloadItems()) {
+  const ids = new Set(shown.map((item) => item.id));
+  return state.download.selected.filter((id) => ids.has(id));
+}
+
+/** Parts on disk that removing the row deletes. */
+function downloadHasParts(item) {
+  return item.status !== "done" && item.kind !== "recording" && (Number(item.progress) > 0 || Number(item.bytesDone) > 0 || activeStatuses.has(item.status));
+}
+
+/** The row's own ask still fits its status (a row that finished meanwhile drops "Huỷ …?"). */
+function downloadConfirmFits(item, kind) {
+  if (!item || (item.blocked && item.blocked.moving)) return false;
+  if (kind === "pause") return downloadPausableRow(item) && activeStatuses.has(item.status);
+  if (kind === "remove") return (item.status === "failed" || item.status === "canceled") && downloadHasParts(item);
+  return item.status !== "done" && item.status !== "failed" && item.status !== "canceled" && !(item.kind === "recording");
+}
+
+function renderDownloadSelectionBar(selected) {
+  const rows = state.download.items.filter((item) => selected.includes(item.id));
+  const can = {
+    pause: rows.some(downloadPausableRow),
+    resume: rows.some((item) => item.status === "paused"),
+    retry: rows.some((item) => item.status === "failed" || item.status === "canceled")
+  };
+  const losing = rows.filter(downloadHasParts).length;
+  const asking = state.download.confirm && state.download.confirm.kind === "selRemove";
+  return `
+    <div class="vault-selbar dl-selbar" role="toolbar" aria-label="Thao tác với ${selected.length} video đã chọn" data-steady="dl-selbar">
+      ${asking ? `
+        <span class="dl-selbar-ask">Xoá ${selected.length} video khỏi danh sách?${losing ? ` Phần đã tải của ${losing} video sẽ bị xoá.` : ""}</span>
+        <button type="button" class="btn ghost small" data-action="download-confirm-no">Giữ lại</button>
+        <button type="button" class="btn danger small" data-action="bulk-download" data-value="remove" data-force="1">Xoá</button>
+      ` : `
+        <strong class="dl-selbar-count">${selected.length} video đã chọn</strong>
+        <button type="button" class="btn secondary small" data-action="bulk-download" data-value="pause" ${can.pause ? "" : "disabled"}>${icon("pause", { size: 14 })}<span>Tạm dừng</span></button>
+        <button type="button" class="btn secondary small" data-action="bulk-download" data-value="resume" ${can.resume ? "" : "disabled"}>${icon("play", { size: 13 })}<span>Tiếp tục</span></button>
+        <button type="button" class="btn secondary small" data-action="bulk-download" data-value="retry" ${can.retry ? "" : "disabled"}>${icon("retry", { size: 14 })}<span>Thử lại</span></button>
+        <button type="button" class="btn secondary small is-danger-text" data-action="bulk-download" data-value="remove">${icon("trash", { size: 14 })}<span>Xoá khỏi danh sách</span></button>
+        <button type="button" class="icon-btn" data-action="clear-download-selection" aria-label="Bỏ chọn" title="Bỏ chọn (Esc)">${icon("x", { size: 16 })}</button>
+      `}
+    </div>`;
 }
 
 function missingLengthText(missing) {
@@ -1115,12 +1411,12 @@ function renderCaptureDialog() {
           </div>
         </div>
         ${failure ? `<div class="note is-danger" role="alert"><strong>${escapeHtml(failure.code)}.</strong> ${escapeHtml(failure.message)} Bạn vẫn có thể bấm Tải để ViSUBLY thử lại.</div>` : ""}
-        <div data-capture-dup>${renderCaptureDup(capture)}</div>
+        <div data-capture-dup>${renderCaptureResume()}${captureContinuesOld() ? "" : renderCaptureDup(capture)}</div>
         <div class="field">
           <label for="capName">Tên file</label>
           <input id="capName" class="input" type="text" data-bind="capture.name" value="${escapeAttr(c.name)}" autocomplete="off" spellcheck="false" ${c.busy ? "readonly" : ""}>
         </div>
-        ${variants.length ? `
+        ${captureContinuesOld() ? renderCaptureKeepsOld() : variants.length ? `
           <fieldset class="quality-field">
             <legend>Chất lượng</legend>
             <div class="quality-grid" style="--quality-cols:${Math.min(4, variants.length)}">
@@ -1128,13 +1424,14 @@ function renderCaptureDialog() {
             </div>
           </fieldset>
         ` : ""}
-        ${typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy, c.cover, c.vaultGroup, c.vaultNewName) : ""}
-        ${typeof renderAudioCaptureRow === "function" ? renderAudioCaptureRow(capture, toVault) : ""}
-        ${toVault ? "" : `
+        ${captureContinuesOld() ? "" : typeof renderVaultCaptureSwitch === "function" ? renderVaultCaptureSwitch(c.toVault, c.busy, c.cover, c.vaultGroup, c.vaultNewName) : ""}
+        ${captureContinuesOld() ? "" : typeof renderAudioCaptureRow === "function" ? renderAudioCaptureRow(capture, toVault) : ""}
+        ${toVault || captureContinuesOld() ? "" : `
         <div class="save-row">
           <span class="save-dir">Lưu vào <strong title="${escapeAttr(dir)}">${escapeHtml(dir || "thư mục mặc định")}</strong></span>
           <button type="button" class="btn outline small" data-action="change-download-dir" ${c.busy ? "disabled" : ""}>Đổi thư mục</button>
         </div>`}
+        ${captureContinuesOld() ? "" : renderCaptureDiskWarn(capture, toVault)}
         ${c.error ? `<div class="inline-error" role="alert">${escapeHtml(c.error)}</div>` : ""}
         <div class="dialog-actions">
           <button type="button" class="btn ghost" data-action="capture-skip" ${c.busy ? "disabled" : ""}>Bỏ qua</button>
@@ -1162,8 +1459,65 @@ function captureSelectedHeight(capture) {
 }
 
 /** The strongest match and how the picked quality compares: { m, rel: higher | lower | same | unknown, newH, replace }. */
+/** B6: a paused / failed row of this video with parts kept ("Tải tiếp dòng cũ bằng link mới"). */
+function captureResumable() {
+  return (state.capture.dups || []).find((m) => m.kind === "download" && m.state === "resumable") || null;
+}
+
+function captureContinuesOld() {
+  return Boolean(captureResumable()) && state.capture.continueMode !== "new";
+}
+
+/** Continue mode: the old row's quality and place stay (another quality is another file: its parts would be lost). */
+function renderCaptureKeepsOld() {
+  const m = captureResumable();
+  const height = Number(m && m.height) || 0;
+  const where = m && m.toVault ? `Kho riêng${m.group ? ` › ${m.group}` : ""}` : "thư mục tải như dòng cũ";
+  return `<p class="capture-keeps">Giữ ${height ? `chất lượng ${height}p và ` : ""}nơi lưu của dòng cũ: ${escapeHtml(where)}.</p>`;
+}
+
+function renderCaptureResume() {
+  const m = captureResumable();
+  if (!m) return "";
+  const old = state.capture.continueMode !== "new";
+  const done = Number(m.doneBytes) || 0;
+  const where = m.status === "paused" ? "đang dừng" : m.status === "retrying" ? "đang chờ thử lại" : "bị lỗi";
+  return `
+    <div class="capture-dup capture-resume" role="group" aria-labelledby="capResumeHead">
+      <span class="capture-dup-icon" aria-hidden="true">${icon("download", { size: 16 })}</span>
+      <div class="capture-dup-text">
+        <strong id="capResumeHead">Video này ${where} ở ${Number(m.progress) || 0} % trong Tải xuống</strong>
+        <span class="capture-dup-detail">${escapeHtml(`“${m.name}”${done ? ` · đã tải ${formatBytes(done)}` : ""}`)}</span>
+        <label class="capture-resume-opt">
+          <input type="radio" name="capResume" data-action="capture-resume-mode" data-value="old" ${old ? "checked" : ""} ${state.capture.busy ? "disabled" : ""}>
+          <span><strong>Tải tiếp dòng cũ bằng link mới</strong><span>Dùng lại phần đã tải. Nếu máy chủ gửi file khác thì tải lại từ đầu.</span></span>
+        </label>
+        <label class="capture-resume-opt">
+          <input type="radio" name="capResume" data-action="capture-resume-mode" data-value="new" ${old ? "" : "checked"} ${state.capture.busy ? "disabled" : ""}>
+          <span><strong>Tải mới, bỏ dòng cũ</strong><span>Dòng cũ vẫn ở Tải xuống, bạn xoá sau.</span></span>
+        </label>
+      </div>
+    </div>`;
+}
+
+/** "Ổ E: sắp hết chỗ" in the dialog: the queue plus this video would leave under 5 GB on the download drive. */
+function renderCaptureDiskWarn(capture, toVault) {
+  const disk = state.download.disk;
+  if (toVault || !disk || !disk.free) return "";
+  const variant = sortedVariants(capture.variants).find((v) => variantKey(v) === state.capture.quality) || null;
+  const duration = captureDuration(capture);
+  const self = variant && Number(variant.bandwidth) && duration ? (Number(variant.bandwidth) * duration) / 8 : 0;
+  const need = (Number(disk.need) || 0) + self;
+  if (disk.free - need >= dlLowSpace) return "";
+  return `
+    <div class="note is-warn capture-disk" role="status">
+      <span><strong>Ổ ${escapeHtml(disk.letter || "")} sắp hết chỗ.</strong> Còn ${escapeHtml(formatBytes(disk.free) || "0 B")} trống${need ? `, hàng đợi cần thêm ~${escapeHtml(formatBytes(need))}` : ""}. Video sẽ tự dừng khi ổ còn dưới 5 GB.</span>
+      <button type="button" class="btn outline small" data-action="change-download-dir" ${state.capture.busy ? "disabled" : ""}>Đổi thư mục lưu</button>
+    </div>`;
+}
+
 function captureDupInfo(capture) {
-  const m = (state.capture.dups || [])[0];
+  const m = (state.capture.dups || []).filter((entry) => entry.state !== "resumable")[0];
   if (!m) return null;
   const newH = captureSelectedHeight(capture);
   const oldH = Number(m.height) || 0;
@@ -1173,6 +1527,7 @@ function captureDupInfo(capture) {
 }
 
 function captureNowLabel(capture) {
+  if (captureContinuesOld()) return "Tải tiếp";
   const info = captureDupInfo(capture);
   if (!info) return "Tải ngay";
   return info.replace ? "Tải và thay bản cũ" : "Vẫn tải";
@@ -1209,7 +1564,8 @@ function renderCaptureDup(capture) {
     if (!Number.isNaN(date.getTime())) when = date.toDateString() === new Date().toDateString() ? "hôm nay" : date.toLocaleDateString("vi-VN");
   }
   const detail = [`“${m.name}”`, oldH ? `${oldH}p` : "", captureDupWhere(m), when].filter(Boolean).join(" · ");
-  const more = state.capture.dups.length > 1 ? `<span class="capture-dup-more">và ${state.capture.dups.length - 1} bản khác giống vậy</span>` : "";
+  const others = state.capture.dups.filter((entry) => entry.state !== "resumable").length;
+  const more = others > 1 ? `<span class="capture-dup-more">và ${others - 1} bản khác giống vậy</span>` : "";
   let extra = "";
   if (rel === "lower") {
     const better = sortedVariants(capture.variants).some((v) => (Number(v.height) || captureHeightOf(v.resolution)) >= oldH);
@@ -1248,7 +1604,8 @@ async function checkCaptureDuplicates() {
   // Patch the banner and the button only: the name field may have focus.
   const slot = root.querySelector("[data-capture-dup]");
   const label = root.querySelector("[data-capture-now-label]");
-  if (slot && label) {
+  // A row that can continue (B6) changes more of the dialog (button, disk note): render it whole then.
+  if (slot && label && !captureResumable()) {
     slot.innerHTML = renderCaptureDup(capture);
     label.textContent = captureNowLabel(capture);
   } else {
@@ -2667,6 +3024,11 @@ document.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("click", async (event) => {
+  // A click outside the open ⋯ menu of a download row closes it (an action clicked elsewhere renders anyway).
+  if (state.download.menu && !event.target.closest(".dl-menu-wrap")) {
+    state.download.menu = "";
+    if (!event.target.closest("[data-action], [data-screen]")) render();
+  }
   const nav = event.target.closest("[data-screen]");
   if (nav) {
     if (nav.dataset.screen === "settings" && nav.dataset.settingsGroup) return openSettingsGroup(nav.dataset.settingsGroup);
@@ -2747,6 +3109,9 @@ document.addEventListener("click", async (event) => {
   // Downloads
   if (action === "filter-downloads") {
     state.download.filter = actionEl.dataset.value || "all";
+    // ticks on rows the new filter hides are dropped: the bar only acts on what is on screen
+    state.download.selected = shownDownloadSelection();
+    if (state.download.confirm && state.download.confirm.kind === "selRemove") state.download.confirm = null;
     return render();
   }
   if (action === "start-queue") {
@@ -2771,9 +3136,102 @@ document.addEventListener("click", async (event) => {
     return render();
   }
   if (action === "cancel-download") {
+    state.download.confirm = null;
+    state.download.menu = "";
     const result = await desktop.download.cancelItem(id);
     applyDownloadResult(result);
     return render();
+  }
+  // ---- Tải xuống 20/12: pause / resume / Tải ngay / ⋯ / selection ----
+  if (action === "download-menu") {
+    state.download.menu = state.download.menu === id ? "" : id;
+    state.download.confirm = null;
+    render();
+    if (state.download.menu) document.querySelector(".dl-menu .vault-menu-item")?.focus({ preventScroll: true });
+    return undefined;
+  }
+  if (action === "download-confirm-no") {
+    const back = state.download.confirm && state.download.confirm.id;
+    state.download.confirm = null;
+    render();
+    if (back) root.querySelector(`[data-download-row="${CSS.escape(back)}"] .dl-more`)?.focus({ preventScroll: true });
+    return undefined;
+  }
+  if (action === "ask-cancel-download") {
+    state.download.menu = "";
+    const item = state.download.items.find((entry) => entry.id === id);
+    if (item && (Number(item.progress) > 0 || activeStatuses.has(item.status))) {
+      state.download.confirm = { id, kind: "cancel" };
+      render();
+      root.querySelector(`[data-download-row="${CSS.escape(id)}"] .dl-confirm .btn.ghost`)?.focus({ preventScroll: true });
+      return undefined;
+    }
+    return runDownloadAction(() => desktop.download.cancelItem(id));
+  }
+  if (action === "pause-download") {
+    const item = state.download.items.find((entry) => entry.id === id);
+    if (item && item.resumable === false && activeStatuses.has(item.status) && !actionEl.dataset.force) {
+      state.download.confirm = { id, kind: "pause" };
+      return render();
+    }
+    state.download.confirm = null;
+    actionEl.disabled = true;
+    return runDownloadAction(() => desktop.download.pauseItem(id));
+  }
+  if (action === "resume-download") {
+    actionEl.disabled = true;
+    return runDownloadAction(() => desktop.download.resumeItem(id));
+  }
+  if (action === "start-download-now") {
+    actionEl.disabled = true;
+    return runDownloadAction(() => desktop.download.startNow(id));
+  }
+  if (action === "move-download-top" || action === "move-download-bottom") {
+    state.download.menu = "";
+    return runDownloadAction(() => desktop.download.moveItem(id, action === "move-download-top" ? "top" : "bottom"));
+  }
+  if (action === "open-download-page") {
+    state.download.menu = "";
+    const item = state.download.items.find((entry) => entry.id === id);
+    if (item && /^https?:\/\//i.test(item.pageUrl || "")) window.open(item.pageUrl, "_blank", "noopener");
+    return render();
+  }
+  if (action === "pause-all-downloads") {
+    const lost = state.download.items.some((item) => downloadPausableRow(item) && item.resumable === false && activeStatuses.has(item.status));
+    if (lost && !actionEl.dataset.force) {
+      state.download.confirm = { kind: "pauseAll" };
+      return render();
+    }
+    state.download.confirm = null;
+    return runDownloadAction(() => desktop.download.bulk("pause", null));
+  }
+  if (action === "resume-all-downloads") return runDownloadAction(() => desktop.download.bulk("resume", null));
+  if (action === "retry-all-downloads") return runDownloadAction(() => desktop.download.bulk("retry", null));
+  if (action === "dismiss-download-restart") {
+    state.download.restart = null;
+    desktop.download.dismissRestart?.().catch(() => {});
+    return render();
+  }
+  if (action === "select-download") {
+    toggleDownloadSelection(id, Boolean(event.shiftKey));
+    return render();
+  }
+  if (action === "clear-download-selection") {
+    state.download.selected = [];
+    state.download.confirm = null;
+    return render();
+  }
+  if (action === "bulk-download") {
+    const op = actionEl.dataset.value;
+    const ids = shownDownloadSelection();
+    if (!ids.length) return undefined;
+    if (op === "remove" && !actionEl.dataset.force) {
+      state.download.confirm = { kind: "selRemove" };
+      return render();
+    }
+    state.download.confirm = null;
+    if (op === "remove") state.download.selected = [];
+    return runDownloadAction(() => desktop.download.bulk(op, ids));
   }
   if (action === "missing-keep" || action === "missing-delete") {
     actionEl.disabled = true;
@@ -2795,12 +3253,22 @@ document.addEventListener("click", async (event) => {
     if (result && result.ok === false) showToast(result.error || "Không tải tiếp được.");
     return render();
   }
+  if (action === "ask-remove-download") {
+    state.download.menu = "";
+    state.download.confirm = { id, kind: "remove" };
+    render();
+    root.querySelector(`[data-download-row="${CSS.escape(id)}"] .dl-confirm .btn.ghost`)?.focus({ preventScroll: true });
+    return undefined;
+  }
   if (action === "remove-download") {
+    state.download.menu = "";
+    state.download.confirm = null;
     const result = await desktop.download.removeItem(id);
     applyDownloadResult(result);
     return render();
   }
   if (action === "toggle-download-log") {
+    state.download.menu = "";
     state.download.expandedLogId = state.download.expandedLogId === id ? "" : id;
     return render();
   }
@@ -2818,6 +3286,11 @@ document.addEventListener("click", async (event) => {
   if (action === "set-connections") return updateSettings({ segmentWorkers: Number(actionEl.dataset.value) });
   if (action === "set-short-videos") return updateSettings({ ignoreShortVideosSec: Number(actionEl.dataset.value) });
   if (action === "toggle-notify") return updateSettings({ notifyOnComplete: !(state.settings?.notifyOnComplete !== false) });
+  if (action === "capture-resume-mode") {
+    state.capture.continueMode = actionEl.dataset.value === "new" ? "new" : "old";
+    render();
+    return undefined;
+  }
   if (action === "toggle-capture-replace") {
     const info = captureDupInfo(state.capture.queue[0] || {});
     state.capture.replaceOn = !(info && info.replace);
@@ -3048,8 +3521,62 @@ document.addEventListener("keydown", (event) => {
     }
     return;
   }
+  if (state.screen === "download" && handleDownloadKeys(event)) return;
   handlePlayerShortcut(event);
 });
+
+/** Tải xuống: Esc closes the ⋯ menu, then an inline ask, then the selection; arrows move in the menu. */
+function handleDownloadKeys(event) {
+  const d = state.download;
+  if (d.menu && document.querySelector(".dl-menu")) {
+    const entries = [...document.querySelectorAll(".dl-menu .vault-menu-item")];
+    const key = d.menu;
+    if (event.key === "Escape" || event.key === "Tab") {
+      if (event.key === "Escape") event.preventDefault();
+      d.menu = "";
+      render();
+      root.querySelector(`[data-download-row="${CSS.escape(key)}"] .dl-more`)?.focus({ preventScroll: true });
+      return true;
+    }
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && entries.length) {
+      event.preventDefault();
+      const at = entries.indexOf(document.activeElement);
+      entries[event.key === "ArrowDown" ? (at + 1) % entries.length : (at - 1 + entries.length) % entries.length].focus();
+      return true;
+    }
+    return false;
+  }
+  if (event.key !== "Escape" || event.target?.matches?.("input[type=text], textarea, select")) return false;
+  if (d.confirm) {
+    event.preventDefault();
+    d.confirm = null;
+    render();
+    return true;
+  }
+  if (d.selected.length) {
+    event.preventDefault();
+    d.selected = [];
+    render();
+    return true;
+  }
+  return false;
+}
+
+/** A tick box: one row, or with Shift every row between the last one ticked and this one. */
+function toggleDownloadSelection(id, range) {
+  const d = state.download;
+  const visible = shownDownloadItems().filter((item) => item.kind !== "recording" && !(item.blocked && item.blocked.moving)).map((item) => item.id);
+  if (d.confirm && d.confirm.kind === "selRemove") d.confirm = null;
+  if (range && d.lastSelected && d.lastSelected !== id && visible.includes(d.lastSelected) && visible.includes(id)) {
+    const [from, to] = [visible.indexOf(d.lastSelected), visible.indexOf(id)].sort((a, b) => a - b);
+    d.selected = [...new Set([...d.selected, ...visible.slice(from, to + 1)])];
+  } else if (d.selected.includes(id)) {
+    d.selected = d.selected.filter((entry) => entry !== id);
+  } else {
+    d.selected = [...d.selected, id];
+  }
+  d.lastSelected = id;
+}
 
 // Keep keyboard focus inside an open dialog (the rest of the app is inert).
 document.addEventListener("focusin", (event) => {
@@ -3378,6 +3905,8 @@ function initDownloadBridge() {
     syncDownloadState(snapshot);
     scheduleDownloadRender();
   });
+  // The grouped "Đã tải xong 5 video" notice was clicked.
+  desktop.download?.onFocus?.(() => setScreen("download"));
   desktop.download?.onEvent?.((event) => {
     if (event && event.event === "replaced") {
       showToast(event.status === "done" ? "Đã thay bản cũ bằng bản nét hơn" : `Chưa xoá được bản cũ: ${event.message || "lỗi không rõ"}`);
@@ -3558,6 +4087,36 @@ function morphRange(parent, after, before, wanted) {
   }
 }
 
+// Rows waiting to try again count down ("thử lại sau 0:45"): one tick a second while one is on screen.
+let downloadRetryTicker = null;
+function syncRetryTicker() {
+  const waiting = state.download.items.some((item) => item.status === "retrying" && item.retry && Number(item.retry.at) > Date.now() - 2000);
+  if (waiting && !downloadRetryTicker) {
+    downloadRetryTicker = window.setInterval(() => {
+      if (state.screen === "download") onDownloadsChanged();
+      syncRetryTicker();
+    }, 1000);
+  } else if (!waiting && downloadRetryTicker) {
+    window.clearInterval(downloadRetryTicker);
+    downloadRetryTicker = null;
+  }
+}
+
+/** A row action through main; failures show their message. */
+async function runDownloadAction(call) {
+  let result;
+  try {
+    result = await call();
+  } catch (error) {
+    result = { ok: false, error: error?.message || "" };
+  }
+  applyDownloadResult(result);
+  state.download.actionError = ""; // the toast says it, in main's own words
+  if (result && result.ok === false) showToast(result.error || "Không làm được.");
+  else if (result && Array.isArray(result.errors) && result.errors.length) showToast(result.errors.join(" "));
+  return render();
+}
+
 function applyDownloadResult(result = {}) {
   if (result?.state) syncDownloadState(result.state);
   state.download.actionError = result?.ok === false ? describeFailure(result.error).message : "";
@@ -3569,19 +4128,34 @@ function syncDownloadState(snapshot = {}) {
   state.download.items = snapshot.items;
   if (Number(snapshot.parallelItems)) state.download.parallelItems = Number(snapshot.parallelItems);
   if (snapshot.downloadDir) state.download.downloadDir = snapshot.downloadDir;
+  if (Number(snapshot.maxRunNow)) state.download.maxRunNow = Number(snapshot.maxRunNow);
+  state.download.restart = snapshot.restart || null;
+  state.download.disk = snapshot.disk || null;
   const expanded = state.download.expandedLogId;
   if (expanded && !snapshot.items.some((item) => item.id === expanded)) state.download.expandedLogId = "";
+  const ids = new Set(snapshot.items.map((item) => item.id));
+  const d = state.download;
+  if (d.selected.some((id) => !ids.has(id))) d.selected = d.selected.filter((id) => ids.has(id));
+  if (d.menu && !ids.has(d.menu)) d.menu = "";
+  if (d.confirm && d.confirm.id && !downloadConfirmFits(snapshot.items.find((item) => item.id === d.confirm.id), d.confirm.kind)) d.confirm = null;
+  syncRetryTicker();
   if (snapshot.items.filter((item) => item.status === "done").length !== doneBefore) refreshDiskSpace();
 }
 
 function downloadCounts() {
   const items = state.download.items;
   const today = new Date().toDateString();
-  const counts = { all: items.length, active: 0, queued: 0, blocked: 0, done: 0, failed: 0, doneToday: 0 };
+  const counts = { all: items.length, active: 0, queued: 0, waiting: 0, paused: 0, retrying: 0, blocked: 0, done: 0, failed: 0, doneToday: 0 };
   for (const item of items) {
     if (activeStatuses.has(item.status)) counts.active += 1;
-    else if (item.status === "queued") counts.queued += 1;
-    else if (item.status === "blocked") {
+    else if (item.status === "queued") {
+      counts.queued += 1;
+      counts.waiting += 1;
+    } else if (item.status === "paused" || item.status === "retrying") {
+      // Hàng đợi holds the rows waiting for any reason: paused, waiting to try again, a full drive
+      counts.queued += 1;
+      counts[item.status] += 1;
+    } else if (item.status === "blocked") {
       // stopped for a full / missing Kho drive: waits in Hàng đợi
       counts.queued += 1;
       counts.blocked += 1;
@@ -3596,16 +4170,17 @@ function downloadCounts() {
 
 function downloadSortRank(item) {
   if (activeStatuses.has(item.status)) return 0;
-  if (item.status === "queued") return 1;
-  if (item.status === "done") return 2;
-  return 3;
+  if (item.status === "retrying") return 1;
+  if (item.status === "queued" || item.status === "paused" || item.status === "blocked") return 2;
+  if (item.status === "done") return 3;
+  return 4;
 }
 
 function filteredDownloadItems() {
   const filter = state.download.filter;
   const matches = (item) => {
     if (filter === "active") return activeStatuses.has(item.status);
-    if (filter === "queued") return item.status === "queued" || item.status === "blocked";
+    if (filter === "queued") return ["queued", "paused", "retrying", "blocked"].includes(item.status);
     if (filter === "done") return item.status === "done";
     if (filter === "failed") return item.status === "failed" || item.status === "canceled";
     return true;
@@ -3731,6 +4306,7 @@ function primeCaptureForm() {
   state.capture.busy = false;
   state.capture.dups = [];
   state.capture.replaceOn = null;
+  state.capture.continueMode = "old";
   if (capture) checkCaptureDuplicates();
 }
 
@@ -3751,8 +4327,9 @@ function advanceCaptureQueue() {
 async function confirmCurrentCapture(start) {
   const capture = state.capture.queue[0];
   if (!capture || state.capture.busy) return;
-  const toVault = captureGoesToVault();
-  const vaultGroup = toVault && typeof captureVaultGroup === "function" ? captureVaultGroup() : "";
+  const keepOld = captureContinuesOld() ? captureResumable() : null;
+  const toVault = keepOld ? Boolean(keepOld.toVault) : captureGoesToVault();
+  const vaultGroup = keepOld ? "" : toVault && typeof captureVaultGroup === "function" ? captureVaultGroup() : "";
   if (vaultGroup === null) {
     state.capture.error = "Nhập tên thư mục mới trong Kho riêng.";
     render();
@@ -3772,7 +4349,8 @@ async function confirmCurrentCapture(start) {
       cover: Boolean(state.capture.cover),
       ...(toVault && typeof captureVaultDrivePick === "function" && captureVaultDrivePick() ? { vaultDrive: captureVaultDrivePick() } : {}),
       ...(typeof audioCapturePayload === "function" && !toVault && audioCapturePayload(capture) !== null ? { addAudio: audioCapturePayload(capture) } : {}),
-      replace: (() => { const info = captureDupInfo(capture); return info && info.replace ? { kind: info.m.kind, id: info.m.id } : null; })(),
+      replace: (() => { const info = !captureContinuesOld() && captureDupInfo(capture); return info && info.replace ? { kind: info.m.kind, id: info.m.id } : null; })(),
+      ...(captureContinuesOld() ? { continueId: captureResumable().id } : {}),
       start
     });
   } catch (error) {
@@ -3783,7 +4361,7 @@ async function confirmCurrentCapture(start) {
     if (result.state) syncDownloadState(result.state);
     const intoVault = Boolean(result.item && result.item.toVault);
     if (intoVault) state.capture.lastVaultGroup = vaultGroup || "";
-    showToast(intoVault ? (start ? "Đang tải · xong sẽ chuyển vào Kho riêng" : "Đã thêm · tải xong sẽ chuyển vào Kho riêng") : start ? "Đã thêm và bắt đầu tải" : "Đã thêm vào hàng đợi");
+    showToast(result.continued ? (start ? "Đang tải tiếp dòng cũ bằng link mới" : "Dòng cũ đã nhận link mới, chờ trong hàng đợi") : intoVault ? (start ? "Đang tải · xong sẽ chuyển vào Kho riêng" : "Đã thêm · tải xong sẽ chuyển vào Kho riêng") : start ? "Đã thêm và bắt đầu tải" : "Đã thêm vào hàng đợi");
     advanceCaptureQueue();
     return;
   }
@@ -4259,7 +4837,7 @@ function describeFailure(raw) {
   if (/blob url|unsupported|not supported|no variants or media segments|could not find url|no url or curl|invalid url|unknown url type|not a valid/i.test(text)) {
     return { code: "Không hỗ trợ", message: "ViSUBLY chưa đọc được link này. Hãy dùng link .m3u8 hoặc .mp4, hoặc bấm Tải bằng ViSUBLY trên Chrome." };
   }
-  if (/timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|getaddrinfo|network|connection (reset|refused|aborted)|URLError|RemoteDisconnected|SSL|Could not resolve host|Failed to connect/i.test(text)) {
+  if (/timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|getaddrinfo|network|connection (reset|refused|aborted)|URLError|RemoteDisconnected|SSL|Could not resolve host|Failed to connect|Connection to tcp:\/\/\S+ failed|Failed to resolve hostname|Error in the pull function/i.test(text)) {
     return { code: "Lỗi mạng", message: "Mất kết nối hoặc máy chủ phản hồi quá chậm. Kiểm tra mạng rồi bấm Thử lại." };
   }
   if (status >= 500 && status < 600) {
@@ -4288,8 +4866,12 @@ function describeItemFailure(item) {
   if (item.type === "mega" && item.error && !/^Runner (exited|failed)/.test(item.error)) return { code: "Lỗi MEGA", message: item.error };
   const fromError = describeFailure(item.error);
   if (fromError.code !== "Lỗi") return fromError;
-  const logs = Array.isArray(item.logs) ? item.logs.slice(-40).join("\n") : "";
-  return describeFailure(`${item.error || ""}\n${logs}`);
+  const logs = Array.isArray(item.logs) ? item.logs : [];
+  let from = 0;
+  for (let i = logs.length - 1; i >= 0; i -= 1) {
+    if (/\] Started runner process \d+\.$/.test(logs[i])) { from = i; break; }
+  }
+  return describeFailure(`${item.error || ""}\n${logs.slice(Math.max(from, logs.length - 40)).join("\n")}`);
 }
 
 // ---------- Formatting ----------

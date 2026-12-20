@@ -559,7 +559,7 @@ def run_local_segment_fallback_events(
                 fastdl.download_all(
                     jobs, header_lines, workers, work_dir=temp_dir,
                     fetch_one=strict_fetch(header_lines),
-                    on_progress=segment_progress(emitter, item, started),
+                    on_progress=segment_progress(emitter, item, started, pieces=segment_paths),
                     on_retry=retry_notice(emitter, item),
                     ledger=temp_dir / LEDGER_NAME,
                 )
@@ -898,20 +898,39 @@ def drop_work_dirs(item: dict[str, Any]) -> None:
         temp_root.rmdir()
 
 
-def segment_progress(emitter: EventEmitter, item: dict[str, Any], started: float, *, by_bytes: bool = False):
-    """Progress callback for parallel downloads: percent, ETA and the real speed (MB/s)."""
-    state = {"last": 0.0, "rate": 0.0}
+def segment_progress(emitter: EventEmitter, item: dict[str, Any], started: float, *, by_bytes: bool = False,
+                     pieces: list[Path] | None = None):
+    """Progress callback for parallel downloads: percent, ETA and the real speed (MB/s).
+    Visubly: the ETA counts only what this run fetched (a run that continues from kept parts starts with
+    most of them done); rate_bps and bytes_done / bytes_total let the app add speeds and show "1,2 / 3,4 GB".
+    by_bytes: done/total are bytes. pieces: the segment files, summed every 2 s for an estimate."""
+    state: dict[str, Any] = {"last": 0.0, "rate": 0.0, "base": None, "sized": 0.0, "bytes": 0}
 
     def report(done: int, total: int, rate: float) -> None:
         now = time.time()
         if rate > 0:
             state["rate"] = rate if not state["rate"] else state["rate"] * 0.6 + rate * 0.4
+        if state["base"] is None:
+            state["base"] = done
         if now - state["last"] < 0.4 and done < total:
             return
         state["last"] = now
         elapsed = now - started
         percent = done / total * 100 if total else 0.0
-        eta = elapsed / done * (total - done) if done else None
+        fresh = done - state["base"]
+        eta = elapsed / fresh * (total - done) if fresh > 0 else None
+        extra: dict[str, Any] = {"rate_bps": round(state["rate"])}
+        if by_bytes:
+            extra.update(bytes_done=done, bytes_total=total)
+        elif pieces and (now - state["sized"] >= 2.0 or done >= total):
+            state["sized"] = now
+            got = 0
+            for path in pieces:
+                with contextlib.suppress(OSError):
+                    got += path.stat().st_size
+            state["bytes"] = got
+        if not by_bytes and state["bytes"] and done >= max(3, total * 0.02):
+            extra.update(bytes_done=state["bytes"], bytes_total=round(state["bytes"] * total / max(1, done)))
         emitter.emit(
             "progress",
             phase="download_segments",
@@ -923,6 +942,7 @@ def segment_progress(emitter: EventEmitter, item: dict[str, Any], started: float
             total_segments=total,
             # Until a rate is known: "x/y đoạn" for segments, nothing for byte ranges.
             speed=fastdl.human_speed(state["rate"]) or (None if by_bytes else f"{done}/{total} đoạn"),
+            **extra,
         )
 
     return report
@@ -954,7 +974,7 @@ def run_local_playlist_events(item: dict[str, Any], ffmpeg: str, duration: float
             fastdl.download_all(
                 jobs, header_lines, workers, work_dir=temp_dir,
                 fetch_one=strict_fetch(header_lines),
-                on_progress=segment_progress(emitter, item, started),
+                on_progress=segment_progress(emitter, item, started, pieces=[job[1] for job in jobs]),
                 on_retry=retry_notice(emitter, item),
                 ledger=temp_dir / LEDGER_NAME,
             )
@@ -1016,7 +1036,8 @@ def run_direct_parallel_events(item: dict[str, Any], emitter: EventEmitter) -> i
     temp_dir = item_work_dir(temp_root, "mp4fast_", item)
     downloaded = False
     try:
-        reuse_work_dir(temp_dir, [(url, output, f"size={size}")])
+        # The chunk size is in the signature: parts of an older layout (16 equal slices before 20/12) are dropped.
+        reuse_work_dir(temp_dir, [(url, output, f"size={size};chunk={fastdl.range_chunk(size)}")])
         parts = min(16, max(2, core.normalize_workers(int(item["workers"]))))
         emitter.emit("phase", phase="download_segments", status="started", item_id=item["id"], total_segments=parts, workers=parts)
         started = time.time()
@@ -1032,7 +1053,8 @@ def run_direct_parallel_events(item: dict[str, Any], emitter: EventEmitter) -> i
 
         fastdl.download_ranges(url, header_lines, size, output, parts, work_dir=temp_dir, on_progress=by_bytes,
                                fetch_one=strict_fetch(header_lines), on_retry=retry_notice(emitter, item),
-                               ledger=temp_dir / LEDGER_NAME)
+                               ledger=temp_dir / LEDGER_NAME,
+                               on_join=lambda: emitter.emit("phase", phase="combine_segments", status="started", item_id=item["id"]))
         downloaded = True
         emitter.emit("progress", phase="mux_ts_to_mp4", item_id=item["id"], percent=100.0, elapsed=seconds_or_none(time.time() - started), eta=0.0)
         return 0

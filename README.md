@@ -69,10 +69,13 @@
 <img src="docs/media/downloads.png" alt="Downloads screen with an active and a finished download" width="900">
 
 - Accepts a pasted URL, a full cURL command, or a link sent by the extension.
-- Runs **1–3 downloads in parallel**. Each row shows progress, speed and ETA, with filters for downloading, queued, done and failed items.
+- Runs **1–3 downloads in parallel**. Each row shows progress, speed, ETA and the size downloaded, with filters for downloading, queued, done and failed items. A strip above the list adds up the speed, what is left to download, when everything should be done and the free space on the drive.
+- **Pause and resume each download.** **Tạm dừng** keeps the parts already downloaded and **Tiếp tục** fetches only what is missing (HLS, MP4 and MEGA). **Tải ngay** starts a row at once, even past the parallel limit (up to 4 at a time). The ⋯ menu moves a row to the top or bottom of the queue. Tick several rows to pause, resume, retry or remove them together. Downloads running when the app closes continue by themselves at the next start.
+- **Tries again by itself** after a network error, a server error or a busy server (30 s, then up to 30 min), right away when the network comes back or Windows wakes up. A full drive (under 5 GB free) pauses the download and it continues by itself once there is room.
+- **Continue with a new link.** When a link expired, grab the video again in Chrome: the dialog offers to continue the old row, keeping what was already downloaded.
 - **Fast, IDM-style downloading.** Each video uses several connections at once: HLS segments (TS, fMP4, AES-128) are fetched in parallel and joined locally, and large MP4 files are split into byte ranges. On a test server capped at 2 MB/s per connection, AES-128 HLS downloaded 5× faster and a 148 MB MP4 7× faster than in 1.2.1. When a site limits connections (HTTP 429/403), ViSUBLY backs off automatically. **Số kết nối mỗi video** (Connections per video) in Settings: Tự động / Ít / Nhiều (Auto / Few / Many).
 - Failures get a readable reason and a fix, for example: *"Link expired, reopen the page in Chrome and grab it again"*. The raw log is one click away.
-- Windows notification when a download finishes. Finished items stay in the list until you clear them.
+- Windows notification when a download finishes, grouped into one ("5 videos downloaded · 1 failed") when several end together. Finished items stay in the list until you clear them. Rows show the page's picture as a thumbnail.
 - **Lưu thẳng vào Kho riêng** (Save straight to the Vault), a switch in the download dialog, sends the finished video into the vault with its usual format and quality. No copy is left in the download folder, and its history row and log are removed. If the vault can't take it, the file goes to the download folder instead. The switch remembers your last choice.
 - The bundled engine and ffmpeg handle everything, and HLS output is muxed to MP4.
 
@@ -210,7 +213,6 @@ The installer registers ViSUBLY for **`.mp4 .m4v .mkv .webm .mov`**. Right-click
 These parts are visible in the app as **Sắp có** ("Coming soon") or are planned next:
 
 - **AI Vietnamese subtitles.** Transcribe with Whisper, then translate and review with Claude or ChatGPT, right inside the app. Until then, you can load your own `.srt` / `.vtt` files.
-- **Pause and resume downloads.** Today a stopped download restarts from the beginning.
 - **macOS build and a native iPhone app.** The web remote works today.
 - **Chrome Web Store release** of the extension, which currently installs with *Load unpacked*.
 - **Code signing and auto-update**, which will remove the SmartScreen warning.

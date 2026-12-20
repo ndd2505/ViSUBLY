@@ -162,7 +162,8 @@ async function run(item) {
     emit("progress", {
       phase: "mega_download", percent: Math.round((bytesDone / size) * 10000) / 100, elapsed: Math.round(elapsed),
       eta: eta === null ? null : Math.round(eta), speed: humanSpeed(rate) || `${done.size}/${parts.length} phần`,
-      completed_segments: done.size, total_segments: parts.length
+      completed_segments: done.size, total_segments: parts.length,
+      rate_bps: Math.round(rate), bytes_done: bytesDone, bytes_total: size
     });
   };
   report(true);

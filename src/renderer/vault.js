@@ -759,7 +759,7 @@ function renderVaultPending() {
   const running = list.filter((j) => j.status === "running").length;
   const waiting = list.length - running;
   const summary = [running ? `${running} đang xử lý` : "", waiting ? `${waiting} chờ tới lượt` : ""].filter(Boolean).join(", ");
-  const downloading = (state.download.items || []).filter((i) => i.toVault && (i.status === "queued" || activeStatuses.has(i.status))).length;
+  const downloading = (state.download.items || []).filter((i) => i.toVault && (i.status === "queued" || i.status === "retrying" || activeStatuses.has(i.status))).length;
   return `
     <section class="vault-sec vault-pend ${open ? "is-open" : ""}" aria-label="Thư mục Đang chờ mã hoá">
       <div class="vault-srow">
@@ -1023,7 +1023,7 @@ function vaultStagingSide() {
   const cur = i >= 0 ? list[i] : null;
   const nextId = i >= 0 && list[i + 1] ? list[i + 1].id : "";
   const running = list.filter((j) => j.status === "running").length;
-  const downloading = (state.download.items || []).filter((x) => x.toVault && (x.status === "queued" || activeStatuses.has(x.status))).length;
+  const downloading = (state.download.items || []).filter((x) => x.toVault && (x.status === "queued" || x.status === "retrying" || activeStatuses.has(x.status))).length;
   const clock = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
   const headHtml = `
     <div class="pv-folder">

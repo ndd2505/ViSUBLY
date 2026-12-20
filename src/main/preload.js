@@ -41,6 +41,12 @@ const downloadApi = {
   cancelItem: (itemId) => ipcRenderer.invoke("download:cancel", itemId),
   stopRecording: (itemId) => ipcRenderer.invoke("download:stopRecording", itemId),
   retryItem: (itemId) => ipcRenderer.invoke("download:retry", itemId),
+  pauseItem: (itemId) => ipcRenderer.invoke("download:pause", itemId),
+  resumeItem: (itemId) => ipcRenderer.invoke("download:resume", itemId),
+  startNow: (itemId) => ipcRenderer.invoke("download:startNow", itemId),
+  moveItem: (itemId, where) => ipcRenderer.invoke("download:move", itemId, where),
+  bulk: (op, ids) => ipcRenderer.invoke("download:bulk", op, ids || null),
+  dismissRestart: () => ipcRenderer.invoke("download:dismissRestart"),
   resolveMissing: (itemId, choice) => ipcRenderer.invoke("download:resolveMissing", itemId, choice),
   unblockItem: (itemId, options) => ipcRenderer.invoke("download:unblock", itemId, options),
   removeItem: (itemId) => ipcRenderer.invoke("download:remove", itemId),
@@ -49,7 +55,8 @@ const downloadApi = {
   revealOutput: (itemId) => ipcRenderer.invoke("download:revealOutput", itemId),
   openDownloadDir: () => ipcRenderer.invoke("download:openDir"),
   onEvent: subscribe("download:event"),
-  onState: subscribe("download:state")
+  onState: subscribe("download:state"),
+  onFocus: subscribe("download:focus")
 };
 
 contextBridge.exposeInMainWorld("visublyDesktop", {

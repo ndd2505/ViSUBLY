@@ -62,7 +62,11 @@ const DIALOGS = {
   "vault:export": { open: "vs.modal = { type: 'export', needsOpen: true, ids: ITEMS.slice(0, 5).map((i) => i.id), dir: 'C:\\\\Video', free: { free: 5e11, total: 1e12 }, removeFromVault: false, busy: false, error: '' }; render()" },
   "vault:drive-move": { open: "openDriveMove()" },
   "vault:check": { open: "openCheck()" },
-  "vault:lock-jobs": { open: "vs.modal = { type: 'lock-jobs', busy: false, quick: false }; render()" }
+  "vault:lock-jobs": { open: "vs.modal = { type: 'lock-jobs', busy: false, quick: false }; render()" },
+  "vault:totp": { open: "vs.modal = { type: 'totp', needsOpen: true, move: false, step: 'scan', pin: '', code: '', confirm: '', secret: 'JBSW Y3DP EHPK 3PXP JBSW Y3DP EHPK 3PXP', qr: TINY_PNG, busy: false, error: '' }; render()" },
+  "vault:auth": { open: "vs.modal = { type: 'auth', needsOpen: true, pin: '', code: '', busy: false, error: '', danger: true, title: 'Tắt mã một lần 6 số', text: 'Sau khi tắt, chỉ cần mã PIN là mở được Kho.', submit: 'Tắt mã một lần', done: 'Đã tắt.', run: async () => ({ ok: true }) }; render()" },
+  "vault:unlock-log": { open: "vs.modal = { type: 'unlock-log', loading: false, clearing: false, pin: '', code: '', busy: false, error: '', lines: Array.from({ length: 40 }, (_, i) => ({ at: Date.now() - i * 3600e3, where: i % 3 ? 'pc' : 'iphone', kind: ['ok', 'lock', 'wrong-pin', 'wrong-code', 'change'][i % 5], method: 'pin', reason: 'idle', count: i % 4 + 1, what: 'pin' })) }; render()" },
+  "vault:panic-key": { open: "vs.modal = { type: 'panic-key', key: '', busy: false, error: '' }; render()" }
 };
 
 // Functions that draw a dialog overlay, with how many each draws; vault dialogs all go through vDialog.

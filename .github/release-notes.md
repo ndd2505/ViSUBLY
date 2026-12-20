@@ -1,4 +1,6 @@
-## What's new in 1.11.0
+## What's new in 1.11.1
+
+1.11.0 was never published (its build stopped at a test), so 1.11.1 brings its changes.
 
 - **One-time codes for the Kho (Google Authenticator).** In **Cài đặt → Kho riêng → Bảo mật mở khoá**, turn on **Mã một lần**: scan the QR code with Google Authenticator (or any authenticator app), type a code to confirm, done. After the right PIN, the Kho asks for the 6-digit code from the phone. By default it asks the first time after the app starts, then again 12 hours after the last code; it can also ask every time or once a day. Opening the Kho from the iPhone always asks.
 - **The code is asked again for sensitive changes**: turning the lock off, changing the PIN, making a new recovery code, taking videos out of the Kho, turning the codes off and clearing the unlock log. Taking videos out now asks for the PIN (and the code), which it did not before.

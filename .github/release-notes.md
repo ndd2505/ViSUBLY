@@ -1,3 +1,18 @@
+## What's new in 1.12.0
+
+- **The Kho on iCloud Drive.** With iCloud for Windows signed in, add iCloud Drive as a drive of the Kho: **Cài đặt → Kho riêng → Kho trên từng ổ → Thêm Kho trên iCloud Drive** (the Kho needs a PIN first). It stays one Kho with one PIN. Everything is encrypted before it goes up, so Apple only sees locked files: no video names, folder names or covers in the clear.
+- **Push up and pull back.** In the ⋯ menu of a folder or a video: **Đẩy lên iCloud…** and **Kéo về máy…**.
+  - Videos on the same disk as iCloud Drive move in at once; others are copied up through that disk.
+  - The copy on this PC is removed only once iCloud has the whole video.
+  - Pulling back downloads the video, copies it to the drive you pick and checks it before the iCloud copy is deleted.
+- **Watch a video that is only on iCloud.** **Phát** asks first, downloads the whole video with a percentage (iCloud can't play while downloading), then plays it. Afterwards it goes back to iCloud only and the disk gets its space back, unless **Giữ trên máy này** is ticked. The ⋯ menu also has **Tải về và giữ trên máy này** and **Giải phóng trên máy này**.
+- **Bring videos already in iCloud Drive into the Kho.** **Đưa video từ iCloud Drive vào Kho…** on the iCloud card picks a folder in iCloud Drive.
+  - Each video is downloaded, encrypted into the Kho on iCloud with its subfolders, and freed from this PC.
+  - The originals are deleted in iCloud once the encrypted copy is up. This can be turned off. Apple keeps deleted files for 30 days in Recently Deleted on iCloud.com.
+  - The originals never go through the Windows Recycle Bin, which would keep an unencrypted copy on the PC.
+  - Each video needs about twice its size free on the iCloud Drive disk while it passes through. Videos too large for the space left are kept out, with a note. When the disk fills up, the work waits for iCloud to upload (about 3 MB/s) and then goes on.
+- **Files only on iCloud are never downloaded by themselves.** The Library, the player, hover previews, **Quét lại Kho** and **Lấy ra** skip such files or ask first, instead of pulling multi-GB files down. A Kho can't be created inside iCloud Drive itself, and the lock can't be turned off while videos are on iCloud.
+
 ## What's new in 1.11.1
 
 1.11.0 was never published (its build stopped at a test), so 1.11.1 brings its changes.

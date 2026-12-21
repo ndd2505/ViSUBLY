@@ -105,6 +105,12 @@ async function main() {
   const downloads = [];
   let downloadFail = false;
   let downloadHold = null; // { resolve } while a download waits for cancelDownload
+  // GĐ4: "Free up space" stays set on a video: iCloud frees it again whenever it comes down, unless its pin state is
+  // changed first (unspecified / pinned). active: downloads running; roomForView: free on the drive of iCloud Drive.
+  const unpinned = new Set();
+  const pinStates = [];
+  const active = new Set();
+  let roomForView = 500 * 1024 ** 3;
   const inCloud = (p) => store.isInside(path.resolve(p), cloudRoot);
   // Same volume: the first folder under root (E, D): D:\ViSUBLY Vault and D:\iCloudDrive share one.
   const volOf = (p) => path.relative(root, path.resolve(p)).split(path.sep)[0].toLowerCase();
@@ -120,20 +126,48 @@ async function main() {
     setPin: async (paths, pin, { flat = false } = {}) => {
       pinCalls.push({ paths: paths.map(lc), pin, flat });
       for (const p of paths) (pin ? pinned.add(lc(p)) : pinned.delete(lc(p)));
+      for (const p of paths) (pin ? unpinned.delete(lc(p)) : unpinned.add(lc(p)));
       // iCloud frees an unpinned video that is up ("Free up space": 1-6 s).
       if (!pin) for (const p of paths) if (inCloud(p) && !uploadsHeld && cloudFileKind(C, p) === "video") cloudOnly.add(lc(p));
+      // GĐ5: an original in iCloud Drive (outside the Kho) is up long ago: freed whatever the Kho's uploads do.
+      if (!pin) for (const p of paths) if (inCloud(p) && !store.isInside(path.resolve(p), C) && /\.(mp4|mkv|mov)$/i.test(p)) cloudOnly.add(lc(p));
       return { files: paths.length, failed: 0 };
     },
     download: async (file) => {
       downloads.push(lc(file));
-      if (downloadHold) {
-        const r = await new Promise((resolve) => { downloadHold.resolve = resolve; });
-        if (r === "cancel") return { ok: false, cancelled: true };
+      active.add(lc(file));
+      try {
+        if (downloadHold) {
+          const r = await new Promise((resolve) => { downloadHold.resolve = resolve; });
+          if (r === "cancel") return { ok: false, cancelled: true };
+        }
+        if (downloadFail) return { ok: false, error: "fake" };
+        cloudOnly.delete(lc(file));
+        if (unpinned.has(lc(file))) cloudOnly.add(lc(file)); // iCloud frees it again at once
+        return { ok: true };
+      } finally {
+        active.delete(lc(file));
       }
-      if (downloadFail) return { ok: false, error: "fake" };
-      cloudOnly.delete(lc(file));
-      return { ok: true };
     },
+    setPinState: async (paths, state) => {
+      pinStates.push({ paths: paths.map(lc), state });
+      for (const p of paths) {
+        pinned.delete(lc(p));
+        unpinned.delete(lc(p));
+        if (state === "pinned") pinned.add(lc(p));
+        if (state === "unpinned") unpinned.add(lc(p));
+      }
+      return { files: paths.length, failed: 0 };
+    },
+    info: async (file) => {
+      const here = fs.existsSync(file);
+      const size = here ? fs.statSync(file).size : 0;
+      const only = cloudOnly.has(lc(file));
+      const need = Math.ceil(size * 1.7) + 512 * 1024 ** 2;
+      return { cloud: true, provider: "iCloud Drive", exists: here, cloudOnly: only, size, ...(only ? { drive: "D:", free: roomForView, need, estimateSec: 3, enoughSpace: roomForView >= need } : {}) };
+    },
+    downloading: (file) => active.has(lc(file)),
+    progress: async (file, total) => (active.has(lc(file)) ? { bytes: Math.floor(total / 2), total } : null),
     cancelDownload: (file) => {
       if (downloadHold && downloadHold.resolve) downloadHold.resolve("cancel");
       return Boolean(file);
@@ -459,6 +493,242 @@ async function main() {
     await set.cleanupTemp();
     check("delete while waiting: it does not come back at the next open", !(await set.listItems()).some((i) => i.id === x.id));
     uploadsHeld = false;
+
+    // ==== GĐ4: watching a video that is only on the cloud ======================================================
+    set.cloudLocal.clear();
+    const cloudEntry = () => set.entries.find((e) => e.id === cid);
+    const yFile = path.join(cloudEntry().vault.itemDir(y.id), "video.vsv");
+    const yv = lc(yFile);
+    await fake.setPin([yFile], false); // freed before, like after a push (the failed pull above left it unspecified)
+    check("gđ4 setup: y only on the cloud, freed before (unpinned)", cloudOnly.has(yv) && unpinned.has(yv));
+    const vinfo = await set.cloudVideoInfo(y.id);
+    check("info: on the cloud, not here, its size, the room needed on the drive of iCloud Drive", vinfo.cloud && !vinfo.here && !vinfo.kept && !vinfo.downloading && vinfo.size === fs.statSync(yFile).size && vinfo.drive === "D:" && vinfo.need > vinfo.size && vinfo.enoughSpace, JSON.stringify(vinfo));
+    downloadHold = {};
+    const fetching = set.fetchCloudVideo(y.id);
+    await until(() => active.has(yv));
+    const prog = await set.cloudVideoProgress(y.id);
+    check("progress: while it comes down, bytes of the total", prog.downloading && prog.total === fs.statSync(yFile).size && prog.bytes === Math.floor(prog.total / 2), JSON.stringify(prog));
+    check("list: y says it is coming down", (await set.listItems()).find((i) => i.id === y.id).cloud.downloading === true);
+    check("watch: pin state set to unspecified before the download", pinStates.some((p) => p.state === "unspecified" && p.paths.includes(yv)));
+    check("watch: noted to be freed later, in the live folder (not in iCloud)", set.cloudViewIds().has(y.id) && fs.existsSync(path.join(live3, "cloud-views.json")) && !fs.existsSync(path.join(C, "cloud-views.json")));
+    downloadHold.resolve("go");
+    let fr = await fetching;
+    downloadHold = null;
+    check("watch: downloaded and it stays (iCloud does not free it again), it plays", fr.ok && !fr.kept && !cloudOnly.has(yv) && (await play(y.id)).equals(bytesY), JSON.stringify(fr));
+    set.holdCloudVideo(y.id);
+    await set.cloudViewsChain;
+    let r6 = await set.settleCloudMoves();
+    check("held: the video the player shows is not freed", !r6.views.includes(y.id) && !cloudOnly.has(yv) && set.cloudViewIds().has(y.id));
+    check("held: the note says it was watched", (await set.cloudViews(cloudEntry())).find((v) => v.id === y.id).watched === true);
+    check("free (menu): refused while the player shows it", (await codeOf(() => set.keepCloudVideo(y.id, false))) === "in-use");
+    set.holdCloudVideo("");
+    r6 = await set.settleCloudMoves();
+    check("let go: freed again (unpinned), the note gone", r6.views.includes(y.id) && cloudOnly.has(yv) && !set.cloudViewIds().has(y.id) && JSON.parse(fs.readFileSync(path.join(live3, "cloud-views.json"), "utf8")).length === 0, JSON.stringify(r6));
+    set.cloudLocal.clear();
+    check("let go: only on the cloud again (never read)", (await codeOf(() => set.openVideo(y.id))) === "cloud-only");
+
+    // The race seen on real iCloud (21/12): a settle while the fetch has noted it but the download has not started
+    // (pin state first) unpinned it a moment later, which stopped iCloud and left the video here for good.
+    let psHold = null;
+    const realPinState = fake.setPinState;
+    fake.setPinState = async (...a) => { await new Promise((resolve) => { psHold = resolve; }); return realPinState(...a); };
+    const racing = set.fetchCloudVideo(y.id);
+    await until(() => psHold);
+    const pinsBefore = pinCalls.length;
+    const rr = await set.settleCloudMoves();
+    check("race: a settle while a fetch starts leaves it alone (no unpin, the note stays)", !rr.views.includes(y.id) && set.cloudViewIds().has(y.id) && !pinCalls.slice(pinsBefore).some((p) => !p.pin && p.paths.includes(yv)), JSON.stringify(rr));
+    fake.setPinState = realPinState;
+    psHold();
+    fr = await racing;
+    check("race: then it comes down and stays", fr.ok && !cloudOnly.has(yv), JSON.stringify(fr));
+    const vw = set.o.viewWaitMs;
+    set.o.viewWaitMs = 0;
+    rr.views = (await set.settleCloudMoves()).views;
+    set.o.viewWaitMs = vw;
+    check("race: freed by a later settle, as it should", rr.views.includes(y.id) && cloudOnly.has(yv));
+    set.cloudLocal.clear();
+
+    fr = await set.fetchCloudVideo(y.id);
+    r6 = await set.settleCloudMoves();
+    check("background: downloaded, not watched yet -> kept for now", fr.ok && !r6.views.includes(y.id) && !cloudOnly.has(yv) && set.cloudViewIds().has(y.id));
+    set.o.viewWaitMs = 0;
+    r6 = await set.settleCloudMoves();
+    check("background: after the wait -> freed", r6.views.includes(y.id) && cloudOnly.has(yv));
+
+    fr = await set.fetchCloudVideo(y.id);
+    const members4 = set.memberList();
+    await set.release();
+    set = await open({ members: members4 });
+    await set.acquire();
+    await set.prepare();
+    await set.unlockWithPin("1234", device);
+    set.o.inUseMs = 0;
+    set.o.viewWaitMs = 0;
+    check("quit: the note is read back at the next open", fr.ok && set.cloudViewIds().has(y.id));
+    r6 = await set.settleCloudMoves();
+    check("quit: freed at the first settle", r6.views.includes(y.id) && cloudOnly.has(yv));
+
+    fr = await set.fetchCloudVideo(y.id, { keep: true });
+    check("keep: downloaded and pinned, not noted", fr.ok && fr.kept && pinned.has(yv) && !cloudOnly.has(yv) && !set.cloudViewIds().has(y.id), JSON.stringify(fr));
+    r6 = await set.settleCloudMoves();
+    const ly4 = (await set.listItems()).find((i) => i.id === y.id);
+    check("keep: never freed, listed as kept here", !r6.views.includes(y.id) && !cloudOnly.has(yv) && ly4.cloud.kept === true && ly4.cloud.only === false && ly4.cloud.downloading === false, JSON.stringify(ly4.cloud));
+    await set.keepCloudVideo(y.id, false);
+    check("free (menu): unpinned, back to the cloud only", !pinned.has(yv) && cloudOnly.has(yv));
+    check("keep (menu): refused while it is only on the cloud", (await codeOf(() => set.keepCloudVideo(y.id, true))) === "cloud-only");
+
+    fr = await set.fetchCloudVideo(y.id);
+    pinned.add(yv);
+    r6 = await set.settleCloudMoves();
+    check("pinned in Explorer meanwhile: left alone, the note dropped", fr.ok && !r6.views.includes(y.id) && !cloudOnly.has(yv) && !set.cloudViewIds().has(y.id));
+    pinned.delete(yv);
+    await set.keepCloudVideo(y.id, false);
+
+    downloadHold = {};
+    const fetching2 = set.fetchCloudVideo(y.id);
+    await until(() => active.has(yv));
+    const stopped = await set.cancelBringVideo(y.id);
+    const fr2 = await fetching2;
+    downloadHold = null;
+    check("cancel: the download stops, y stays only on the cloud", stopped && fr2.cancelled && !fr2.ok && cloudOnly.has(yv), JSON.stringify(fr2));
+    await set.settleCloudMoves();
+    check("cancel: the note is cleared", !set.cloudViewIds().has(y.id));
+
+    roomForView = 1024;
+    const info2 = await set.cloudVideoInfo(y.id);
+    check("room: too little free on the drive of iCloud Drive -> says so", info2.enoughSpace === false && info2.free === 1024, JSON.stringify(info2));
+    roomForView = 500 * 1024 ** 3;
+
+    fr = await set.fetchCloudVideo(y.id);
+    await set.deleteItem(y.id);
+    await set.settleCloudMoves();
+    check("deleted after watching: the note goes too", fr.ok && !set.cloudViewIds().has(y.id));
+
+    // ==== GĐ5: videos in the clear in iCloud Drive brought into the Kho on the cloud drive =======================
+    const srcDir = path.join(cloudRoot, "Phim riêng");
+    fs.mkdirSync(path.join(srcDir, "Phần 2"), { recursive: true });
+    const orig = (name, freed) => {
+      const p = path.join(srcDir, name);
+      fs.writeFileSync(p, crypto.randomBytes(150000 + Math.floor(Math.random() * 50000)));
+      if (freed) {
+        cloudOnly.add(lc(p));
+        unpinned.add(lc(p));
+      }
+      return p;
+    };
+    const o1 = orig("Tập 1.mp4", true);
+    const o2 = orig(path.join("Phần 2", "Tập 2.mp4"), false);
+    const sub1 = path.join(srcDir, "Tập 1.srt");
+    fs.writeFileSync(sub1, "1\n00:00:01,000 --> 00:00:02,000\nXin chào\n");
+    const bytes1 = fs.readFileSync(o1);
+    let roomOnD5 = 500 * 1024 ** 3;
+    const trashed = [];
+    const gjobs = makeJobs(() => set, {
+      inCloud, cloudPollMs: 20, systemDrive: "Z:",
+      trash: async (file) => { trashed.push(lc(file)); fs.rmSync(file, { force: true }); },
+      freeSpace: async (dir) => ({ free: volOf(dir) === "d" ? roomOnD5 : 500 * 1024 ** 3, total: 1000 * 1024 ** 3 })
+    });
+    const gjob = (jid) => gjobs.jobs.find((j) => j.id === jid);
+    set.cloudLocal.clear();
+    pinStates.length = 0;
+    pinCalls.length = 0;
+    downloads.length = 0;
+    uploadsHeld = true; // iCloud has not taken the new copies yet
+    downloadHold = {};
+    const ids5 = gjobs.enqueueImport([
+      { path: o1, size: bytes1.length, title: "Tập 1", group: "Phim riêng", subtitles: [sub1], memberId: cid },
+      { path: o2, size: fs.statSync(o2).size, title: "Tập 2", group: "Phần 2", subtitles: [], memberId: cid }
+    ], { deleteOriginal: true });
+    await until(() => active.has(lc(o1)));
+    const g1 = gjob(ids5[0]);
+    check("gđ5: an original only on the cloud comes down first (pin state unspecified)", g1.stage === "download" && g1.stages[0] === "download" && pinStates.some((p) => p.state === "unspecified" && p.paths.includes(lc(o1))), JSON.stringify({ stage: g1.stage, stages: g1.stages }));
+    await until(() => g1.downPct != null, 4000);
+    check("gđ5: its % from iCloud's copy in the making", g1.downPct >= 49 && g1.downPct <= 50, String(g1.downPct));
+    check("gđ5: one original from iCloud at a time (the next waits)", gjob(ids5[1]).status === "queued" && gjobs._lanesOf(g1).includes("icloud-in"));
+    downloadHold.resolve("go");
+    downloadHold = null;
+    await idle(gjobs);
+    check("gđ5: both done", g1.status === "done" && gjob(ids5[1]).status === "done", JSON.stringify([g1.status, g1.error, gjob(ids5[1]).status, gjob(ids5[1]).error]));
+    check("gđ5: an original already here is not downloaded", downloads.filter((d) => d === lc(o2)).length === 0 && !gjob(ids5[1]).stages.includes("download"));
+    let items5 = await set.listItems();
+    const it1 = items5.find((i) => i.title === "Tập 1");
+    const it2 = items5.find((i) => i.title === "Tập 2");
+    check("gđ5: in the Kho on the cloud drive, encrypted, in its folders, waiting for iCloud", Boolean(it1 && it2) && it1.memberId === cid && it2.memberId === cid && it1.encrypted && it1.group === "Phim riêng" && it2.group === "Phần 2" && it1.cloud && it1.cloud.uploading === true, JSON.stringify(it1 && { m: it1.memberId, g: it1.group, c: it1.cloud }));
+    check("gđ5: with its subtitle and a preview made right away", (it1.subtitles || []).length === 1 && fs.existsSync(path.join(C, "items", it1.id, "meta.vsm")));
+    check("gđ5: nothing half-written in iCloud Drive (staged in the live folder)", !fs.existsSync(path.join(C, ".tmp")) && !fs.existsSync(path.join(C, ".resume")) && !walk(C).some((f) => /\.part$|\.tmp$/i.test(f)));
+    check("gđ5: the encrypted copy plays, same bytes", (await play(it1.id)).equals(bytes1));
+    check("gđ5: the originals stay until the copies are up, freed meanwhile", fs.existsSync(o1) && fs.existsSync(o2) && fs.existsSync(sub1) && cloudOnly.has(lc(o1)) && cloudOnly.has(lc(o2)));
+    check("gđ5: the Recycle Bin is never used for an original in iCloud", trashed.length === 0);
+    const notes5 = JSON.parse(fs.readFileSync(path.join(live3, "cloud-moves.json"), "utf8"));
+    const n1 = notes5.find((m) => m.id === it1.id);
+    check("gđ5: noted to wait for iCloud, with the originals to delete (video, its subtitle)", Boolean(n1) && n1.from === "" && n1.deleteSource.map(lc).includes(lc(o1)) && n1.deleteSource.map(lc).includes(lc(sub1)), JSON.stringify(n1));
+    let r5 = await set.settleCloudMoves();
+    check("gđ5: not up yet -> nothing deleted", r5.waiting.includes(it1.id) && fs.existsSync(o1) && fs.existsSync(sub1));
+    uploadsHeld = false;
+    r5 = await set.settleCloudMoves();
+    check("gđ5: up -> the new video freed, the originals deleted in iCloud Drive", r5.done.includes(it1.id) && r5.done.includes(it2.id) && !fs.existsSync(o1) && !fs.existsSync(sub1) && !fs.existsSync(o2) && cloudOnly.has(lc(path.join(C, "items", it1.id, "video.vsv"))), JSON.stringify(r5));
+    check("gđ5: no longer uploading", (await set.listItems()).find((i) => i.id === it1.id).cloud.uploading === false);
+
+    // Kept originals: freed, never deleted.
+    const o3 = orig("Tập 3.mp4", true);
+    const [id3] = gjobs.enqueueImport([{ path: o3, size: fs.statSync(o3).size, title: "Tập 3", group: "Phim riêng", subtitles: [], memberId: cid }], { deleteOriginal: false });
+    await idle(gjobs);
+    r5 = await set.settleCloudMoves();
+    const it3 = (await set.listItems()).find((i) => i.title === "Tập 3");
+    check("gđ5: originals kept -> in the Kho, the original only on the cloud again", gjob(id3).status === "done" && Boolean(it3) && r5.done.includes(it3.id) && fs.existsSync(o3) && cloudOnly.has(lc(o3)));
+
+    // Not enough room on the drive of iCloud Drive: refused before anything comes down.
+    const o4 = orig("Tập 4.mp4", true);
+    roomOnD5 = 1024 ** 3; // the 1 GB reserve and nothing more
+    const [id4] = gjobs.enqueueImport([{ path: o4, size: fs.statSync(o4).size, title: "Tập 4", group: "Phim riêng", subtitles: [], memberId: cid }], { deleteOriginal: true });
+    await idle(gjobs);
+    check("gđ5: no room on the drive -> disk-full, says which drive and what to do, nothing downloaded", gjob(id4).status === "error" && gjob(id4).error.code === "disk-full" && /Dọn bớt ổ/.test(gjob(id4).error.message) && !downloads.includes(lc(o4)) && fs.existsSync(o4) && cloudOnly.has(lc(o4)), JSON.stringify(gjob(id4).error));
+    roomOnD5 = 500 * 1024 ** 3;
+
+    // Cancel while it comes down: stopped, the original stays on the cloud only, nothing in the Kho.
+    const o5 = orig("Tập 5.mp4", true);
+    downloadHold = {};
+    const before5 = (await set.listItems()).length;
+    const [id5] = gjobs.enqueueImport([{ path: o5, size: fs.statSync(o5).size, title: "Tập 5", group: "Phim riêng", subtitles: [], memberId: cid }], { deleteOriginal: true });
+    await until(() => active.has(lc(o5)));
+    gjobs.cancel(id5);
+    await idle(gjobs);
+    downloadHold = null;
+    check("gđ5: cancel while it comes down -> cancelled, the original still only on the cloud", gjob(id5).status === "cancelled" && fs.existsSync(o5) && cloudOnly.has(lc(o5)) && (await set.listItems()).length === before5, JSON.stringify([gjob(id5).status, gjob(id5).error]));
+
+    // Deleted from the Kho before its copy is up: the original is never deleted.
+    const o7 = orig("Tập 7.mp4", true);
+    uploadsHeld = true;
+    const [id7] = gjobs.enqueueImport([{ path: o7, size: fs.statSync(o7).size, title: "Tập 7", group: "Phim riêng", subtitles: [], memberId: cid }], { deleteOriginal: true });
+    await idle(gjobs);
+    const it7 = (await set.listItems()).find((i) => i.title === "Tập 7");
+    await set.deleteItem(it7.id);
+    uploadsHeld = false;
+    await set.settleCloudMoves();
+    check("gđ5: deleted from the Kho while waiting for iCloud -> the original stays", gjob(id7).status === "done" && fs.existsSync(o7) && !JSON.parse(fs.readFileSync(path.join(live3, "cloud-moves.json"), "utf8")).some((m) => m.id === it7.id));
+
+    // No room while copies still wait for iCloud: it waits (saying so) instead of failing, then goes on.
+    const o8 = orig("Tập 8.mp4", true);
+    const o9 = orig("Tập 9.mp4", true);
+    uploadsHeld = true;
+    const [id8] = gjobs.enqueueImport([{ path: o8, size: fs.statSync(o8).size, title: "Tập 8", group: "Phim riêng", subtitles: [], memberId: cid }], { deleteOriginal: true });
+    await idle(gjobs);
+    roomOnD5 = 1024 ** 3;
+    const [id9] = gjobs.enqueueImport([{ path: o9, size: fs.statSync(o9).size, title: "Tập 9", group: "Phim riêng", subtitles: [], memberId: cid }], { deleteOriginal: true });
+    await until(() => /Chờ iCloud tải lên/.test(gjob(id9).note || ""), 4000);
+    check("gđ5: no room while a copy waits for iCloud -> waits, says so, nothing downloaded yet", gjob(id8).status === "done" && gjob(id9).status === "running" && /Chờ iCloud tải lên 1 video để ổ/.test(gjob(id9).note) && !downloads.includes(lc(o9)), JSON.stringify([gjob(id9).status, gjob(id9).note]));
+    uploadsHeld = false;
+    roomOnD5 = 500 * 1024 ** 3;
+    await idle(gjobs);
+    check("gđ5: once iCloud has it -> goes on and is done", gjob(id9).status === "done" && !gjob(id9).note && !fs.existsSync(o8), JSON.stringify([gjob(id9).status, gjob(id9).error]));
+    await set.settleCloudMoves();
+
+    // Into a drive of this PC (the normal "Chuyển vào Kho"): downloaded with a % too, the original deleted in iCloud.
+    const o6 = orig("Tập 6.mp4", true);
+    const [id6] = gjobs.enqueueImport([{ path: o6, size: fs.statSync(o6).size, title: "Tập 6", group: "", subtitles: [], memberId: set.primaryEntry.id }], { deleteOriginal: true });
+    await idle(gjobs);
+    const it6 = (await set.listItems()).find((i) => i.title === "Tập 6");
+    check("gđ5: from iCloud into a local drive -> downloaded first, original deleted in iCloud (not the Recycle Bin)", gjob(id6).status === "done" && gjob(id6).stages[0] === "download" && Boolean(it6) && it6.memberId === set.primaryEntry.id && !fs.existsSync(o6) && trashed.length === 0, JSON.stringify([gjob(id6).status, gjob(id6).error, trashed]));
   } finally {
     if (set) await set.release().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });

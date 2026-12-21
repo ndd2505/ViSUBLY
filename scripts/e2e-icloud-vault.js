@@ -1,4 +1,4 @@
-// Kho trên iCloud GĐ2 + GĐ3 end to end (21/12). Local only: needs iCloud for Windows signed in (iCloud Drive on this PC),
+// Kho trên iCloud GĐ2 + GĐ3 + GĐ4 + GĐ5 end to end (21/12). Local only: needs iCloud for Windows signed in (iCloud Drive on this PC),
 // Electron and vendor/ (FFmpeg for the test video, visubly-upscaler.exe with cloud-pin --stdin / --flat).
 // The dev app runs over CDP with its own runtime folder (its own Kho, never the user's). Steps:
 //   Kho        a new Kho in the runtime folder; iCloud Drive refused while it has no PIN
@@ -9,6 +9,11 @@
 //   Kéo về     (GĐ3) "Kéo về máy": downloaded, copied to the Kho chính, checked, the cloud copy deleted; it plays
 //   Đẩy lên    (GĐ3) "Đẩy lên iCloud" from the Kho chính (another disk: copied up): waits until iCloud has it,
 //              then frees it and deletes the Kho chính copy; on the cloud only encrypted files with no plain name
+//   Xem        (GĐ4) Phát on it: the dialog, "Tải về và xem", it comes down and plays; let go, it is freed again.
+//              "Tải về và giữ trên máy này" pins it (stays); "Giải phóng trên máy này" frees it
+//   Từ iCloud  (GĐ5) a folder of plain videos in iCloud Drive (one only on the cloud, one in a subfolder, a subtitle):
+//              the plan, the dialog, "Đưa 2 video vào Kho": the one on the cloud comes down (a %), both are encrypted
+//              into the Kho there in their folders, freed; once iCloud has them, the originals are deleted in iCloud
 //   Remove     the video deleted, the cloud drive removed: its folder and its live folder are gone
 // The test folder is removed at the end (iCloud keeps it in its Recently Deleted for 30 days).
 // Run: node scripts/e2e-icloud-vault.js
@@ -27,6 +32,8 @@ const ROOT = path.resolve(__dirname, "..");
 const HELPER = path.join(ROOT, "vendor", "upscaler", "visubly-upscaler.exe");
 const FFMPEG = path.join(ROOT, "vendor", "ffmpeg", "ffmpeg.exe");
 const PIN = "246810";
+// How long iCloud may take to take a new file: seconds on a good day, 229 s for 64 KB seen 21/12 evening.
+const UP_MS = Number(process.env.E2E_UP_MS) || 900000;
 const results = [];
 function check(name, ok, detail) {
   results.push(Boolean(ok));
@@ -167,7 +174,7 @@ async function main() {
     check("Add: items/ pinned too", state(path.join(cloudKho, "items")).pinnedAttr === true);
     const header = path.join(cloudKho, "visubly-vault.json");
     check("Add: the header is pinned", state(header).pinnedAttr === true, JSON.stringify(state(header)));
-    const upHeader = await until(() => state(header).inSync === true, 180000, 1500);
+    const upHeader = await until(() => state(header).inSync === true, UP_MS, 1500);
     check("Add: the header went up to iCloud", Boolean(upHeader), JSON.stringify(state(header)));
     const headerText = fs.readFileSync(header, "utf8");
     check("Add: the header on iCloud holds no key in the clear", !/"mk"|masterKey|"pin"\s*:\s*"\d/.test(headerText) && /"lock"/.test(headerText));
@@ -192,16 +199,20 @@ async function main() {
     fs.rmSync(from, { recursive: true, force: true });
     const vfile = path.join(to, "video.vsv");
     check("Video: copied by hand into the cloud drive inherits the pin of items/", state(vfile).pinnedAttr === true && state(path.join(to, "meta.vsm")).pinnedAttr === true);
-    const up = await until(() => state(vfile).inSync === true, 240000, 1500);
+    const up = await until(() => state(vfile).inSync === true, UP_MS, 1500);
     check("Video: went up to iCloud", Boolean(up), JSON.stringify(state(vfile)));
     spawnSync(HELPER, ["cloud-unpin", "--path", vfile], { windowsHide: true });
     const freed = await until(() => onCloud(vfile), 90000, 1000);
     check("Video: freed, only on the cloud now (meta still here)", Boolean(freed) && !state(path.join(to, "meta.vsm")).cloudOnly, JSON.stringify(state(vfile)));
     const listed = await until(async () => { const l = await api(cdp, "list()"); const it = l.ok && l.items.find((i) => i.id === item.id); return it && it.cloud && it.cloud.only === true ? it : null; }, 30000, 1000);
     check("Kho: listed on the cloud drive as only on the cloud", Boolean(listed && listed.memberId === memberId), JSON.stringify(listed && listed.cloud));
-    await cdp.eval(`vs.items = (await window.visublyDesktop.vault.list()).items; window.__toast = ""; const t = showToast; showToast = (m) => { window.__toast = String(m); return t(m); }; await vaultPlay(${JSON.stringify(item.id)}); return true`);
-    const toast = await cdp.eval(`return { toast: window.__toast, vault: Boolean(state.player.vault) }`);
-    check("Phát: says it is only on iCloud Drive and opens nothing", /chỉ có trên iCloud Drive/.test(toast.toast) && !toast.vault, JSON.stringify(toast));
+    // GĐ4: Phát asks first (nothing comes down until "Tải về và xem").
+    await cdp.eval(`vs.st = (await window.visublyDesktop.vault.getState()).state; vs.items = (await window.visublyDesktop.vault.list()).items; window.__toast = ""; const t = showToast; showToast = (m) => { window.__toast = String(m); return t(m); }; await vaultPlay(${JSON.stringify(item.id)}); return true`);
+    const ask = await until(() => cdp.eval(`const m = vs.modal; const el = document.querySelector(".vault-cloud-dialog"); return m && m.type === "cloud-play" && !m.reading && el ? { phase: m.phase, info: m.info, text: el.innerText, vault: Boolean(state.player.vault) } : null`), 20000, 300);
+    check("Phát: asks (iCloud Drive, Tải về và xem, Giữ trên máy này) and opens nothing", Boolean(ask && ask.phase === "ask" && !ask.vault && /iCloud Drive/.test(ask.text) && /Tải về và xem/.test(ask.text) && /Giữ trên máy này/.test(ask.text)), JSON.stringify(ask && { phase: ask.phase, text: ask.text.slice(0, 400) }));
+    check("Phát: the dialog knows the room on the drive of iCloud Drive", Boolean(ask && ask.info && ask.info.drive && ask.info.need > ask.info.size && ask.info.enoughSpace === true), JSON.stringify(ask && ask.info));
+    await shoot(cdp, "watch-ask.png");
+    await cdp.eval("vs.modal = null; render(); return true");
     const media = await tryMedia(cdp, listed.mediaUrl);
     check("Media link: refused (no data read)", /^error:/.test(media), String(media));
     const exp = await api(cdp, `exportItems([${JSON.stringify(item.id)}], ${JSON.stringify(work)}, false, { pin: ${JSON.stringify(PIN)} })`);
@@ -277,7 +288,7 @@ async function main() {
       await shoot(cdp, "push-running.png");
       await cdp.eval("vs.modal = null; render(); return true");
     }
-    const uj = push.ok ? await jobDone(push.jobIds[0], 600000) : null;
+    const uj = push.ok ? await jobDone(push.jobIds[0], UP_MS + 600000) : null;
     check("Đẩy lên: done once iCloud has it", Boolean(uj && uj.status === "done" && uj.options.cloud === "up" && uj.doneCount === 1), JSON.stringify(uj && { s: uj.status, e: uj.error, w: uj.warning, it: uj.items[0] }));
     console.log(`     push took ${((Date.now() - t1) / 1000).toFixed(1)} s (from the job: ${uj && uj.finishedAt && uj.startedAt ? ((uj.finishedAt - uj.startedAt) / 1000).toFixed(1) : "?"} s)`);
     check("Đẩy lên: the Kho chính copy is deleted", !fs.existsSync(from));
@@ -289,6 +300,128 @@ async function main() {
     const listed3 = await until(async () => { const l = await api(cdp, "list()"); const it = l.ok && l.items.find((i) => i.id === item.id); return it && it.memberId === memberId && it.cloud && it.cloud.only === true && !it.cloud.uploading ? it : null; }, 30000, 1000);
     check("Đẩy lên: listed on the cloud drive, only on the cloud, no longer uploading", Boolean(listed3));
     check("Đẩy lên: nothing pending in the live folder", !fs.existsSync(path.join(liveDir, "cloud-moves.json")) || JSON.parse(fs.readFileSync(path.join(liveDir, "cloud-moves.json"), "utf8")).length === 0);
+
+    // ---- Xem video chỉ có trên iCloud (GĐ4) ----
+    const views = () => { try { return JSON.parse(fs.readFileSync(path.join(liveDir, "cloud-views.json"), "utf8")); } catch { return []; } };
+    await cdp.eval(`vs.st = (await window.visublyDesktop.vault.getState()).state; vs.items = (await window.visublyDesktop.vault.list()).items; await vaultPlay(${JSON.stringify(item.id)}); return true`);
+    await until(() => cdp.eval(`return Boolean(vs.modal && vs.modal.type === "cloud-play" && !vs.modal.reading && document.querySelector('[data-vault="vcloud-start"]'))`), 20000, 300);
+    const t2 = Date.now();
+    await cdp.eval(`document.querySelector('[data-vault="vcloud-start"]').click(); return true`);
+    // What the dialog showed while it came down (a % when iCloud's staging copy could be read).
+    const seen = [];
+    const played = await until(async () => {
+      const s = await cdp.eval(`const m = vs.modal; return { phase: m && m.type === "cloud-play" ? m.phase : "", bytes: m && m.bytes, total: m && m.total, vault: state.player.vault ? state.player.vault.id : "" }`);
+      if (s.phase === "downloading") seen.push(s.bytes);
+      return s.vault ? s : null;
+    }, 300000, 250);
+    console.log(`     watch: came down and opened in ${((Date.now() - t2) / 1000).toFixed(1)} s; bytes seen: ${JSON.stringify(seen.filter((b) => b != null).slice(-6))} (${seen.length} looks)`);
+    check("Xem: Tải về và xem -> downloaded, then the player opens it", Boolean(played && played.vault === item.id), JSON.stringify(played));
+    check("Xem: here now, not pinned (will be freed after)", !onCloud(vfile) && state(vfile).pinnedAttr !== true, JSON.stringify(state(vfile)));
+    check("Xem: noted in the live folder to be freed after (not in iCloud)", views().some((v) => v.id === item.id) && !fs.existsSync(path.join(cloudKho, "cloud-views.json")), JSON.stringify(views()));
+    const playing = await until(() => cdp.eval(`const v = document.getElementById("mainPlayerVideo"); return v && v.readyState >= 1 && Math.round(v.duration) === 8 ? Math.round(v.duration) : null`), 20000, 300);
+    check("Xem: the player has it (8 s)", playing === 8, String(playing));
+    await shoot(cdp, "watch-playing.png");
+    await sleep(20000); // more than one settle (15 s) while the player shows it
+    check("Xem: not freed while the player shows it", !onCloud(vfile) && views().some((v) => v.id === item.id && v.watched), JSON.stringify(views()));
+    const t3 = Date.now();
+    await cdp.eval("vaultUnloadPlayer(); setScreen('vault'); return true");
+    // Freed once nothing read it for IN_USE_MS (60 s) and a settle ran (15 s), then iCloud frees it (1-6 s).
+    const freed3 = await until(() => onCloud(vfile), 180000, 1000);
+    check("Xem: let go -> freed again, only on the cloud", Boolean(freed3), JSON.stringify(state(vfile)));
+    console.log(`     freed ${((Date.now() - t3) / 1000).toFixed(1)} s after the player let it go`);
+    check("Xem: the note is gone", !views().some((v) => v.id === item.id), JSON.stringify(views()));
+
+    // "Tải về và giữ trên máy này" (menu ⋯), then "Giải phóng trên máy này".
+    const menu4 = await cdp.eval(`vs.items = (await window.visublyDesktop.vault.list()).items; return vCloudWatchMenu(findVaultItem(${JSON.stringify(item.id)})).map((m) => m[0])`);
+    check("Giao diện: only on the cloud -> the menu offers Tải về và giữ", JSON.stringify(menu4) === '["vcloud-fetch"]', JSON.stringify(menu4));
+    await cdp.eval(`window.__toast = ""; vaultCloudAction("vcloud-fetch", ${JSON.stringify(item.id)}); return true`);
+    const keptHere = await until(async () => { const l = await api(cdp, "list()"); const it = l.ok && l.items.find((i) => i.id === item.id); return it && it.cloud && it.cloud.only === false && it.cloud.kept === true ? it : null; }, 300000, 1000);
+    check("Giữ: downloaded and kept (pinned)", Boolean(keptHere) && state(vfile).pinnedAttr === true && !onCloud(vfile), JSON.stringify(state(vfile)));
+    const toast4 = await until(() => cdp.eval("return /Đã tải xong/.test(window.__toast) ? window.__toast : null"), 10000, 300);
+    check("Giữ: a toast says it is done", Boolean(toast4), String(toast4));
+    await sleep(20000);
+    check("Giữ: never freed by itself, no note", !onCloud(vfile) && !views().some((v) => v.id === item.id));
+    const menu5 = await cdp.eval(`vs.items = (await window.visublyDesktop.vault.list()).items; return vCloudWatchMenu(findVaultItem(${JSON.stringify(item.id)})).map((m) => m[0])`);
+    check("Giao diện: kept -> the menu offers Giải phóng", JSON.stringify(menu5) === '["vcloud-free"]', JSON.stringify(menu5));
+    await cdp.eval(`await vaultCloudAction("vcloud-free", ${JSON.stringify(item.id)}); return true`);
+    const freed4 = await until(() => onCloud(vfile), 90000, 1000);
+    check("Giải phóng: only on the cloud again, not pinned", Boolean(freed4) && state(vfile).pinnedAttr !== true, JSON.stringify(state(vfile)));
+
+    // ---- Đưa video từ iCloud vào Kho (GĐ5) ----
+    const plainDir = path.join(dir, "Phim thường");
+    fs.mkdirSync(path.join(plainDir, "Phần 2"), { recursive: true });
+    const p1 = path.join(plainDir, "Tập một.mp4");
+    const p2 = path.join(plainDir, "Phần 2", "Tập hai.mp4");
+    const s1 = path.join(plainDir, "Tập một.srt");
+    for (const [out, src] of [[p1, "testsrc2=duration=6:size=640x360:rate=25"], [p2, "smptebars=duration=5:size=640x360:rate=25"]]) {
+      const r = spawnSync(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", src, "-f", "lavfi", "-i", "sine=duration=6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", out]);
+      check(`Từ iCloud: test video ${path.basename(out)} made in iCloud Drive`, r.status === 0, String(r.stderr || ""));
+    }
+    fs.writeFileSync(s1, "1\n00:00:01,000 --> 00:00:03,000\nXin chào\n");
+    const upPlain = await until(() => [p1, p2, s1].every((f) => state(f).inSync === true), UP_MS, 1500);
+    check("Từ iCloud: the plain videos went up", Boolean(upPlain), JSON.stringify([p1, p2, s1].map((f) => state(f).inSync)));
+    spawnSync(HELPER, ["cloud-unpin", "--path", p1], { windowsHide: true });
+    check("Từ iCloud: one of them freed (only on the cloud)", Boolean(await until(() => onCloud(p1), 90000, 1000)), JSON.stringify(state(p1)));
+    const plan5 = await api(cdp, `cloudImportPlan(${JSON.stringify(plainDir)})`);
+    const f1 = plan5.ok && plan5.files.find((f) => f.path === p1);
+    const f2 = plan5.ok && plan5.files.find((f) => f.path === p2);
+    check("Plan: 2 videos, which one is only on the cloud, the subfolder, the subtitle", plan5.ok && plan5.files.length === 2 && f1 && f1.only === true && f1.sub === "" && f1.subtitles.length === 1 && f2 && f2.only === false && f2.sub === "Phần 2", JSON.stringify(plan5));
+    check("Plan: the room on the drive of iCloud Drive", plan5.ok && plan5.free > 0 && plan5.drive === path.parse(icloud.dir).root.slice(0, 2) && plan5.reserve > 0, JSON.stringify(plan5.ok && { free: plan5.free, drive: plan5.drive, reserve: plan5.reserve }));
+    const inKho = await api(cdp, `cloudImportPlan(${JSON.stringify(cloudKho)})`);
+    check("Plan: the Kho's own folder refused", !inKho.ok && inKho.error.code === "inside-vault", JSON.stringify(inKho));
+    const outside = await api(cdp, `cloudImport({ files: [{ path: ${JSON.stringify(video)}, size: 1, title: "x", group: "x" }] })`);
+    check("Start: a video outside iCloud Drive refused", !outside.ok && outside.error.code === "nothing", JSON.stringify(outside));
+    // The dialog (the folder picker is the system's: the plan is given to it as the picker would).
+    await cdp.eval(`vs.modal = { type: "cloud-import", reading: false, dir: ${JSON.stringify(plainDir)}, format: "keep", deleteOriginal: true, group: "", plan: null, error: "", busy: false }; const p = await window.visublyDesktop.vault.cloudImportPlan(${JSON.stringify(plainDir)}); vs.modal.plan = p; vs.modal.group = p.name; render(); return true`);
+    const dlg5 = await until(() => cdp.eval(`const el = document.querySelector(".vault-cloud-dialog"); return el && vs.modal && vs.modal.type === "cloud-import" ? el.innerText : null`), 10000, 300);
+    check("Dialog: 2 videos, 1 only on the cloud, the subfolder kept, delete after it is up", Boolean(dlg5) && /2 video/.test(dlg5) && /1 video chỉ có trên iCloud Drive/.test(dlg5) && /Phim thường › Phần 2 \(1\)/.test(dlg5) && /Xoá bản gốc trên iCloud Drive sau khi bản mã hoá đã lên/.test(dlg5) && /Đưa 2 video vào Kho/.test(dlg5), String(dlg5).slice(0, 600));
+    await shoot(cdp, "import-ask.png");
+    const t5 = Date.now();
+    await cdp.eval(`window.__toast = ""; document.querySelector('[data-vault="vcloud-import-go"]').click(); return true`);
+    const queued5 = await until(() => cdp.eval("return /Đã xếp 2 video/.test(window.__toast) && state.screen === 'vault-jobs' ? true : null"), 20000, 300);
+    check("Start: queued, the jobs screen shows", Boolean(queued5));
+    const stages5 = new Set();
+    const pcts5 = [];
+    let shot5 = false;
+    const done5 = await until(async () => {
+      const j = await api(cdp, "jobs()");
+      const mine = j.ok ? j.jobs.filter((x) => x.type === "import" && x.source && [p1, p2].includes(x.source.path)) : [];
+      for (const x of mine) {
+        if (x.stage) stages5.add(`${path.basename(x.source.path)}:${x.stage}`);
+        if (x.stage === "download" && x.downPct != null) pcts5.push(x.downPct);
+        if (x.stage === "download" && !shot5) {
+          shot5 = true;
+          await shoot(cdp, "import-download.png");
+        }
+      }
+      return mine.length === 2 && mine.every((x) => !["queued", "running", "paused"].includes(x.status)) ? mine : null;
+    }, 400000, 500);
+    console.log(`     from iCloud: 2 videos in ${((Date.now() - t5) / 1000).toFixed(1)} s; stages ${JSON.stringify([...stages5])}; % seen ${JSON.stringify(pcts5.slice(-5))}`);
+    check("Jobs: both done", Boolean(done5) && done5.every((x) => x.status === "done"), JSON.stringify(done5 && done5.map((x) => [x.status, x.error])));
+    const j1 = done5 && done5.find((x) => x.source.path === p1);
+    const j2 = done5 && done5.find((x) => x.source.path === p2);
+    check("Jobs: the one on the cloud came down first, the other did not", Boolean(j1 && j1.stages[0].key === "download" && j2 && j2.stages[0].key !== "download"), JSON.stringify([j1 && j1.stages, j2 && j2.stages]));
+    check("Jobs: no Xoá bản gốc step in them (the original goes once it is up)", Boolean(j1 && !j1.stages.some((s) => s.key === "trash")), JSON.stringify(j1 && j1.stages));
+    const l5 = await api(cdp, "list()");
+    const n1 = l5.ok && l5.items.find((i) => i.title === "Tập một");
+    const n2 = l5.ok && l5.items.find((i) => i.title === "Tập hai");
+    check("Kho: both on the cloud drive, encrypted, in their folders", Boolean(n1 && n2) && n1.memberId === memberId && n2.memberId === memberId && n1.encrypted && n1.group === "Phim thường" && n2.group === "Phim thường › Phần 2", JSON.stringify([n1 && [n1.memberId, n1.group, n1.encrypted], n2 && [n2.memberId, n2.group]]));
+    check("Kho: with its subtitle", Boolean(n1 && (n1.subtitles || []).length === 1), JSON.stringify(n1 && n1.subtitles));
+    const files5 = n1 ? fs.readdirSync(path.join(cloudKho, "items", n1.id)) : [];
+    check("iCloud: only encrypted files with no plain name in the new item", files5.length > 0 && files5.every((f) => /^(video\.vsv|meta\.vsm|thumb\.vsb|preview\.vsb|sub-\d+\.vsb)$/.test(f)), JSON.stringify(files5));
+    check("iCloud: nothing half-written left in the Kho there", !fs.existsSync(path.join(cloudKho, ".tmp")) && !fs.existsSync(path.join(cloudKho, ".resume")));
+    const notes5 = () => { try { return JSON.parse(fs.readFileSync(path.join(liveDir, "cloud-moves.json"), "utf8")); } catch { return []; } };
+    const t6 = Date.now();
+    const gone5 = await until(() => ![p1, p2, s1].some((f) => fs.existsSync(f)), UP_MS + 600000, 2000);
+    console.log(`     originals deleted ${((Date.now() - t6) / 1000).toFixed(1)} s after the jobs`);
+    check("iCloud: once the copies are up, the originals (and the subtitle) are deleted in iCloud Drive", Boolean(gone5), JSON.stringify([p1, p2, s1].map((f) => fs.existsSync(f))));
+    const v5 = n1 ? path.join(cloudKho, "items", n1.id, "video.vsv") : "";
+    check("iCloud: the new video freed, only on the cloud", Boolean(v5 && (await until(() => onCloud(v5), 90000, 1000))), JSON.stringify(v5 && state(v5)));
+    check("Kho: the notes are gone", !notes5().some((m) => m.id === (n1 && n1.id) || m.id === (n2 && n2.id)), JSON.stringify(notes5()));
+    const job5 = await cdp.eval(`vs.jobs = (await window.visublyDesktop.vault.jobs()).jobs; const j = vs.jobs.find((x) => x.id === ${JSON.stringify(j1 && j1.id)}); return j ? vaultJobDoneText(j) : ""`);
+    check("Giao diện: the job says it goes up, then the original is deleted", /lên iCloud Drive khi nó nhận đủ, rồi xoá bản gốc/.test(job5), job5);
+    const del5 = await api(cdp, `deleteItems(${JSON.stringify([n1, n2].filter(Boolean).map((i) => i.id))})`);
+    check("Từ iCloud: the two new videos deleted from the Kho", del5.ok, JSON.stringify(del5));
 
     // ---- remove ----
     const del = await api(cdp, `deleteItems([${JSON.stringify(item.id)}])`);

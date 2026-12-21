@@ -4729,6 +4729,11 @@ body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
 .vault-icloud-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
 .vault-icloud-text .is-warn { color: var(--warn, #b7791f); }
 .vault-badge.is-cloud { color: var(--accent); }
+.vault-badge.is-cloud-kept { color: #9fe0a8; }
+/* Kho trên iCloud GĐ4: "Tải về để xem" */
+.vault-cloud-progress { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 2px; }
+.vault-cloud-bar { height: 8px; }
+.vault-cloud-wait { display: flex; align-items: center; gap: 10px; }
 .vault-member-main { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 0; }
 .vault-member-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .vault-member-letter { font-family: var(--font-mono); font-size: 14px; font-weight: 500; }

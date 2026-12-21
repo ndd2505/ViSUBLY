@@ -194,6 +194,62 @@ async function part1() {
   const p5 = cf10.download("D:\\iCloudDrive\\d.mp4");
   cf10.dispose();
   check("quit: running downloads are stopped", (await p5).cancelled && sp10.calls[0].killed);
+
+  // GĐ4: pin state (a freed video must be "unspecified" before it comes down) and the % from iCloud's staging copy.
+  const sp11 = fakeHelper();
+  const cf11 = createCloudFiles({ platform: "win32", helperPath: __filename, execFile: regExec(), spawn: sp11 });
+  const ps = await cf11.setPinState(["D:\\iCloudDrive\\e.mp4", "C:\\Video\\not-cloud.mp4"], "unspecified");
+  check("pin state: only the cloud file goes to the helper", sp11.calls.length === 1 && sp11.calls[0].args.join(" ") === "cloud-pinstate --state unspecified --stdin" && sp11.calls[0].input === "D:\\iCloudDrive\\e.mp4\n" && ps.files === 1 && ps.failed === 0, JSON.stringify(ps));
+  check("pin state: no other state than unspecified, pinned, unpinned", (await cf11.setPinState(["D:\\iCloudDrive\\e.mp4"], "excluded").then(() => "", (e) => e.message)) === "pin state excluded");
+  const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "visubly-stage-"));
+  const mmcs = path.join(stageRoot, "MMCS");
+  const stage = path.join(stageRoot, "Staging");
+  fs.mkdirSync(mmcs);
+  fs.mkdirSync(stage);
+  try {
+    const cf12 = createCloudFiles({ platform: "win32", helperPath: __filename, execFile: regExec(), spawn: fakeHelper({ hydrate: { ok: true, delayMs: 3000 } }), stagingDirs: () => [path.join(stageRoot, "none"), mmcs, stage] });
+    const f12 = "D:\\iCloudDrive\\f.mp4";
+    check("progress: nothing coming down -> null", (await cf12.progress(f12, 1000)) === null && !cf12.downloading(f12));
+    const p12 = cf12.download(f12);
+    check("progress: coming down, no staging copy yet -> null", cf12.downloading(f12) && (await cf12.progress(f12, 1000)) === null);
+    const tmpm = path.join(mmcs, "tmpm-0x000000000000014e");
+    fs.writeFileSync(tmpm, Buffer.alloc(400));
+    fs.writeFileSync(path.join(mmcs, "tmpm-0x000000000000014f"), Buffer.alloc(300));
+    check("progress: two new copies in the making -> cannot tell, null", (await cf12.progress(f12, 1000)) === null);
+    fs.rmSync(path.join(mmcs, "tmpm-0x000000000000014f"));
+    fs.writeFileSync(path.join(mmcs, "tmpm-0x0000000000000150"), Buffer.alloc(2000));
+    fs.writeFileSync(path.join(mmcs, "ckcache.db"), Buffer.alloc(10));
+    // Left over from an earlier download (not written since this one began): not a candidate.
+    const old = path.join(mmcs, "tmpm-0x000000000000004e");
+    fs.writeFileSync(old, Buffer.alloc(200));
+    fs.utimesSync(old, new Date(Date.now() - 3600e3), new Date(Date.now() - 3600e3));
+    const g1 = await cf12.progress(f12, 1000);
+    check("progress: the one new copy in MMCS no bigger than the file", g1 && g1.bytes === 400 && g1.total === 1000, JSON.stringify(g1));
+    await sleep(20);
+    fs.writeFileSync(path.join(mmcs, "tmpm-0x0000000000000151"), Buffer.alloc(100));
+    fs.appendFileSync(tmpm, Buffer.alloc(300));
+    const g2 = await cf12.progress(f12, 1000);
+    check("progress: keeps to that copy once found", g2 && g2.bytes === 700, JSON.stringify(g2));
+    fs.appendFileSync(tmpm, Buffer.alloc(300));
+    fs.renameSync(tmpm, path.join(stage, "0495E99A-1111-2222-3333-444455556666.bin"));
+    const g2b = await cf12.progress(f12, 1000);
+    check("progress: followed into Staging (renamed whole, same birth time)", g2b && g2b.bytes === 1000, JSON.stringify(g2b));
+    fs.rmSync(path.join(stage, "0495E99A-1111-2222-3333-444455556666.bin"));
+    const g3 = await cf12.progress(f12, 1000);
+    check("progress: the copy gone (iCloud puts it in place) -> all of it", g3 && g3.bytes === 1000, JSON.stringify(g3));
+    cf12.cancelDownload(f12);
+    await p12;
+    check("progress: after the download -> null", (await cf12.progress(f12, 1000)) === null);
+    check("staging folders: iCloud's, next to iCloud Drive and in the user folder", (() => {
+      const { icloudStagingDirs } = require("../src/main/cloud-files");
+      const d = icloudStagingDirs({ dir: "D:\\iCloudDrive", provider: "iCloud Drive" });
+      return d.length === 4 && d[0] === "D:\\iCloudDriveCache\\Apple Inc\\CloudKit\\iCloudDrive\\MMCS" && d[1] === "D:\\iCloudDriveCache\\Apple Inc\\iCloudDriveAppData\\Staging"
+        && /iCloudDriveCache\\Apple Inc\\CloudKit\\iCloudDrive\\MMCS$/.test(d[2]) && /iCloudDriveCache\\Apple Inc\\iCloudDriveAppData\\Staging$/.test(d[3])
+        && icloudStagingDirs({ dir: "C:\\Users\\x\\OneDrive", provider: "OneDrive" }).length === 0;
+    })());
+  } finally {
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
 }
 
 function staticChecks() {
@@ -320,12 +376,27 @@ async function part3() {
       while (!state().cloudOnly && Date.now() - t0 < 60000) await sleep(1000);
     }
     t0 = Date.now();
-    const done = await cf.download(file);
+    // GĐ4: how far it got, from iCloud's staging copy (the file itself stays empty until the last ~2 s).
+    const total = fs.statSync(file).size;
+    const going = cf.download(file);
+    const seenBytes = [];
+    let finished = false;
+    going.then(() => { finished = true; });
+    while (!finished) {
+      const g = await cf.progress(file, total);
+      seenBytes.push(g ? g.bytes : null);
+      await sleep(300);
+    }
+    const done = await going;
+    const known = seenBytes.filter((b) => b != null);
+    console.log(`     progress: ${seenBytes.length} looks, ${known.length} with bytes: ${known.slice(0, 4).concat(known.length > 8 ? ["…"] : [], known.slice(-4)).map((b) => (typeof b === "number" ? Math.round(b / 1048576) + " MB" : b)).join(", ")}`);
+    check("--icloud: progress from the staging copy, going up, never past the file", known.length > 0 && known.every((b, i) => b <= total && (i === 0 || b >= known[i - 1])), JSON.stringify(seenBytes));
     const back = state();
     check("--icloud: download brings the whole file back", done.ok && !back.cloudOnly && back.onDisk >= back.size, `${JSON.stringify(done)} ${JSON.stringify(back)}`);
     const sha2 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
     check("--icloud: same bytes as written", sha2 === sha);
-    console.log(`     download: ${Math.round((Date.now() - t0) / 100) / 10} s for 40 MB`);
+    // Right after the cancel above iCloud waits ~110 s before it sends anything, then goes on from its copy (21/12).
+    console.log(`     download: ${Math.round((Date.now() - t0) / 100) / 10} s for 40 MB, right after a cancel`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

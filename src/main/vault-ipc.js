@@ -62,6 +62,9 @@ function publicFolders(folders, items) {
   }
   return out;
 }
+// Every answer of the Kho protocols, errors too: Chromium kept a refusal (a video still only on iCloud) for the same
+// link and played nothing once it had come down (iCloud E2E, 21/12).
+const NO_STORE = { "Cache-Control": "no-store" };
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts", ".mts", ".m2ts"]);
 const SUBTITLE_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa"]); // ASS / SSA become SRT when stored
 const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
@@ -672,7 +675,7 @@ function setupVault(ctx) {
         // Drive is on (what "Đẩy lên iCloud" needs for its copies on the way up, GĐ3).
         // uploading: videos put there whose upload iCloud has not confirmed yet (their old copy waits for it).
         const uploading = vault.cloudPending && vault.cloudPending.get(m.id) ? vault.cloudPending.get(m.id).size : 0;
-        out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: null, local: m.present ? await freeFor(m.dir) : null, health: null, failing: false, uploading });
+        out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: null, local: m.present ? { ...(await freeFor(m.dir)), reserve: jobs._cloudReserve(m.dir) } : null, health: null, failing: false, uploading });
         continue;
       }
       const h = m.present ? healthOf(m.dir) : null;
@@ -889,7 +892,12 @@ function setupVault(ctx) {
       // GĐ3 "Kéo về máy": the video comes down first (the whole file), cancellable.
       download: (file) => (ctx.cloudDownload ? ctx.cloudDownload(file) : Promise.resolve({ ok: false, error: "no helper" })),
       cancelDownload: (file) => (ctx.cloudCancelDownload ? ctx.cloudCancelDownload(file) : false),
-      setPin: (paths, pinned, opts) => (ctx.cloudSetPin ? ctx.cloudSetPin(paths, pinned, opts) : Promise.reject(new Error("no cloud pins")))
+      setPin: (paths, pinned, opts) => (ctx.cloudSetPin ? ctx.cloudSetPin(paths, pinned, opts) : Promise.reject(new Error("no cloud pins"))),
+      // GĐ4 "xem video trên mây": room for the download, is it coming down, how far (iCloud's staging copy), pin state.
+      info: (file) => (ctx.cloudInfo ? ctx.cloudInfo(file) : Promise.resolve(null)),
+      downloading: (file) => (ctx.cloudDownloading ? ctx.cloudDownloading(file) : false),
+      progress: (file, total) => (ctx.cloudProgress ? ctx.cloudProgress(file, total) : Promise.resolve(null)),
+      setPinState: (paths, pinState, opts) => (ctx.cloudSetPinState ? ctx.cloudSetPinState(paths, pinState, opts) : Promise.reject(new Error("no cloud pins")))
     };
   }
 
@@ -1668,17 +1676,17 @@ function setupVault(ctx) {
 
   async function serveStaging(request, id) {
     const job = stagingJob(id);
-    if (!job) return new Response("Not found", { status: 404 });
+    if (!job) return new Response("Not found", { status: 404, headers: NO_STORE });
     const file = job.source.path;
     let stat;
     try {
       stat = await fs.promises.stat(file);
     } catch {
-      return new Response("Gone", { status: 410 });
+      return new Response("Gone", { status: 410, headers: NO_STORE });
     }
     const size = stat.size;
     const range = parseRange(request.headers.get("range"), size);
-    if (range === "invalid") return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+    if (range === "invalid") return new Response(null, { status: 416, headers: { ...NO_STORE, "Content-Range": `bytes */${size}` } });
     const [start, end] = range || [0, size - 1];
     const stream = fs.createReadStream(file, { start, end: Math.max(start, end) });
     stream.on("data", () => session.touch());
@@ -1698,14 +1706,14 @@ function setupVault(ctx) {
     try {
       url = new URL(request.url);
     } catch {
-      return new Response("Bad request", { status: 400 });
+      return new Response("Bad request", { status: 400, headers: NO_STORE });
     }
     const kind = url.hostname;
     const id = decodeURIComponent(url.pathname.replace(/^\/+/, "")).split("/")[0];
     // A video that does not play says why in main.log: these answers are otherwise silent (once in the iCloud E2E, 21/12).
     const refuse = (code, text) => {
       if (kind === "media") log("info", `protocol media ${id}: ${code} ${text}`);
-      return new Response(text, { status: code });
+      return new Response(text, { status: code, headers: NO_STORE });
     };
     if (!vault || status !== "ready") return refuse(404, "Vault unavailable");
     if (vault.isLocked) return refuse(403, "Locked");
@@ -1717,23 +1725,23 @@ function setupVault(ctx) {
         return await serveStaging(request, id);
       } catch (error) {
         log("warn", `protocol staging: ${error.code || ""} ${error.message}`);
-        return new Response("Unavailable", { status: 500 });
+        return new Response("Unavailable", { status: 500, headers: NO_STORE });
       }
     }
-    if (!store.ITEM_ID_RE.test(id)) return new Response("Not found", { status: 404 });
+    if (!store.ITEM_ID_RE.test(id)) return new Response("Not found", { status: 404, headers: NO_STORE });
     session.touch();
     try {
       if (kind === "thumb") {
         const buffer = await vault.readThumb(id);
-        if (!buffer) return new Response("No thumbnail", { status: 404 });
+        if (!buffer) return new Response("No thumbnail", { status: 404, headers: NO_STORE });
         return new Response(buffer, { status: 200, headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
       }
       if (kind === "preview") {
         const buffer = await vault.readPreview(id);
-        if (!buffer) return new Response("No preview", { status: 404 });
+        if (!buffer) return new Response("No preview", { status: 404, headers: NO_STORE });
         const size = buffer.length;
         const range = parseRange(request.headers.get("range"), size);
-        if (range === "invalid") return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+        if (range === "invalid") return new Response(null, { status: 416, headers: { ...NO_STORE, "Content-Range": `bytes */${size}` } });
         const [start, end] = range || [0, size - 1];
         const headers = { "Content-Type": "video/mp4", "Accept-Ranges": "bytes", "Content-Length": String(end - start + 1), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
         if (range) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
@@ -1754,7 +1762,7 @@ function setupVault(ctx) {
         const range = parseRange(request.headers.get("range"), size);
         if (range === "invalid") {
           await reader.close();
-          return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+          return new Response(null, { status: 416, headers: { ...NO_STORE, "Content-Range": `bytes */${size}` } });
         }
         const [start, end] = range || [0, size - 1];
         const stream = vc.readerStream(reader, start, end, { onData: () => session.touch() });
@@ -1772,9 +1780,9 @@ function setupVault(ctx) {
       if (error.code === "not-found") return refuse(404, "Not found");
       if (error.code === "locked") return refuse(403, "Locked");
       log("warn", `protocol ${kind} ${id}: ${error.code || ""} ${error.message}`);
-      return new Response("Unavailable", { status: 500 });
+      return new Response("Unavailable", { status: 500, headers: NO_STORE });
     }
-    return new Response("Not found", { status: 404 });
+    return new Response("Not found", { status: 404, headers: NO_STORE });
   }
 
   /** Average of the last encodes (newer ones weigh half), per encoder / profile / height: the queue estimate learns this PC. */
@@ -2062,12 +2070,15 @@ function setupVault(ctx) {
    */
   let cloudSettleAt = 0;
   async function settleCloud() {
-    if (!vault || !vault.settleCloudMoves || !vault.cloudPendingIds || !vault.cloudPendingIds().size) return;
+    if (!vault || !vault.settleCloudMoves || !vault.cloudPendingIds) return;
+    if (!vault.cloudPendingIds().size && !(vault.cloudViewIds && vault.cloudViewIds().size)) return;
     if (Date.now() - cloudSettleAt < CLOUD_SETTLE_EVERY_MS) return;
     cloudSettleAt = Date.now();
     const r = await vault.settleCloudMoves();
-    if (!r.done.length) return;
-    log("info", `cloud: ${r.done.length} pushed video(s) up on the cloud, freed here`);
+    const views = (r.views || []).length;
+    if (views) log("info", `cloud: ${views} watched video(s) freed here`);
+    if (!r.done.length && !views) return;
+    if (r.done.length) log("info", `cloud: ${r.done.length} pushed video(s) up on the cloud, freed here`);
     statsCache = null;
     await broadcast();
   }
@@ -2999,7 +3010,9 @@ function setupVault(ctx) {
     const listed = await v.listItems();
     const items = listed.map((item) => ({
       ...item,
-      mediaUrl: `${SCHEME}://media/${item.id}?k=${k}`,
+      // s = where it is (drive, only on the cloud): a new link once it moves or comes down. Chromium kept the refusal of
+      // a video only on iCloud for its link and would not load it again after a pull (iCloud E2E, 21/12; no-store did not help).
+      mediaUrl: `${SCHEME}://media/${item.id}?k=${k}&s=${encodeURIComponent(item.memberId || "")}${item.cloud && item.cloud.only !== false ? ".c" : ""}`,
       thumbUrl: item.hasThumb ? `${SCHEME}://thumb/${item.id}?k=${k}${item.thumbAt ? `&v=${item.thumbAt}` : ""}` : null,
       previewUrl: item.previewSec ? `${SCHEME}://preview/${item.id}?k=${k}&v=${item.previewAt || 0}` : null
     }));
@@ -3358,6 +3371,110 @@ function setupVault(ctx) {
   handle("vault:pauseJob", async ({ id }) => ({ changed: jobs.pause(String(id || "")) }));
   handle("vault:resumeJob", async ({ id }) => ({ changed: jobs.resume(String(id || "")) }));
   handle("vault:setPlayback", async ({ active }) => session.setPlayback(Boolean(active)));
+
+  // ---- Kho trên iCloud GĐ4: watching a video that is only on the cloud -------------------------------------
+  // The whole video comes down first (iCloud never streams), then it plays like any other; it is freed again after
+  // watching unless "Giữ trên máy này" (VaultSet.fetchCloudVideo / keepCloudVideo / settleCloudViews).
+  handle("vault:cloudInfo", async ({ id }) => ({ info: await requireOpen().cloudVideoInfo(String(id || "")) }));
+  handle("vault:cloudProgress", async ({ id }) => requireOpen().cloudVideoProgress(String(id || "")));
+  handle("vault:cloudFetch", async ({ id, keep = false }) => {
+    const v = requireOpen();
+    const itemId = String(id || "");
+    if (!store.ITEM_ID_RE.test(itemId)) throw vaultError("not-found", "Không thấy video trong Kho.");
+    session.touch();
+    const info = await v.cloudVideoInfo(itemId);
+    if (!info.cloud) return { here: true, kept: false };
+    // Room on the drive that holds iCloud Drive: iCloud keeps a staging copy too while it downloads (~1.7x).
+    if (!info.here && !info.downloading && !info.enoughSpace) {
+      throw vaultError("disk-full", `Ổ ${info.drive} còn ${formatBytes(info.free)} trống, cần khoảng ${formatBytes(info.need)} trong lúc ${info.provider} tải video về.`);
+    }
+    const r = await v.fetchCloudVideo(itemId, { keep: Boolean(keep) });
+    statsCache = null;
+    await broadcast();
+    if (r.cancelled) throw vaultError("cancelled", "Đã huỷ tải.");
+    if (!r.ok) throw vaultError("download-failed", `${info.provider} không tải video về được${r.error ? ` (${String(r.error).slice(0, 120)})` : ""}. Kiểm tra mạng và ${info.provider} rồi thử lại.`);
+    return { here: Boolean(r.here), kept: Boolean(r.kept) };
+  });
+  handle("vault:cloudCancel", async ({ id }) => ({ stopped: Boolean(await requireVault().cancelBringVideo(String(id || ""))) }));
+  handle("vault:cloudKeep", async ({ id, keep }) => {
+    const r = await requireOpen().keepCloudVideo(String(id || ""), Boolean(keep));
+    statsCache = null;
+    await broadcast();
+    return r;
+  });
+  // The player shows a Kho video (id) or nothing (""): the one it shows is never freed meanwhile.
+  handle("vault:holdCloud", async ({ id = "" }) => {
+    if (vault && vault.holdCloudVideo) vault.holdCloudVideo(String(id || ""));
+    return {};
+  });
+
+  // ---- Kho trên iCloud GĐ5: videos in the clear in iCloud Drive brought into the Kho on the cloud drive --------
+  // A folder of iCloud Drive (not the Kho, nothing under a "." folder such as .Trash) -> its videos are imported into
+  // the cloud drive one at a time (vault-jobs: download, encrypt, rename in, free; the original deleted in iCloud
+  // once the encrypted copy is up, when asked).
+  function cloudImportEntry() {
+    const v = requireOpen();
+    const entry = v.cloudEntry ? v.cloudEntry() : null;
+    if (!entry || !entry.vault || !entry.cloud) throw vaultError("no-cloud", "Kho chưa có ổ iCloud Drive dùng được lúc này (Cài đặt › Kho riêng).");
+    return { v, entry };
+  }
+  const inCloudRoot = (entry, p) => store.samePath(p, entry.cloud.root) || store.isInside(p, entry.cloud.root);
+  const hiddenPart = (root, p) => path.relative(root, p).split(/[\\/]/).some((seg) => seg.startsWith("."));
+
+  handle("vault:pickCloudFolder", async () => {
+    const { v, entry } = cloudImportEntry();
+    const w = ctx.getMainWindow();
+    const result = await dialog.showOpenDialog(w, { title: `Chọn thư mục trong ${entry.cloud.provider} để đưa vào Kho`, defaultPath: entry.cloud.root, properties: ["openDirectory"] });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    const dir = path.resolve(result.filePaths[0]);
+    if (!inCloudRoot(entry, dir)) throw vaultError("not-cloud", `Thư mục này không nằm trong ${entry.cloud.provider}. Video trên ổ của máy thì dùng "Chuyển vào Kho".`);
+    if (v.contains(dir)) throw vaultError("inside-vault", "Thư mục này nằm trong Kho.");
+    return { dir };
+  });
+
+  handle("vault:cloudImportPlan", async ({ dir = "" } = {}) => {
+    const { v, entry } = cloudImportEntry();
+    const folder = path.resolve(String(dir || ""));
+    if (!dir || !inCloudRoot(entry, folder)) throw vaultError("not-cloud", `Chọn một thư mục trong ${entry.cloud.provider}.`);
+    if (v.contains(folder)) throw vaultError("inside-vault", "Thư mục này nằm trong Kho.");
+    if (!ctx.scanVideoFolder) throw vaultError("unavailable", "Không đọc được thư mục này.");
+    // Names, sizes and cloud states only: nothing is read (each file only on the cloud would come down whole).
+    const scan = await ctx.scanVideoFolder(folder);
+    const name = path.basename(folder) || entry.cloud.provider;
+    const files = (scan.videos || [])
+      .filter((x) => !hiddenPart(folder, x.path) && !v.contains(x.path))
+      .map((x) => ({
+        path: x.path, name: x.name, title: path.basename(x.name, path.extname(x.name)), size: Number(x.size) || 0,
+        sub: x.folder ? x.folder.split(/[\\/]/).filter(Boolean).join(" › ") : "", only: x.cloud ? x.cloud.only !== false : false,
+        subtitles: x.subtitlePath ? [x.subtitlePath] : []
+      }));
+    const space = await freeFor(folder);
+    const drive = path.parse(folder).root.replace(/\\$/, "");
+    return { dir: folder, name, provider: entry.cloud.provider, files, truncated: Boolean(scan.truncated), drive, free: space ? space.free : null, reserve: jobs._cloudReserve(folder) };
+  });
+
+  handle("vault:cloudImport", async ({ files = [], deleteOriginal = true, format = "keep", quality } = {}) => {
+    const { v, entry } = cloudImportEntry();
+    session.touch();
+    const clean = (Array.isArray(files) ? files : [])
+      .filter((f) => f && typeof f.path === "string" && path.isAbsolute(f.path))
+      .filter((f) => inCloudRoot(entry, path.resolve(f.path)) && !hiddenPart(entry.cloud.root, path.resolve(f.path)) && !v.contains(f.path) && fs.existsSync(f.path))
+      .map((f) => ({
+        path: path.resolve(f.path),
+        size: Number(f.size) || 0,
+        title: typeof f.title === "string" ? f.title.slice(0, 300) : "",
+        group: typeof f.group === "string" ? f.group.trim().slice(0, 200) : "",
+        subtitles: (f.subtitles || []).filter((s) => typeof s === "string" && path.isAbsolute(s)),
+        memberId: entry.id,
+        memberNote: `Từ ${entry.cloud.provider}, vào Kho trên ${entry.cloud.provider}`
+      }));
+    if (!clean.length) throw vaultError("nothing", `Không có video nào trong ${entry.cloud.provider} để đưa vào Kho.`);
+    const q = QUALITIES.includes(quality) ? quality : settings().vaultQuality || "visual";
+    const fmt = FORMATS.includes(format) ? format : "keep";
+    const jobIds = jobs.enqueueImport(clean, { deleteOriginal: Boolean(deleteOriginal), purge: false, format: fmt, quality: q });
+    log("info", `cloud: ${jobIds.length} video(s) from ${entry.cloud.provider} queued into the Kho there (originals ${deleteOriginal ? "deleted once up" : "kept"})`);
+    return { jobIds };
+  });
   // The player shows a staging copy (job id) or lets it go (""); letting go deletes it if its job is done.
   handle("vault:holdStaging", async ({ jobId = "" }) => {
     const job = jobId ? stagingJob(String(jobId)) : null;

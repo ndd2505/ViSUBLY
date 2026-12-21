@@ -174,6 +174,11 @@ const IN_USE_MS = 60 * 1000;
 // Kho trên iCloud GĐ3: <cloud drive's live folder>/cloud-moves.json, the videos put on the cloud drive whose upload is
 // not confirmed yet: [{ id, from, at, freed }] (from: the drive whose old copy goes once it is up, "" for a rename).
 const CLOUD_MOVES = "cloud-moves.json";
+// GĐ4: <live folder>/cloud-views.json, the videos downloaded only to be watched here: [{ id, at }]. Each is freed
+// again ("Free up space") once the player let it go and nothing read it for IN_USE_MS (settleCloudViews).
+const CLOUD_VIEWS = "cloud-views.json";
+// Downloaded in the background ("Tải nền") and not watched yet: kept this long after it came down.
+const VIEW_WAIT_MS = 30 * 60 * 1000;
 
 /** Every file under dir: a directory listing only, no file is opened (safe on files only on the cloud). */
 async function listFiles(dir, out = []) {
@@ -197,7 +202,8 @@ class VaultSet {
    * @param {(dir: string) => boolean} [o.isFailing]  Windows says this disk is failing (GĐ4)
    * @param {object} [o.cloud]  Kho trên iCloud (GĐ2): rootOf(dir) -> { provider, dir } | null (sync), liveDir(id, dir),
    *   tree(dir) -> [{ path, cloudOnly, pinned }] | null, states(paths) -> Map(path -> { exists, cloudOnly, pinned }),
-   *   setPin(paths, pinned, { flat })
+   *   setPin(paths, pinned, { flat }); GĐ3-4: download(file), cancelDownload(file), info(file), downloading(file),
+   *   progress(file, total) -> { bytes, total } | null, setPinState(paths, "unspecified" | "pinned" | "unpinned")
    */
   constructor({ entries, copiesDir = "", adminKey = null, log = null, sameDrive = null, sameVolume = null, isFailing = null, cloud = null }) {
     this.entries = entries;
@@ -206,6 +212,10 @@ class VaultSet {
     this.cloudTrees = new Map(); // member id -> { at, videos: Map(item id -> { path, cloudOnly, size }) }
     this.cloudPending = new Map(); // cloud member id -> Set(item ids) put there, upload not confirmed (GĐ3)
     this.cloudMovesChain = Promise.resolve();
+    this.cloudViewing = new Map(); // cloud member id -> Set(item ids) downloaded only to be watched (GĐ4)
+    this.cloudViewsChain = Promise.resolve();
+    this.cloudHeld = ""; // the item the player shows (its video is never freed meanwhile)
+    this.cloudFetching = new Set(); // items fetchCloudVideo is bringing down now: the settle leaves them alone
     this.settling = null;
     this.itemMap = new Map(); // item id -> entry
     this.isVaultSet = true;
@@ -584,6 +594,7 @@ class VaultSet {
   async prepare() {
     for (const e of this.present()) if (e.cloud) await this.keepCloudLocal(e).catch((error) => this._log("warn", `cloud pins: ${error.message}`));
     for (const e of this.present()) if (e.cloud) this.cloudPending.set(e.id, new Set((await this.cloudMoves(e)).map((m) => m.id)));
+    for (const e of this.present()) if (e.cloud) this.cloudViewing.set(e.id, new Set((await this.cloudViews(e)).map((v) => v.id)));
     await this.syncLock();
     await this.syncFolders();
     await this.writeCopies();
@@ -763,7 +774,7 @@ class VaultSet {
       if (cloudFileKind(entry.dir, f.path) !== "video") continue;
       const id = path.basename(path.dirname(f.path));
       const prev = videos.get(id);
-      if (!prev || (f.size || 0) > prev.size) videos.set(id, { path: f.path, cloudOnly: Boolean(f.cloudOnly), size: f.size || 0 });
+      if (!prev || (f.size || 0) > prev.size) videos.set(id, { path: f.path, cloudOnly: Boolean(f.cloudOnly), pinned: Boolean(f.pinned), size: f.size || 0 });
     }
     this.cloudTrees.set(entry.id, { at: Date.now(), videos });
     for (const v of videos.values()) if (!v.cloudOnly) this.cloudLocal.set(v.path.toLowerCase(), Date.now());
@@ -1039,15 +1050,26 @@ class VaultSet {
     for (const e of this.present()) {
       let list = await e.vault.listItems(opts);
       if (e.cloud) {
-        // cloud: { provider, only, uploading }: the video is only on the cloud (null: its state could not be read);
-        // uploading: put there by "Đẩy lên iCloud", iCloud has not confirmed it is up yet (GĐ3).
+        // cloud: { provider, only, uploading, kept, downloading }: the video is only on the cloud (null: its state could
+        // not be read); uploading: put there by "Đẩy lên iCloud", iCloud has not confirmed it is up yet (GĐ3); kept:
+        // pinned, "Giữ trên máy này" (GĐ4); downloading: coming down now (Phát, "Tải về máy này", "Kéo về").
         const pending = this.cloudPending.get(e.id) || new Set();
+        const c = this.o.cloud;
         let videos = await this.cloudVideos(e).catch(() => new Map());
         // An item newer than the kept tree (just put there): read the tree again rather than call it unknown.
         if (list.some((it) => !it.broken && !videos.has(it.id))) videos = await this.cloudVideos(e, { fresh: true }).catch(() => videos);
         list = list.map((it) => {
           const v = videos.get(it.id);
-          return { ...it, cloud: { provider: e.cloud.provider, only: v ? v.cloudOnly : null, uploading: pending.has(it.id) } };
+          return {
+            ...it,
+            cloud: {
+              provider: e.cloud.provider,
+              only: v ? v.cloudOnly : null,
+              uploading: pending.has(it.id),
+              kept: v ? v.pinned : null,
+              downloading: Boolean(v && c && c.downloading && c.downloading(v.path))
+            }
+          };
         });
       }
       this._remember(e, list);
@@ -1408,7 +1430,8 @@ class VaultSet {
 
   /**
    * The videos put on a cloud drive whose every file is up now: the video is freed on this PC, then the old copy is
-   * deleted. One run at a time. Returns { waiting: [ids], done: [ids], unknown: boolean } (unknown: no state read).
+   * deleted. Videos downloaded only to be watched are freed again (GĐ4). One run at a time. Returns { waiting: [ids],
+   * done: [ids], unknown: boolean (no state read), views: [ids of watched videos freed] }.
    */
   settleCloudMoves() {
     if (this.settling) return this.settling;
@@ -1419,7 +1442,8 @@ class VaultSet {
   }
 
   async _settleCloudMoves() {
-    const out = { waiting: [], done: [], unknown: false };
+    const out = { waiting: [], done: [], unknown: false, views: [] };
+    await this._settleCloudViews(out).catch((error) => this._log("warn", `cloud: settle watched videos: ${error.message}`));
     const c = this.o.cloud;
     for (const e of this.present()) {
       if (!e.cloud) continue;
@@ -1469,6 +1493,9 @@ class VaultSet {
             continue;
           }
         }
+        // GĐ5: an original brought into the Kho goes only now that its encrypted copy is up (an item deleted meanwhile
+        // is "gone" above: its original stays).
+        if (Array.isArray(m.deleteSource) && m.deleteSource.length) out.sources = (out.sources || 0) + (await this._deleteSources(m.deleteSource));
         gone.add(m.id);
         out.done.push(m.id);
       }
@@ -1507,6 +1534,10 @@ class VaultSet {
     const c = this.o.cloud;
     if (!c || !c.download) return { ok: false, error: "Không tải được video từ mây trên máy này." };
     const file = await this._videoPath(e, id);
+    // "Unspecified" first: a video freed before is "unpinned", and iCloud would free it again right after (GĐ4).
+    if (c.setPinState) {
+      await c.setPinState([file], "unspecified").catch((error) => this._log("warn", `cloud: pin state before a download: ${error.message}`));
+    }
     const r = await c.download(file);
     this.cloudTrees.delete(e.id);
     if (!r || !r.ok) return r || { ok: false, error: "download" };
@@ -1531,6 +1562,293 @@ class VaultSet {
     this.cloudLocal.delete(file.toLowerCase());
     this.cloudTrees.delete(e.id);
     await this.o.cloud.setPin([file], false).catch((error) => this._log("warn", `cloud: free after a cancelled pull failed: ${error.message}`));
+  }
+
+  // ---- GĐ5: videos in the clear in iCloud Drive brought into the Kho on the cloud drive ---------------------
+  // An import whose original is in a sync root: the original comes down first if it is only on the cloud
+  // (bringSourceHere: the whole file, a %, cancellable), is encrypted (into the cloud drive's live folder when the new
+  // item goes there, then renamed in), and is freed at once (freeSource). An item put on a cloud drive this way is
+  // noted like a push (cloud-moves.json, noteCloudImport): once iCloud has every file, the settle frees the video
+  // and, when asked, deletes the original inside iCloud Drive (iCloud keeps it 30 days in Recently Deleted on
+  // iCloud.com). Never the Windows Recycle Bin: a plain copy would stay on this PC (measured 21/12).
+
+  /** A file inside a sync root: { provider, only: true / false / null (not read) }; null when it is not in one. */
+  async sourceCloud(file) {
+    const c = this.o.cloud;
+    const root = c && c.rootOf ? c.rootOf(file) : null;
+    if (!root) return null;
+    const st = c.states ? (await c.states([file]).catch(() => new Map())).get(file) : null;
+    return { provider: root.provider || "iCloud Drive", only: !st || st.unknown ? null : Boolean(st.cloudOnly) };
+  }
+
+  /** The original of an import comes down (pin state "unspecified" first: one freed before would be freed again). */
+  async bringSourceHere(file) {
+    const c = this.o.cloud;
+    if (!c || !c.download) return { ok: false, error: "Không tải được file từ mây trên máy này." };
+    if (c.setPinState) {
+      await c.setPinState([file], "unspecified").catch((error) => this._log("warn", `cloud: pin state before an original's download: ${error.message}`));
+    }
+    const r = await c.download(file);
+    if (!r || !r.ok) return r || { ok: false, error: "download" };
+    // iCloud may say it is done a moment before the file's attributes do.
+    for (let i = 0; i < 20; i += 1) {
+      const s = await this.sourceCloud(file);
+      if (!s || s.only === false) return r;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return { ok: false, error: "Tải xong nhưng file vẫn chưa có trên máy." };
+  }
+
+  cancelSourceDownload(file) {
+    const c = this.o.cloud;
+    return Boolean(c && c.cancelDownload && c.cancelDownload(file));
+  }
+
+  async sourceProgress(file, total) {
+    const c = this.o.cloud;
+    return c && c.progress ? c.progress(file, total) : null;
+  }
+
+  /** The original of an import goes back to the cloud only (its room on this PC comes back). Only in a sync root. */
+  async freeSource(file) {
+    const c = this.o.cloud;
+    if (!c || !c.setPin || !(c.rootOf && c.rootOf(file))) return false;
+    const r = await c.setPin([file], false).catch((error) => ({ failed: 1, error }));
+    if (r && r.failed) {
+      this._log("warn", `cloud: freeing the original of an import failed (${(r.error && r.error.message) || "unpin"})`);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Before the commit of an import into cloud drive memberId: noted like a push (the settle waits for iCloud).
+   * deleteSource: originals (video, its own subtitle files) deleted inside their sync root once it is up.
+   */
+  noteCloudImport(memberId, id, deleteSource = []) {
+    const entry = this.entries.find((e) => e.id === memberId);
+    if (!entry || !entry.cloud) return Promise.resolve();
+    const c = this.o.cloud;
+    const del = (deleteSource || []).filter((p) => typeof p === "string" && path.isAbsolute(p) && c && c.rootOf && c.rootOf(p));
+    return this._editCloudMoves(entry, (list) => [...list.filter((m) => m.id !== id), { id, from: "", at: new Date().toISOString(), ...(del.length ? { deleteSource: del } : {}) }]);
+  }
+
+  /** The originals of an import that is up now: deleted inside their sync root (never anywhere else). */
+  async _deleteSources(paths) {
+    const c = this.o.cloud;
+    let deleted = 0;
+    for (const p of paths || []) {
+      if (typeof p !== "string" || !(c && c.rootOf && c.rootOf(p))) continue;
+      try {
+        if (fs.existsSync(p)) {
+          await fsp.rm(p, { force: true });
+          deleted += 1;
+        }
+      } catch (error) {
+        this._log("warn", `cloud: an original was not deleted (${error.code || error.message}); it stays`);
+      }
+    }
+    if (deleted) this._log("info", `cloud: ${deleted} original file(s) deleted in the cloud after their encrypted copy went up`);
+    return deleted;
+  }
+
+  // ---- watching a video of a cloud drive (GĐ4) -------------------------------------------------------------
+  // Phát on a video only on the cloud downloads it first (fetchCloudVideo: the whole file, iCloud never streams; a %
+  // from iCloud's staging copy when it can be read). "Giữ trên máy này" pins it afterwards: iCloud keeps it. Else it
+  // is noted in <live folder>/cloud-views.json and freed again once the player let it go (holdCloudVideo) and
+  // nothing read it for IN_USE_MS (settleCloudViews, every 15 s with the GĐ3 settle, also after a restart).
+
+  _cloudViewsFile(entry) {
+    return path.join(entry.vault.liveDir, CLOUD_VIEWS);
+  }
+
+  /** The videos of cloud drive entry downloaded only to be watched: [{ id, at, doneAt, watched }]. */
+  async cloudViews(entry) {
+    if (!entry || !entry.cloud || !entry.vault) return [];
+    try {
+      const list = JSON.parse(await fsp.readFile(this._cloudViewsFile(entry), "utf8"));
+      return Array.isArray(list) ? list.filter((v) => v && store.ITEM_ID_RE.test(String(v.id))) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  _editCloudViews(entry, fn) {
+    const run = this.cloudViewsChain.then(async () => {
+      const list = await this.cloudViews(entry);
+      const next = fn(list) || list;
+      if (next.length || list.length) {
+        await fsp.mkdir(entry.vault.liveDir, { recursive: true });
+        await store.writeFileAtomic(this._cloudViewsFile(entry), JSON.stringify(next));
+      }
+      this.cloudViewing.set(entry.id, new Set(next.map((v) => v.id)));
+      return next;
+    });
+    this.cloudViewsChain = run.catch(() => {});
+    return run;
+  }
+
+  /** Videos downloaded only to be watched, to be freed again (every cloud drive). */
+  cloudViewIds() {
+    const out = new Set();
+    for (const set of this.cloudViewing.values()) for (const id of set) out.add(id);
+    return out;
+  }
+
+  /** The player shows item id, or nothing (""): the video it shows is never freed meanwhile. */
+  holdCloudVideo(id) {
+    this.cloudHeld = store.ITEM_ID_RE.test(String(id || "")) ? String(id) : "";
+    const held = this.cloudHeld;
+    if (!held || !this.cloudViewIds().has(held)) return;
+    // Watched now: once the player lets it go, it is freed without the wait for a background download.
+    for (const e of this.present()) {
+      if (e.cloud && (this.cloudViewing.get(e.id) || new Set()).has(held)) {
+        this._editCloudViews(e, (list) => list.map((v) => (v.id === held ? { ...v, watched: true } : v))).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * For the Phát dialog: { cloud, provider, here, kept, downloading, size, drive, free, need, estimateSec,
+   * enoughSpace }. drive / free / need: the drive that holds iCloud Drive, ~1.7x the video while iCloud downloads it.
+   */
+  async cloudVideoInfo(id) {
+    const e = this._find(id);
+    if (!e || !e.cloud) return { cloud: false, here: true };
+    const c = this.o.cloud;
+    const file = await this._videoPath(e, id);
+    const info = c && c.info ? await c.info(file).catch(() => null) : null;
+    const known = (await this.cloudVideos(e).catch(() => new Map())).get(id);
+    const here = Boolean(info && info.exists && !info.cloudOnly && !info.unknown);
+    return {
+      cloud: true,
+      provider: e.cloud.provider,
+      here,
+      kept: Boolean(known && known.pinned),
+      downloading: Boolean(c && c.downloading && c.downloading(file)),
+      size: (info && info.size) || (known && known.size) || 0,
+      drive: (info && info.drive) || "",
+      free: info && info.free != null ? info.free : null,
+      need: (info && info.need) || 0,
+      estimateSec: (info && info.estimateSec) || 0,
+      enoughSpace: !info || info.enoughSpace !== false
+    };
+  }
+
+  /** While a video of a cloud drive comes down: { downloading, bytes, total } (bytes null: iCloud does not say). */
+  async cloudVideoProgress(id) {
+    const e = this._find(id);
+    if (!e || !e.cloud) return { downloading: false, bytes: null, total: 0 };
+    const c = this.o.cloud;
+    const file = await this._videoPath(e, id);
+    const downloading = Boolean(c && c.downloading && c.downloading(file));
+    const known = (await this.cloudVideos(e).catch(() => new Map())).get(id);
+    const total = (known && known.size) || 0;
+    const p = downloading && c.progress ? await c.progress(file, total).catch(() => null) : null;
+    return { downloading, bytes: p ? p.bytes : null, total: (p && p.total) || total };
+  }
+
+  /**
+   * Phát / "Tải về máy này": downloads the video of item id to watch it on this PC. keep: pinned afterwards ("Giữ
+   * trên máy này"); else noted (before it comes down: a quit meanwhile still frees it) and freed after watching.
+   * Resolves { ok, cancelled, error, here: it was here already, kept }.
+   */
+  async fetchCloudVideo(id, { keep = false } = {}) {
+    const e = this._find(id);
+    if (!e || !e.cloud) return { ok: true, here: true, kept: false };
+    // From before its note is written until it is done: a settle that looked while the download had not started yet
+    // (pin state first) unpinned it a moment later, which stopped iCloud and left it here (iCloud E2E, 21/12).
+    this.cloudFetching.add(id);
+    try {
+      return await this._fetchCloudVideo(e, id, keep);
+    } finally {
+      this.cloudFetching.delete(id);
+    }
+  }
+
+  async _fetchCloudVideo(e, id, keep) {
+    const before = (await this.videoHere(id)) === true;
+    if (!keep && !before) await this._editCloudViews(e, (list) => [...list.filter((v) => v.id !== id), { id, at: new Date().toISOString() }]);
+    const r = await this.bringVideoHere(id);
+    if (!r || !r.ok) return { ...(r || { ok: false, error: "download" }), here: false, kept: false };
+    if (keep) await this.keepCloudVideo(id, true);
+    else if (!before) await this._editCloudViews(e, (list) => list.map((v) => (v.id === id ? { ...v, doneAt: Date.now() } : v)));
+    this.cloudTrees.delete(e.id);
+    return { ok: true, here: before, kept: keep };
+  }
+
+  /**
+   * keep true: "Giữ trên máy này" (pinned: iCloud keeps it, ViSUBLY never frees it). keep false: "Giải phóng trên máy
+   * này" ("Free up space": the video goes back to the cloud only, its room on this PC comes back in a few seconds).
+   */
+  async keepCloudVideo(id, keep) {
+    const e = this._find(id);
+    if (!e || !e.cloud) throw vaultError("not-cloud", "Video này không ở trên ổ mây.");
+    const c = this.o.cloud;
+    if (!c || !c.setPin) throw vaultError("no-helper", "Máy này chưa đổi được trạng thái iCloud của video.");
+    const file = await this._videoPath(e, id);
+    if (keep) {
+      if ((await this.videoHere(id)) !== true) throw vaultError("cloud-only", "Video này chưa có trên máy: tải về trước.");
+    } else {
+      if (this.cloudPendingIds().has(id)) throw vaultError("uploading", `Video đang được tải lên ${e.cloud.provider}: tải lên xong sẽ tự giải phóng.`);
+      const use = this.readers.get(id);
+      if (this.cloudHeld === id || (use && use.open > 0)) throw vaultError("in-use", "Video đang được xem: đóng trình phát rồi thử lại.");
+      if (c.downloading && c.downloading(file)) throw vaultError("busy", "Video đang được tải về: huỷ tải trước.");
+    }
+    const r = await c.setPin([file], Boolean(keep)).catch((error) => ({ failed: 1, error }));
+    if (r && r.failed) throw vaultError("pin-failed", `${e.cloud.provider} không nhận lệnh${r.error ? ` (${String(r.error.message).slice(0, 80)})` : ""}: thử lại sau.`);
+    if (!keep) this.cloudLocal.delete(file.toLowerCase());
+    await this._editCloudViews(e, (list) => list.filter((v) => v.id !== id));
+    this.cloudTrees.delete(e.id);
+    return { kept: Boolean(keep) };
+  }
+
+  /** Frees the videos downloaded to be watched that nothing shows or reads any more. Adds their ids to out.views. */
+  async _settleCloudViews(out) {
+    const c = this.o.cloud;
+    if (!c || !c.setPin) return;
+    for (const e of this.present()) {
+      if (!e.cloud) continue;
+      const list = await this.cloudViews(e);
+      if (!list.length) continue;
+      const drop = new Set();
+      for (const v of list) {
+        if (!fs.existsSync(e.vault.itemDir(v.id))) {
+          drop.add(v.id); // deleted, or pulled down to another drive meanwhile
+          continue;
+        }
+        if (this.cloudHeld === v.id || this.cloudFetching.has(v.id) || this.inUse(v.id) || this.cloudPendingIds().has(v.id)) continue;
+        if (!v.watched && v.doneAt && Date.now() - v.doneAt < (this.o.viewWaitMs ?? VIEW_WAIT_MS)) continue;
+        let file;
+        try {
+          file = await this._videoPath(e, v.id);
+        } catch {
+          drop.add(v.id);
+          continue;
+        }
+        if (c.downloading && c.downloading(file)) continue;
+        // Pinned since (Explorer's "Always keep on this device"): the user's choice stays.
+        const st = c.states ? (await c.states([file]).catch(() => new Map())).get(file) : null;
+        if (st && st.pinned) {
+          drop.add(v.id);
+          continue;
+        }
+        // Looked again after that wait: a fetch or the player may have taken it meanwhile.
+        if (this.cloudHeld === v.id || this.cloudFetching.has(v.id) || (c.downloading && c.downloading(file))) continue;
+        const r = await c.setPin([file], false).catch((error) => ({ failed: 1, error }));
+        if (r && r.failed) {
+          this._log("warn", `cloud: freeing a watched video failed (${(r.error && r.error.message) || "unpin"})`);
+          continue;
+        }
+        this.cloudLocal.delete(file.toLowerCase());
+        drop.add(v.id);
+        out.views.push(v.id);
+      }
+      if (drop.size) {
+        await this._editCloudViews(e, (now) => now.filter((v) => !drop.has(v.id)));
+        this.cloudTrees.delete(e.id);
+      }
+    }
   }
 
   async readThumb(id) {

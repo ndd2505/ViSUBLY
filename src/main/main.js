@@ -664,6 +664,11 @@ const vaultApi = gotSingleInstanceLock
         }
       },
       cloudCancelDownload: (file) => cloudFiles.cancelDownload(file),
+      // GĐ4 "xem video trên mây": room needed, download running, how far (iCloud's staging copy), pin state as such.
+      cloudInfo: (file) => cloudFiles.info(file),
+      cloudDownloading: (file) => cloudFiles.downloading(file),
+      cloudProgress: (file, total) => cloudFiles.progress(file, total),
+      cloudSetPinState: (paths, pinState, opts) => cloudFiles.setPinState(paths, pinState, opts),
       decodeSubtitle: decodeSubtitleBuffer,
       scanVideoFolder: (dir) => scanVideoFolder(dir, { recursive: true }),
       findSubtitle: (videoPath) => findMatchingSubtitleFile(videoPath),

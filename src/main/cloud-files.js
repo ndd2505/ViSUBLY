@@ -7,6 +7,7 @@
 
 const childProcess = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const NOT_LOCAL = 0x1000 | 0x40000 | 0x400000; // OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
@@ -83,6 +84,21 @@ function downloadNeeds(size) {
   return { bytes: Math.ceil(bytes * STAGE_FACTOR) + STAGE_MARGIN, seconds: Math.ceil(bytes / ESTIMATE_BYTES_PER_SEC) + 2 };
 }
 
+/**
+ * Where iCloud for Windows writes a download (measured 21/12, 40 MB): it grows in <iCloud Drive>Cache\Apple Inc\
+ * CloudKit\iCloudDrive\MMCS\tmpm-0x… (D:\iCloudDrive -> D:\iCloudDriveCache), is renamed whole to
+ * iCloudDriveAppData\Staging\<guid>.bin (same birth time) and copied in place in the last ~0.5-2 s; the file
+ * itself stays empty until then. iCloud's own folders: they may move with a version, so they only give a % and are
+ * looked up each time. Both bases: next to iCloud Drive, and in the user folder.
+ */
+const ICLOUD_STAGES = [["CloudKit", "iCloudDrive", "MMCS"], ["iCloudDriveAppData", "Staging"]];
+const STAGE_NAME_RE = /^tmpm-|\.bin$/i;
+function icloudStagingDirs(root) {
+  if (!root || !/icloud/i.test(String(root.provider || "") + String(root.id || ""))) return [];
+  const bases = [`${String(root.dir).replace(/[\\/]+$/, "")}Cache`, path.join(os.homedir(), "iCloudDriveCache")];
+  return bases.flatMap((base) => ICLOUD_STAGES.map((tail) => path.join(base, "Apple Inc", ...tail)));
+}
+
 /** PowerShell fallback (no helper): attributes of one file. null when they cannot be read. */
 function powershellAttributes(filePath, execFile = childProcess.execFile) {
   return new Promise((resolve) => {
@@ -103,7 +119,8 @@ function powershellAttributes(filePath, execFile = childProcess.execFile) {
  */
 function createCloudFiles({
   helperPath = "", platform = process.platform, execFile = childProcess.execFile, spawn = childProcess.spawn,
-  exists = fs.existsSync, statfs = (p) => fs.promises.statfs(p), log = () => {}, now = Date.now, rootsTtl = 5 * 60 * 1000
+  exists = fs.existsSync, statfs = (p) => fs.promises.statfs(p), log = () => {}, now = Date.now, rootsTtl = 5 * 60 * 1000,
+  stagingDirs = icloudStagingDirs
 } = {}) {
   let roots = null;
   let rootsAt = 0;
@@ -237,6 +254,74 @@ function createCloudFiles({
     return { files: done ? Number(done.files) || 0 : wanted.length, failed: failed.length };
   }
 
+  /**
+   * Sets the pin state as such (Kho trên iCloud GĐ4): "unspecified" before a video is downloaded to be watched, so
+   * a video freed earlier ("unpinned") is not freed again by iCloud while it plays. Resolves { files, failed }.
+   */
+  async function setPinState(paths, pinState, { flat = false } = {}) {
+    if (!["unspecified", "pinned", "unpinned"].includes(pinState)) throw new Error(`pin state ${pinState}`);
+    await loadRoots();
+    const wanted = [...new Set((paths || []).map(String).filter((p) => rootOfSync(p)))];
+    if (!wanted.length) return { files: 0, failed: 0 };
+    if (!hasHelper()) throw new Error("no helper");
+    const args = ["cloud-pinstate", "--state", pinState, "--stdin"];
+    if (flat) args.push("--flat");
+    const lines = await runHelper(args, `${wanted.join("\n")}\n`, 60000);
+    const done = lines.find((l) => l.type === "done");
+    const failed = lines.filter((l) => l.type === "pin" && !l.ok);
+    if (failed.length) log("warn", `cloud: pin state ${pinState} failed for ${failed.length} of ${wanted.length} (${failed[0].hresult})`);
+    return { files: done ? Number(done.files) || 0 : wanted.length, failed: failed.length };
+  }
+
+  /**
+   * How far a download of filePath got: { bytes, total } from iCloud's copy in the making (MMCS, then Staging: see
+   * icloudStagingDirs; the file itself stays empty until the last moment), or null when that cannot be told (no
+   * download running, no such folder, or more than one copy being written that could be this one). Once found the
+   * copy is followed by its birth time, which its rename from MMCS to Staging keeps. total: the file's size, known by the caller.
+   */
+  async function progress(filePath, total = 0) {
+    const job = downloads.get(String(filePath).toLowerCase());
+    if (!job) return null;
+    const root = rootOfSync(filePath);
+    const dirs = root ? stagingDirs(root) : [];
+    const found = [];
+    let looked = false;
+    for (const dir of dirs) {
+      let names;
+      try {
+        names = await fs.promises.readdir(dir);
+      } catch {
+        continue;
+      }
+      looked = true;
+      for (const name of names) {
+        if (!STAGE_NAME_RE.test(name)) continue;
+        try {
+          const st = await fs.promises.stat(path.join(dir, name));
+          // Written since this download began (the clocks of one PC; 2 s of slack), never bigger than the file. Not by
+          // birth: after a cancel iCloud goes on from the copy it had begun (measured 21/12), born before this one.
+          if (st.isFile() && st.mtimeMs >= job.startedAt - 2000 && (!total || st.size <= total)) found.push({ birth: st.birthtimeMs, size: st.size });
+        } catch {
+          // renamed or gone meanwhile
+        }
+      }
+    }
+    if (!looked) return null;
+    if (job.stageBirth != null) {
+      const mine = found.find((f) => Math.abs(f.birth - job.stageBirth) < 1);
+      // In neither folder: iCloud is copying it in place (the last moment).
+      return { bytes: mine ? mine.size : total, total };
+    }
+    if (found.length !== 1) return null;
+    job.stageBirth = found[0].birth;
+    return { bytes: found[0].size, total };
+  }
+
+  /** A download of this file is running now. */
+  function downloading(filePath) {
+    return downloads.has(String(filePath).toLowerCase());
+  }
+
   /** For seek-preview.js: the attributes of a file (null when they cannot be read). */
   async function attributes(filePath) {
     if (hasHelper()) {
@@ -357,7 +442,7 @@ function createCloudFiles({
     return (await loadRoots()).slice();
   }
 
-  return { enabled, loadRoots, roots: roots_, rootOf, rootOfSync, states, tree, setPin, info, attributes, download, cancelDownload, busy, dispose };
+  return { enabled, loadRoots, roots: roots_, rootOf, rootOfSync, states, tree, setPin, setPinState, info, attributes, download, cancelDownload, busy, downloading, progress, dispose };
 }
 
 function parseLines(text) {
@@ -373,4 +458,4 @@ function parseLines(text) {
   return out;
 }
 
-module.exports = { createCloudFiles, parseSyncRoots, downloadNeeds, guessRoot, NOT_LOCAL, PINNED, STAGE_FACTOR, STAGE_MARGIN };
+module.exports = { createCloudFiles, parseSyncRoots, downloadNeeds, guessRoot, icloudStagingDirs, NOT_LOCAL, PINNED, STAGE_FACTOR, STAGE_MARGIN };

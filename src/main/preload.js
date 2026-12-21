@@ -268,6 +268,17 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     setPlayback: (active) => ipcRenderer.invoke("vault:setPlayback", { active }),
     // "Đang chờ mã hoá": the player holds a staging copy (job id) or lets it go ("").
     holdStaging: (jobId) => ipcRenderer.invoke("vault:holdStaging", { jobId: jobId || "" }),
+    // Kho trên iCloud GĐ4: watch a video only on the cloud (downloaded first), keep it here or free it again.
+    cloudInfo: (id) => ipcRenderer.invoke("vault:cloudInfo", { id }),
+    cloudFetch: (id, keep) => ipcRenderer.invoke("vault:cloudFetch", { id, keep: Boolean(keep) }),
+    cloudCancel: (id) => ipcRenderer.invoke("vault:cloudCancel", { id }),
+    cloudProgress: (id) => ipcRenderer.invoke("vault:cloudProgress", { id }),
+    cloudKeep: (id, keep) => ipcRenderer.invoke("vault:cloudKeep", { id, keep: Boolean(keep) }),
+    holdCloud: (id) => ipcRenderer.invoke("vault:holdCloud", { id: id || "" }),
+    // Kho trên iCloud GĐ5: a folder of iCloud Drive into the Kho there.
+    pickCloudFolder: () => ipcRenderer.invoke("vault:pickCloudFolder"),
+    cloudImportPlan: (dir) => ipcRenderer.invoke("vault:cloudImportPlan", { dir }),
+    cloudImport: (payload) => ipcRenderer.invoke("vault:cloudImport", payload || {}),
     touch: () => ipcRenderer.invoke("vault:touch"),
     onState: subscribe("vault:state"),
     onJobs: subscribe("vault:jobs"),

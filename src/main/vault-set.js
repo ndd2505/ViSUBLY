@@ -16,6 +16,14 @@
 //             drive that comes back or goes away while the app runs.
 //   escrow    own PC only: when <userData>/vault-admin.pub exists, the lock also holds the master key sealed
 //             to that key (scripts/vault-admin.js recover). Never added on other PCs.
+//   cloud     Kho trên iCloud (GĐ2): a drive whose folder is inside iCloud Drive (entry.cloud = { provider, root }).
+//             It is exempt from "one Kho per drive" (D:\iCloudDrive sits on D: next to D:\ViSUBLY Vault), needs the
+//             Kho to have a lock, is never the primary and never where a new video goes (videos reach it by
+//             "Đẩy lên iCloud", GĐ3). Its .lock / .tmp live on this PC (o.cloud.liveDir); its folders and small files
+//             are pinned ("Always keep on this device"), its videos not: a video only on the cloud is never read
+//             (openVideo refuses it, the jobs pass it by). o.cloud comes from vault-ipc (cloud-files.js).
+//             GĐ3 "Đẩy lên / Kéo về" (videos to and from it): moveIntoCloud, commitMove, settleCloudMoves,
+//             bringVideoHere below. Nothing is ever renamed out of iCloud Drive: that hangs (measured 21/12).
 "use strict";
 
 const fs = require("node:fs");
@@ -28,6 +36,31 @@ const { vaultError } = vc;
 const STAGE_NAME = /^([0-9a-f]{32})(\.new)?$/;
 const MAX_MEMBERS = 8;
 const MAX_ESCROW = 4;
+// Files of a cloud drive kept on this PC (pinned): everything but the videos. Relative to the vault folder.
+const CLOUD_SMALL_ITEM = /^(meta\.(vsm|json)|thumb\.(vsb|jpg)|preview\.(vsb|mp4)|sub-\d+\.vsb|[^\\/]+\.(srt|vtt)|\.moved-to|\.origin\.json)$/i;
+const ATOMIC_TEMP = /\.tmp-[0-9a-f]{8}$/i;
+// A video of a cloud drive seen on this PC stays "on this PC" in the cache this long (openVideo asks again after).
+const CLOUD_LOCAL_TTL_MS = 30 * 1000;
+const CLOUD_TREE_TTL_MS = 15 * 1000;
+
+/** "iCloud" for "iCloud Drive" (the drive cards say "ổ iCloud"), else the provider's name. */
+function cloudLabel(cloud) {
+  const name = String((cloud && cloud.provider) || "");
+  return /^iCloud Drive$/i.test(name) ? "iCloud" : name || "Mây";
+}
+
+/** What a file of a cloud drive is: "small" (kept here), "video", or "" (skipped: live / temp files). */
+function cloudFileKind(vaultDir, file) {
+  const rel = path.relative(vaultDir, file);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return "";
+  const parts = rel.split(/[\\/]/);
+  const name = parts[parts.length - 1];
+  if (ATOMIC_TEMP.test(name)) return "";
+  if (parts.length === 1) return "small"; // header, header backup, folders
+  if (parts[0] === store.SET_DIR) return "small";
+  if (parts[0] === store.ITEMS_DIR && parts.length === 3 && store.ITEM_ID_RE.test(parts[1])) return CLOUD_SMALL_ITEM.test(name) ? "small" : "video";
+  return "";
+}
 
 // The owner-lock token of a drive that went away while this app held it (dir -> token): when it comes back the
 // lock file on it is still ours, so it is taken back instead of being read as "open in another ViSUBLY".
@@ -119,16 +152,16 @@ const newestCopy = (records) => records.slice().sort((a, b) => String(b.savedAt 
  * Opens dir; a folder that still has its videos (items/) but lost its header gets it back from a copy.
  * pick(records) chooses the copy that belongs there.
  */
-async function openOrRepair(dir, copies, pick, log) {
+async function openOrRepair(dir, copies, pick, log, openOpts = {}) {
   try {
-    return await store.Vault.open(dir);
+    return await store.Vault.open(dir, openOpts);
   } catch (error) {
     if (!["not-vault", "broken"].includes(error.code) || !fs.existsSync(path.join(dir, store.ITEMS_DIR))) throw error;
     const record = newestCopy(pick(copies));
     if (!record) throw error;
     await store.writeHeader(dir, record.header);
     if (log) log("warn", `vault header rebuilt from a copy (${dir})`);
-    return store.Vault.open(dir);
+    return store.Vault.open(dir, openOpts);
   }
 }
 
@@ -138,6 +171,19 @@ const MOVED_MARK = ".moved-to";
 // A copy on its way to another drive: <new drive>/.tmp/<id>.mv (removed by cleanupTemp when a move was cut off).
 const MOVE_STAGE = /^([0-9a-f]{32})\.mv$/;
 const IN_USE_MS = 60 * 1000;
+// Kho trên iCloud GĐ3: <cloud drive's live folder>/cloud-moves.json, the videos put on the cloud drive whose upload is
+// not confirmed yet: [{ id, from, at, freed }] (from: the drive whose old copy goes once it is up, "" for a rename).
+const CLOUD_MOVES = "cloud-moves.json";
+
+/** Every file under dir: a directory listing only, no file is opened (safe on files only on the cloud). */
+async function listFiles(dir, out = []) {
+  for (const d of await fsp.readdir(dir, { withFileTypes: true })) {
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) await listFiles(p, out);
+    else if (d.isFile()) out.push(p);
+  }
+  return out;
+}
 
 class VaultSet {
   /**
@@ -147,11 +193,20 @@ class VaultSet {
    * @param {() => (import("node:crypto").KeyObject|null)} [o.adminKey]  admin public key (own PC only)
    * @param {(level: string, message: string) => void} [o.log]
    * @param {(a: string, b: string) => Promise<boolean>} [o.sameDrive]  tests: temp folders all sit on one drive
+   * @param {(a: string, b: string) => Promise<boolean>} [o.sameVolume]  tests: which temp folders count as one volume
    * @param {(dir: string) => boolean} [o.isFailing]  Windows says this disk is failing (GĐ4)
+   * @param {object} [o.cloud]  Kho trên iCloud (GĐ2): rootOf(dir) -> { provider, dir } | null (sync), liveDir(id, dir),
+   *   tree(dir) -> [{ path, cloudOnly, pinned }] | null, states(paths) -> Map(path -> { exists, cloudOnly, pinned }),
+   *   setPin(paths, pinned, { flat })
    */
-  constructor({ entries, copiesDir = "", adminKey = null, log = null, sameDrive = null, isFailing = null }) {
+  constructor({ entries, copiesDir = "", adminKey = null, log = null, sameDrive = null, sameVolume = null, isFailing = null, cloud = null }) {
     this.entries = entries;
-    this.o = { copiesDir, adminKey, log, sameDrive, isFailing };
+    this.o = { copiesDir, adminKey, log, sameDrive, sameVolume, isFailing, cloud };
+    this.cloudLocal = new Map(); // video file (lower case) -> when it was last seen on this PC
+    this.cloudTrees = new Map(); // member id -> { at, videos: Map(item id -> { path, cloudOnly, size }) }
+    this.cloudPending = new Map(); // cloud member id -> Set(item ids) put there, upload not confirmed (GĐ3)
+    this.cloudMovesChain = Promise.resolve();
+    this.settling = null;
     this.itemMap = new Map(); // item id -> entry
     this.isVaultSet = true;
     this.readers = new Map(); // item id -> { open, at }: a video being played (a move deletes its old copy later)
@@ -165,7 +220,7 @@ class VaultSet {
    * listed in the primary's .set/ are added (new PC, reinstall). Only reads, except a header rebuilt from a copy:
    * the rest of the repairs (lock, folders, copies) wait for prepare(), after acquire().
    */
-  static async open(primaryDir, { members = [], copiesDir = "", adminKey = null, log = null, sameDrive = null, isFailing = null } = {}) {
+  static async open(primaryDir, { members = [], copiesDir = "", adminKey = null, log = null, sameDrive = null, sameVolume = null, isFailing = null, cloud = null } = {}) {
     const local = await readLocalCopies(copiesDir);
     const primary = await openOrRepair(path.resolve(primaryDir), local, (all) => all.filter((r) => store.samePath(r.dir, primaryDir)), log);
     const keyId = primary.keyId;
@@ -178,19 +233,21 @@ class VaultSet {
     const entries = [{ id: primary.id, dir: primary.dir, vault: primary, state: "ready", error: null, primary: true }];
     for (const [id, dir] of [...wanted].slice(0, MAX_MEMBERS - 1)) {
       if (store.samePath(dir, primary.dir)) continue;
-      entries.push(await VaultSet._openMember(id, dir, keyId, copies, log));
+      entries.push(await VaultSet._openMember(id, dir, keyId, copies, log, cloud));
     }
-    return new VaultSet({ entries, copiesDir, adminKey, log, sameDrive, isFailing });
+    return new VaultSet({ entries, copiesDir, adminKey, log, sameDrive, sameVolume, isFailing, cloud });
   }
 
-  static async _openMember(id, dir, keyId, copies, log) {
-    const entry = { id, dir, vault: null, state: "missing", error: null, primary: false };
+  static async _openMember(id, dir, keyId, copies, log, cloud = null) {
+    const root = cloud && cloud.rootOf ? cloud.rootOf(dir) : null;
+    const entry = { id, dir, vault: null, state: "missing", error: null, primary: false, cloud: root ? { provider: root.provider, root: root.dir } : null };
     if (!fs.existsSync(dir)) {
-      entry.error = { code: "drive-missing", message: `Không thấy ổ ${driveRoot(dir)}` };
+      entry.error = { code: "drive-missing", message: root ? `Không thấy thư mục Kho trong ${root.provider}` : `Không thấy ổ ${driveRoot(dir)}` };
       return entry;
     }
     try {
-      const vault = await openOrRepair(dir, copies, (all) => all.filter((r) => r.header.id === id), log);
+      const liveDir = root && cloud.liveDir ? cloud.liveDir(id, dir) : "";
+      const vault = await openOrRepair(dir, copies, (all) => all.filter((r) => r.header.id === id), log, { liveDir });
       if (vault.keyId !== keyId || vault.id !== id) {
         entry.state = "foreign";
         entry.error = { code: "foreign", message: "Thư mục này giờ là một Kho khác." };
@@ -220,9 +277,30 @@ class VaultSet {
     return this.entries.filter((e) => e.vault);
   }
 
-  /** For the screens: every drive of the Kho. */
+  /** For the screens: every drive of the Kho. cloud: { provider } for a drive inside iCloud Drive (GĐ2). */
   get members() {
-    return this.entries.map((e) => ({ id: e.id, dir: e.dir, root: driveRoot(e.dir), primary: Boolean(e.primary), present: Boolean(e.vault), state: e.state, error: e.error }));
+    return this.entries.map((e) => ({ id: e.id, dir: e.dir, root: driveRoot(e.dir), primary: Boolean(e.primary), present: Boolean(e.vault), state: e.state, error: e.error, cloud: e.cloud ? { provider: e.cloud.provider } : null, label: this._label(e) }));
+  }
+
+  /** "E:" for a drive, "iCloud" for a cloud drive. */
+  _label(e) {
+    return e.cloud ? cloudLabel(e.cloud) : driveRoot(e.dir).slice(0, 2);
+  }
+
+  _cloudRoot(dir) {
+    const c = this.o.cloud;
+    return c && c.rootOf && dir ? c.rootOf(dir) : null;
+  }
+
+  /** The drive with this id is a cloud drive (GĐ2). */
+  isCloudMember(memberId) {
+    const e = this.entries.find((x) => x.id === memberId);
+    return Boolean(e && e.cloud);
+  }
+
+  /** The cloud drive of the Kho, or null (one per provider folder; the Kho has at most one in practice). */
+  cloudEntry() {
+    return this.entries.find((e) => e.cloud) || null;
   }
 
   /** What settings.vaultMembers keeps: the drives other than the primary. */
@@ -230,8 +308,13 @@ class VaultSet {
     return this.entries.filter((e) => !e.primary).map((e) => ({ id: e.id, dir: e.dir }));
   }
 
-  /** One folder per drive: same letter, or (for a drive that is here) the same volume. */
+  /**
+   * One folder per drive: same letter, or (for a drive that is here) the same volume. A cloud drive counts apart
+   * from the disk it is on: one Kho per cloud folder (iCloud Drive), next to the Kho of that disk.
+   */
   async _sameDrive(dir, entry) {
+    const cloud = this._cloudRoot(dir);
+    if (cloud || entry.cloud) return Boolean(cloud && entry.cloud && store.samePath(cloud.dir, entry.cloud.root));
     if (this.o.sameDrive) return this.o.sameDrive(dir, entry.dir);
     if (driveRoot(dir) === driveRoot(entry.dir)) return true;
     return Boolean(entry.vault) && store.sameVolume(dir, entry.dir);
@@ -243,20 +326,28 @@ class VaultSet {
   }
 
   _entryByPath(p) {
-    return this.present().find((e) => store.samePath(p, e.dir) || store.isInside(p, e.dir)) || null;
+    return this.present().find((e) => store.samePath(p, e.dir) || store.isInside(p, e.dir) || (e.vault.liveDir !== e.vault.dir && store.isInside(p, e.vault.liveDir))) || null;
   }
 
-  /** The drive holding item id, or null. */
+  /**
+   * The drive holding item id, or null. A copy marked as moved away (its new copy is there, or for a push to iCloud
+   * waits there until it is up) only counts when no drive has the item unmarked.
+   */
   _find(id) {
     const known = this.itemMap.get(id);
-    if (known && known.vault && fs.existsSync(known.vault.itemDir(id))) return known;
+    if (known && known.vault && fs.existsSync(known.vault.itemDir(id)) && !this._isMovedCopy(known, id)) return known;
+    let marked = null;
     for (const e of this.present()) {
-      if (fs.existsSync(e.vault.itemDir(id))) {
-        this.itemMap.set(id, e);
-        return e;
+      if (!fs.existsSync(e.vault.itemDir(id))) continue;
+      if (this._isMovedCopy(e, id)) {
+        marked = marked || e;
+        continue;
       }
+      this.itemMap.set(id, e);
+      return e;
     }
-    return null;
+    if (marked) this.itemMap.set(id, marked);
+    return marked;
   }
 
   /** The drive holding item id; the primary when no drive has it (its errors, like not-found, are the right ones). */
@@ -489,8 +580,10 @@ class VaultSet {
     for (const e of this.present()) e.vault.releaseSync();
   }
 
-  /** After acquire(): same lock and folders on every drive, header copies up to date. */
+  /** After acquire(): same lock and folders on every drive, header copies up to date, cloud drives pinned. */
   async prepare() {
+    for (const e of this.present()) if (e.cloud) await this.keepCloudLocal(e).catch((error) => this._log("warn", `cloud pins: ${error.message}`));
+    for (const e of this.present()) if (e.cloud) this.cloudPending.set(e.id, new Set((await this.cloudMoves(e)).map((m) => m.id)));
     await this.syncLock();
     await this.syncFolders();
     await this.writeCopies();
@@ -599,31 +692,119 @@ class VaultSet {
       if (store.samePath(back.dir, resolved.dir)) return { id: back.id, dir: back.dir, created: false };
       throw vaultError("duplicate", "Ổ này là bản chép của một ổ đang có trong Kho.");
     }
+    // Kho trên iCloud (GĐ2): everything that goes up is encrypted, so a Kho without a lock gets no cloud drive.
+    const cloud = this._cloudRoot(resolved.dir);
+    if (cloud && !p.hasLock) throw vaultError("no-lock", `Hãy đặt mã PIN cho Kho trước khi thêm ${cloud.provider}: video trên mây luôn phải được mã hoá.`);
+    if (cloud && (!this.o.cloud || !this.o.cloud.liveDir)) throw vaultError("cloud", `Chưa dùng được ${cloud.provider} cho Kho trên máy này.`);
     if (!back && this.entries.length >= MAX_MEMBERS) throw vaultError("too-many", `Kho có tối đa ${MAX_MEMBERS} ổ.`);
     for (const e of this.entries) {
       if (e === back) continue;
       if (store.samePath(resolved.dir, e.dir) || store.isInside(resolved.dir, e.dir) || store.isInside(e.dir, resolved.dir)) {
         throw vaultError("nested", "Thư mục này trùng hoặc nằm trong một ổ của Kho.");
       }
-      if (await this._sameDrive(resolved.dir, e)) throw vaultError("same-drive", `Ổ ${driveRoot(e.dir)} đã có Kho.`);
+      if (await this._sameDrive(resolved.dir, e)) throw vaultError("same-drive", e.cloud ? `${e.cloud.provider} đã có Kho.` : `Ổ ${driveRoot(e.dir)} đã có Kho.`);
     }
     let vault;
     if (found) {
-      vault = await store.Vault.open(resolved.dir);
+      vault = await store.Vault.open(resolved.dir, { liveDir: cloud ? this.o.cloud.liveDir(found.id, resolved.dir) : "" });
     } else {
       if (!resolved.inspection.writable) throw vaultError("not-writable", "Không ghi được vào ổ này.");
       vault = await store.Vault.create(resolved.dir, { setId: this.id, lock: p.header.lock, lockVersion: p.header.lockVersion || 0, lockAt: p.header.lockAt || "" });
+      if (cloud) vault.liveDir = path.resolve(this.o.cloud.liveDir(vault.id, vault.dir));
     }
     await vault.acquire();
-    const entry = { id: vault.id, dir: vault.dir, vault, state: "ready", error: null, primary: false };
+    const entry = { id: vault.id, dir: vault.dir, vault, state: "ready", error: null, primary: false, cloud: cloud ? { provider: cloud.provider, root: cloud.dir } : null };
     if (back) this.entries.splice(this.entries.indexOf(back), 1, entry);
     else this.entries.push(entry);
     if (store.compareLock(vault.header, p.header) > 0) await this.syncLock();
     else if (!store.sameLock(vault.header, p.header) || Number(vault.header.lockVersion || 0) !== Number(p.header.lockVersion || 0)) await vault.adoptLock(p.header);
     if (p.mk) vault._setMasterKey(Buffer.from(p.mk));
+    // Pinned before anything else is written in it: what comes later inherits "Always keep on this device".
+    if (entry.cloud) await this.keepCloudLocal(entry).catch((error) => this._log("warn", `cloud pins: ${error.message}`));
     await this.syncFolders();
     await this.writeCopies();
-    return { id: entry.id, dir: entry.dir, created: !found };
+    return { id: entry.id, dir: entry.dir, created: !found, cloud: entry.cloud ? { provider: entry.cloud.provider } : null };
+  }
+
+  /**
+   * Kho trên iCloud (GĐ2): the folders and small files of a cloud drive stay on this PC. Folders get a flat pin (what
+   * is put in them later inherits it, the cloud-only videos in them stay cloud-only: measured 21/12), every file but
+   * the videos a pin of its own (a new PC, or "Free up space" used on the folder in Explorer). Never pins a video.
+   * Returns { dirs, files } pinned now, or null when the state could not be read.
+   */
+  async keepCloudLocal(entry) {
+    const c = this.o.cloud;
+    if (!entry || !entry.cloud || !entry.vault || !c || !c.tree || !c.setPin) return null;
+    const files = await c.tree(entry.dir);
+    if (!files) return null;
+    const dirs = [entry.dir, path.join(entry.dir, store.ITEMS_DIR), path.join(entry.dir, store.SET_DIR)];
+    try {
+      for (const d of await fsp.readdir(path.join(entry.dir, store.ITEMS_DIR), { withFileTypes: true })) {
+        if (d.isDirectory() && store.ITEM_ID_RE.test(d.name)) dirs.push(path.join(entry.dir, store.ITEMS_DIR, d.name));
+      }
+    } catch {}
+    const dirStates = c.states ? await c.states(dirs) : new Map();
+    const pinDirs = dirs.filter((d) => {
+      const s = dirStates.get(d);
+      return s && s.exists && !s.pinned;
+    });
+    const pinFiles = files.filter((f) => !f.pinned && cloudFileKind(entry.dir, f.path) === "small").map((f) => f.path);
+    if (pinDirs.length) await c.setPin(pinDirs, true, { flat: true });
+    if (pinFiles.length) await c.setPin(pinFiles, true);
+    this._noteTree(entry, files);
+    if (pinDirs.length || pinFiles.length) this._log("info", `cloud drive: kept on this PC ${pinDirs.length} folders, ${pinFiles.length} small files`);
+    return { dirs: pinDirs.length, files: pinFiles.length };
+  }
+
+  /** The videos of a cloud drive from a tree read: item id -> { path, cloudOnly, size }. */
+  _noteTree(entry, files) {
+    const videos = new Map();
+    for (const f of files) {
+      if (cloudFileKind(entry.dir, f.path) !== "video") continue;
+      const id = path.basename(path.dirname(f.path));
+      const prev = videos.get(id);
+      if (!prev || (f.size || 0) > prev.size) videos.set(id, { path: f.path, cloudOnly: Boolean(f.cloudOnly), size: f.size || 0 });
+    }
+    this.cloudTrees.set(entry.id, { at: Date.now(), videos });
+    for (const v of videos.values()) if (!v.cloudOnly) this.cloudLocal.set(v.path.toLowerCase(), Date.now());
+    return videos;
+  }
+
+  /** Item id -> { path, cloudOnly } for the videos of a cloud drive (one helper run, kept 15 s). */
+  async cloudVideos(entry, { fresh = false } = {}) {
+    if (!entry || !entry.cloud || !entry.vault || !this.o.cloud || !this.o.cloud.tree) return new Map();
+    const known = this.cloudTrees.get(entry.id);
+    if (known && !fresh && Date.now() - known.at < CLOUD_TREE_TTL_MS) return known.videos;
+    const files = await this.o.cloud.tree(path.join(entry.dir, store.ITEMS_DIR)).catch(() => null);
+    if (!files) return known ? known.videos : new Map();
+    return this._noteTree(entry, files);
+  }
+
+  /** The ids of the items whose video is only on the cloud (jobs pass them by). */
+  async cloudOnlyIds() {
+    const out = new Set();
+    for (const e of this.present()) {
+      if (!e.cloud) continue;
+      for (const [id, v] of await this.cloudVideos(e, { fresh: true })) if (v.cloudOnly) out.add(id);
+    }
+    return out;
+  }
+
+  /** Throws cloud-only when the video of item id (on a cloud drive) is not on this PC: reading it would download it. */
+  async _requireLocalVideo(entry, id) {
+    const meta = await entry.vault.readMeta(id);
+    const file = path.join(entry.vault.itemDir(id), meta.video || "");
+    const key = file.toLowerCase();
+    const seen = this.cloudLocal.get(key);
+    if (seen && Date.now() - seen < CLOUD_LOCAL_TTL_MS) return;
+    const c = this.o.cloud;
+    const st = c && c.states ? (await c.states([file]).catch(() => new Map())).get(file) : null;
+    // Not read (no helper): a cloud drive's video counts as only on the cloud, never downloaded by surprise.
+    if (!st || st.cloudOnly || st.unknown) {
+      this.cloudLocal.delete(key);
+      throw vaultError("cloud-only", `Video này đang ở trên ${entry.cloud.provider}, chưa có trên máy này.`);
+    }
+    this.cloudLocal.set(key, Date.now());
   }
 
   /**
@@ -638,31 +819,34 @@ class VaultSet {
     if (e.vault) {
       const st = await e.vault.stats();
       if (st.count > 0) throw vaultError("not-empty", "Ổ này còn video. Hãy chuyển các video sang ổ khác trước.");
+      const liveDir = e.vault.liveDir;
       e.vault.lock();
       await e.vault.release();
       await store.removeVaultData(e.dir);
+      if (e.cloud && liveDir && !store.samePath(liveDir, e.dir)) await store.rmRetry(liveDir).catch(() => {});
     } else if (!forget) {
       throw vaultError("drive-missing", `Không thấy ổ ${driveRoot(e.dir)}.`);
     }
     this.entries.splice(index, 1);
     for (const [itemId, owner] of this.itemMap) if (owner === e) this.itemMap.delete(itemId);
+    this.cloudTrees.delete(e.id);
     await this.writeCopies();
     return true;
   }
 
   // ---- where new videos go (GĐ3: K2, bảng K / P) -------------------------------------------------------------
 
-  /** Every drive with its free space (null when away or unreadable). */
+  /** Every drive with its free space (null when away or unreadable; always null for a cloud drive). */
   async drivesInfo() {
     const out = [];
     for (const e of this.entries) {
       let free = null;
-      if (e.vault) {
+      if (e.vault && !e.cloud) {
         try {
           free = await store.freeSpace(e.dir);
         } catch {}
       }
-      out.push({ id: e.id, dir: e.dir, root: driveRoot(e.dir), primary: Boolean(e.primary), present: Boolean(e.vault), failing: Boolean(e.vault && this._failing(e)), free });
+      out.push({ id: e.id, dir: e.dir, root: driveRoot(e.dir), label: this._label(e), primary: Boolean(e.primary), present: Boolean(e.vault), failing: Boolean(e.vault && !e.cloud && this._failing(e)), cloud: e.cloud ? { provider: e.cloud.provider } : null, free });
     }
     return out;
   }
@@ -674,7 +858,7 @@ class VaultSet {
 
   /** The drive of this Kho on the same disk as p (a source file), or null. */
   async memberOnDriveOf(p) {
-    for (const e of this.present()) if (await this._sameDrive(p, e)) return e;
+    for (const e of this.present()) if (!e.cloud && (await this._sameDrive(p, e))) return e;
     return null;
   }
 
@@ -691,8 +875,9 @@ class VaultSet {
   async pickTarget({ source = "", need = 0, reserve = 0, rule = "same", prefer = "", info = null, here, fallback = "primary" } = {}) {
     if (!info) info = await this.drivesInfo();
     const byId = new Map(info.map((d) => [d.id, d]));
-    const roomy = (d) => d && d.present && !d.failing && (!d.free || d.free.free >= need + reserve);
-    const letter = (d) => d.root.slice(0, 2);
+    // A cloud drive (GĐ2) never takes a new video: videos reach it by "Đẩy lên iCloud" (GĐ3).
+    const roomy = (d) => d && d.present && !d.failing && !d.cloud && (!d.free || d.free.free >= need + reserve);
+    const letter = (d) => d.label || d.root.slice(0, 2);
     const primary = info.find((d) => d.primary);
     let first = null;
     let why = "";
@@ -702,14 +887,15 @@ class VaultSet {
       first = (on && byId.get(on.id)) || primary;
     } else first = primary;
     if (roomy(first)) return { memberId: first.id, dir: first.dir, reason: "", short: false };
-    if (!first.present) why = `Ổ ${letter(first)} không có mặt`;
+    if (first.cloud) why = `${first.cloud.provider} không nhận video mới trực tiếp`;
+    else if (!first.present) why = `Ổ ${letter(first)} không có mặt`;
     else if (first.failing) why = `Ổ ${letter(first)} đang báo sắp hỏng nên không nhận video mới`;
     else why = `Ổ ${letter(first)} không đủ chỗ (còn ${formatGb(first.free.free)})`;
     // Next: the Kho chính, then the drive with the most free space.
     if (fallback === "primary" && first !== primary && roomy(primary)) return { memberId: primary.id, dir: primary.dir, reason: `${why}: vào Kho chính ${letter(primary)}`, short: false };
     const best = info.filter(roomy).sort((a, b) => (b.free ? b.free.free : 0) - (a.free ? a.free.free : 0))[0];
     if (best) return { memberId: best.id, dir: best.dir, reason: `${why}: vào ổ ${letter(best)}, ổ còn nhiều chỗ nhất`, short: false };
-    const last = first.present && !first.failing ? first : info.find((d) => d.present && !d.failing) || primary;
+    const last = first.present && !first.failing && !first.cloud ? first : info.find((d) => d.present && !d.failing && !d.cloud) || primary;
     return { memberId: last.id, dir: last.dir, reason: `${why}; không ổ nào của Kho còn đủ chỗ`, short: true };
   }
 
@@ -744,7 +930,7 @@ class VaultSet {
     } else if (group) {
       const count = new Map();
       const items = await this.listItems().catch(() => []);
-      for (const item of items) if (item.group === group && item.memberId) count.set(item.memberId, (count.get(item.memberId) || 0) + 1);
+      for (const item of items) if (item.group === group && item.memberId && !this.isCloudMember(item.memberId)) count.set(item.memberId, (count.get(item.memberId) || 0) + 1);
       let n = 0;
       for (const [id, c] of count) if (c > n && this.hasMember(id)) [prefer, n] = [id, c];
       if (prefer) why = count.size > 1 ? `Thư mục “${group}” có nhiều video nhất ở ổ ${this.letterOf(prefer)}` : `Thư mục “${group}” ở ổ ${this.letterOf(prefer)}`;
@@ -768,10 +954,10 @@ class VaultSet {
     return this.present().some((e) => e.id === memberId);
   }
 
-  /** "E:" for a drive of this Kho. */
+  /** "E:" for a drive of this Kho ("iCloud" for a cloud drive). */
   letterOf(memberId) {
     const e = this.entries.find((x) => x.id === memberId);
-    return e ? driveRoot(e.dir).slice(0, 2) : "";
+    return e ? this._label(e) : "";
   }
 
   // ---- Vault API: paths and items ----------------------------------------------------------------------------
@@ -794,11 +980,11 @@ class VaultSet {
   }
 
   contains(p) {
-    return this.entries.some((e) => store.samePath(p, e.dir) || store.isInside(p, e.dir));
+    return this.entries.some((e) => store.samePath(p, e.dir) || store.isInside(p, e.dir) || (e.vault && e.vault.liveDir !== e.vault.dir && store.isInside(p, e.vault.liveDir)));
   }
 
   isIncoming(p) {
-    return this.entries.some((e) => store.isInside(p, path.join(e.dir, store.INCOMING_DIR)));
+    return this.entries.some((e) => store.isInside(p, path.join(e.vault ? e.vault.liveDir : e.dir, store.INCOMING_DIR)));
   }
 
   /** <id> / <id>.new of an item: staged on that item's drive (renames stay on one volume). */
@@ -851,7 +1037,19 @@ class VaultSet {
   async listItems(opts) {
     const byId = new Map();
     for (const e of this.present()) {
-      const list = await e.vault.listItems(opts);
+      let list = await e.vault.listItems(opts);
+      if (e.cloud) {
+        // cloud: { provider, only, uploading }: the video is only on the cloud (null: its state could not be read);
+        // uploading: put there by "Đẩy lên iCloud", iCloud has not confirmed it is up yet (GĐ3).
+        const pending = this.cloudPending.get(e.id) || new Set();
+        let videos = await this.cloudVideos(e).catch(() => new Map());
+        // An item newer than the kept tree (just put there): read the tree again rather than call it unknown.
+        if (list.some((it) => !it.broken && !videos.has(it.id))) videos = await this.cloudVideos(e, { fresh: true }).catch(() => videos);
+        list = list.map((it) => {
+          const v = videos.get(it.id);
+          return { ...it, cloud: { provider: e.cloud.provider, only: v ? v.cloudOnly : null, uploading: pending.has(it.id) } };
+        });
+      }
       this._remember(e, list);
       for (const item of list) {
         const known = byId.get(item.id);
@@ -932,14 +1130,14 @@ class VaultSet {
         } catch {}
         e.vault = null;
         e.state = "missing";
-        e.error = { code: "drive-missing", message: `Không thấy ổ ${driveRoot(e.dir)}` };
+        e.error = { code: "drive-missing", message: e.cloud ? `Không thấy thư mục Kho trong ${e.cloud.provider}` : `Không thấy ổ ${driveRoot(e.dir)}` };
         for (const [id, entry] of this.itemMap) if (entry === e) this.itemMap.delete(id);
         gone.push(e.id);
         continue;
       }
       if (e.state !== "missing" || !fs.existsSync(e.dir)) continue;
       if (!copies) copies = [...(await readCopies(path.join(this.primary.dir, store.SET_DIR))), ...(await readLocalCopies(this.o.copiesDir))].filter((r) => store.keyIdOf(r.header) === this.keyId);
-      const fresh = await VaultSet._openMember(e.id, e.dir, this.keyId, copies, this.o.log);
+      const fresh = await VaultSet._openMember(e.id, e.dir, this.keyId, copies, this.o.log, this.o.cloud);
       if (!fresh.vault) {
         if (fresh.state !== "missing") Object.assign(e, { state: fresh.state, error: fresh.error });
         continue;
@@ -953,7 +1151,7 @@ class VaultSet {
         e.error = { code: error.code || "failed", message: error.message };
         continue;
       }
-      Object.assign(e, { vault: fresh.vault, state: "ready", error: null });
+      Object.assign(e, { vault: fresh.vault, state: "ready", error: null, cloud: fresh.cloud });
       back.push(e.id);
     }
     if (back.length) {
@@ -962,12 +1160,18 @@ class VaultSet {
       await this.syncFolders().catch(() => {});
       await this.writeCopies().catch((error) => this._log("warn", `header copies: ${error.message}`));
       await this.resolveMoves().catch(() => {});
+      for (const id of back) {
+        const e = this.entries.find((x) => x.id === id);
+        if (e && e.cloud) await this.keepCloudLocal(e).catch((error) => this._log("warn", `cloud pins: ${error.message}`));
+      }
     }
     return { back, gone };
   }
 
   async openVideo(id) {
-    const opened = await this._of(id).vault.openVideo(id);
+    const entry = this._of(id);
+    if (entry.cloud) await this._requireLocalVideo(entry, id);
+    const opened = await entry.vault.openVideo(id);
     // Who reads what: a move between drives deletes the old copy only when nothing plays it.
     const use = this.readers.get(id) || { open: 0, at: 0 };
     use.open += 1;
@@ -1023,9 +1227,16 @@ class VaultSet {
     return entry;
   }
 
-  /** Where a copy of item id is staged on the drive memberId (.tmp/<id>.mv, emptied first). */
+  /**
+   * Where a copy of item id is staged on the drive memberId (.tmp/<id>.mv, emptied first). A cloud drive stages in its
+   * live folder (same volume, so the commit is a rename in). From a cloud drive the video must be here first
+   * (bringVideoHere): reading it would make iCloud download it without a cancel.
+   */
   async moveStage(id, memberId) {
-    return this.entryOf(memberId).vault.stageDir(`${id}.mv`);
+    const to = this.entryOf(memberId);
+    const from = this._find(id);
+    if (from && from.cloud) await this._requireLocalVideo(from, id);
+    return to.vault.stageDir(`${id}.mv`);
   }
 
   /**
@@ -1037,15 +1248,19 @@ class VaultSet {
     const to = this.entryOf(toId);
     if (!from) throw vaultError("not-found", "Không thấy video trong Kho.");
     if (from === to) throw vaultError("same-drive", "Video đã ở ổ này.");
+    // Up to the cloud (GĐ3): noted first, so the old copy is only deleted once iCloud has it (settleCloudMoves).
+    if (to.cloud) await this._noteCloudMove(to, id, from.id);
     await store.writeFileAtomic(path.join(from.vault.itemDir(id), MOVED_MARK), JSON.stringify({ to: to.id, at: new Date().toISOString() }));
     try {
       if (fs.existsSync(to.vault.itemDir(id))) await store.rmRetry(to.vault.itemDir(id));
       await to.vault.commitStaged(staged, id);
     } catch (error) {
       await fsp.unlink(path.join(from.vault.itemDir(id), MOVED_MARK)).catch(() => {});
+      if (to.cloud) await this._dropCloudMove(to, id).catch(() => {});
       throw error;
     }
     this.itemMap.set(id, to);
+    if (to.cloud) this.cloudTrees.delete(to.id);
     return from;
   }
 
@@ -1059,7 +1274,8 @@ class VaultSet {
     try {
       await store.rmRetry(dir);
       return true;
-    } catch {
+    } catch (error) {
+      this._log("warn", `move: old copy of ${id} on ${this.letterOf(fromId) || fromId} not deleted yet: ${error.code || error.message}`);
       return false;
     }
   }
@@ -1085,7 +1301,9 @@ class VaultSet {
         const target = this.entries.find((x) => x.id === to);
         if (target && !target.vault) continue; // new drive away: keep both, decide when it is back
         const landed = target && target.vault && ["meta.vsm", "meta.json"].some((m) => fs.existsSync(path.join(target.vault.itemDir(id), m)));
-        if (landed) await store.rmRetry(e.vault.itemDir(id)).catch(() => {});
+        // Up to the cloud: the old copy stays until iCloud has the new one (settleCloudMoves deletes it then).
+        if (landed && target.cloud) await this._noteCloudMove(target, id, e.id).catch(() => {});
+        else if (landed) await store.rmRetry(e.vault.itemDir(id)).catch(() => {});
         else await fsp.unlink(mark).catch(() => {});
       }
       try {
@@ -1097,6 +1315,222 @@ class VaultSet {
     this.itemMap.clear();
     this.lastCleanup = { movedBytes };
     return this.lastCleanup;
+  }
+
+  // ---- Kho trên iCloud GĐ3: "Đẩy lên iCloud" / "Kéo về máy" -----------------------------------------------------
+  // Up: a video on the volume of iCloud Drive (D:\ViSUBLY Vault -> D:\iCloudDrive\ViSUBLY Vault) is renamed in
+  // (moveIntoCloud: instant, no room needed); one on another drive is copied to the cloud drive's live folder, read
+  // back and renamed in (moveStage + commitMove, its old copy marked). Measured 21/12: what is renamed in inherits
+  // "Always keep on this device" and goes up at ~3 MB/s. Either way it is noted in cloud-moves.json first;
+  // settleCloudMoves() then waits until every file of it is up (in sync), frees the video on this PC ("Free up
+  // space": 1-6 s) and only then deletes the old copy. A quit anywhere loses nothing: the next open goes on.
+  // Down: the video is downloaded first (bringVideoHere, cancellable), then copied like any move (moveStage +
+  // commitMove); the copy on the cloud is deleted last (retireMoved). Never a rename out: it hangs (measured 21/12).
+
+  _cloudMovesFile(entry) {
+    return path.join(entry.vault.liveDir, CLOUD_MOVES);
+  }
+
+  /** The videos put on cloud drive entry whose upload is not confirmed yet: [{ id, from, at, freed }]. */
+  async cloudMoves(entry) {
+    if (!entry || !entry.cloud || !entry.vault) return [];
+    try {
+      const list = JSON.parse(await fsp.readFile(this._cloudMovesFile(entry), "utf8"));
+      return Array.isArray(list) ? list.filter((m) => m && store.ITEM_ID_RE.test(String(m.id))) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** One change of a cloud drive's list at a time (the move job and the timer both write it). */
+  _editCloudMoves(entry, fn) {
+    const run = this.cloudMovesChain.then(async () => {
+      const list = await this.cloudMoves(entry);
+      const next = fn(list) || list;
+      await fsp.mkdir(entry.vault.liveDir, { recursive: true });
+      await store.writeFileAtomic(this._cloudMovesFile(entry), JSON.stringify(next));
+      this.cloudPending.set(entry.id, new Set(next.map((m) => m.id)));
+      return next;
+    });
+    this.cloudMovesChain = run.catch(() => {});
+    return run;
+  }
+
+  _noteCloudMove(entry, id, from) {
+    return this._editCloudMoves(entry, (list) => {
+      const prev = list.find((m) => m.id === id);
+      return [...list.filter((m) => m.id !== id), { id, from: String(from || (prev && prev.from) || ""), at: (prev && prev.at) || new Date().toISOString() }];
+    });
+  }
+
+  _dropCloudMove(entry, id) {
+    return this._editCloudMoves(entry, (list) => list.filter((m) => m.id !== id));
+  }
+
+  /** Videos put on a cloud drive that iCloud has not confirmed yet (every cloud drive). */
+  cloudPendingIds() {
+    const out = new Set();
+    for (const set of this.cloudPending.values()) for (const id of set) out.add(id);
+    return out;
+  }
+
+  /** Two paths on one volume (a rename moves a folder between them at once). */
+  async onSameVolume(a, b) {
+    return this.o.sameVolume ? this.o.sameVolume(a, b) : store.sameVolume(a, b);
+  }
+
+  /**
+   * Up by rename: item id, on a drive of the same volume as cloud drive toId, goes into it at once. Refused while it
+   * is being played (an open file would stop the rename). Returns the drive it came from.
+   */
+  async moveIntoCloud(id, toId) {
+    const to = this.entryOf(toId);
+    const from = this._find(id);
+    if (!to.cloud) throw vaultError("not-cloud", "Ổ này không phải ổ mây.");
+    if (!from) throw vaultError("not-found", "Không thấy video trong Kho.");
+    if (from === to) throw vaultError("same-drive", "Video đã ở ổ này.");
+    if (this._isMovedCopy(from, id)) throw vaultError("moving", "Video này đang được chuyển.");
+    if (this.inUse(id)) throw vaultError("in-use", "Video đang được xem: đóng trình phát rồi thử lại.");
+    if (!(await this.onSameVolume(from.vault.itemDir(id), to.dir))) throw vaultError("other-volume", "Hai ổ khác nhau: video phải được chép.");
+    if (fs.existsSync(to.vault.itemDir(id))) throw vaultError("exists", "Video đã có trên ổ mây.");
+    await this._noteCloudMove(to, id, "");
+    try {
+      await fsp.mkdir(to.vault.itemsDir(), { recursive: true });
+      await store.renameRetry(from.vault.itemDir(id), to.vault.itemDir(id));
+    } catch (error) {
+      await this._dropCloudMove(to, id).catch(() => {});
+      throw error.code === "EPERM" || error.code === "EBUSY" ? vaultError("busy", "Video đang được dùng (xem, tạo video xem trước…): thử lại sau.") : error;
+    }
+    this.itemMap.set(id, to);
+    this.cloudTrees.delete(to.id);
+    return from;
+  }
+
+  /**
+   * The videos put on a cloud drive whose every file is up now: the video is freed on this PC, then the old copy is
+   * deleted. One run at a time. Returns { waiting: [ids], done: [ids], unknown: boolean } (unknown: no state read).
+   */
+  settleCloudMoves() {
+    if (this.settling) return this.settling;
+    this.settling = this._settleCloudMoves().finally(() => {
+      this.settling = null;
+    });
+    return this.settling;
+  }
+
+  async _settleCloudMoves() {
+    const out = { waiting: [], done: [], unknown: false };
+    const c = this.o.cloud;
+    for (const e of this.present()) {
+      if (!e.cloud) continue;
+      const list = await this.cloudMoves(e);
+      if (!list.length) {
+        this.cloudPending.set(e.id, new Set());
+        continue;
+      }
+      const gone = new Set();
+      const freed = new Set();
+      for (const m of list) {
+        const dir = e.vault.itemDir(m.id);
+        if (!fs.existsSync(dir)) {
+          gone.add(m.id); // deleted, or taken back down meanwhile
+          continue;
+        }
+        const files = await listFiles(dir).catch(() => []);
+        const st = c && c.states ? await c.states(files, { sync: true }).catch(() => null) : null;
+        if (!st) out.unknown = true;
+        const up = Boolean(st) && files.length > 0 && files.every((f) => {
+          const s = st.get(f);
+          return s && s.exists && s.inSync === true;
+        });
+        // Not up yet, or being watched (a video with an open reader is not freed by iCloud): next round.
+        if (!up || this.inUse(m.id)) {
+          out.waiting.push(m.id);
+          continue;
+        }
+        if (!m.freed) {
+          const videos = files.filter((f) => cloudFileKind(e.dir, f) === "video");
+          if (videos.length && c && c.setPin) {
+            const r = await c.setPin(videos, false).catch((error) => ({ failed: videos.length, error }));
+            if (r && r.failed) {
+              this._log("warn", `cloud: freeing a pushed video failed (${(r.error && r.error.message) || "unpin"})`);
+              out.waiting.push(m.id);
+              continue;
+            }
+          }
+          freed.add(m.id);
+          this.cloudLocal.delete(videos[0] ? videos[0].toLowerCase() : "");
+        }
+        const old = m.from ? this.present().find((x) => x.id === m.from) : null;
+        if (old && fs.existsSync(old.vault.itemDir(m.id))) {
+          if (!this._isMovedCopy(old, m.id)) this._log("warn", "cloud: an unmarked copy stays on the old drive");
+          else if (!(await this.retireMoved(m.id, m.from))) {
+            out.waiting.push(m.id);
+            continue;
+          }
+        }
+        gone.add(m.id);
+        out.done.push(m.id);
+      }
+      if (gone.size || freed.size) {
+        await this._editCloudMoves(e, (now) => now.filter((m) => !gone.has(m.id)).map((m) => (freed.has(m.id) ? { ...m, freed: true } : m)));
+        this.cloudTrees.delete(e.id);
+      }
+    }
+    return out;
+  }
+
+  async _videoPath(entry, id) {
+    const meta = await entry.vault.readMeta(id);
+    return path.join(entry.vault.itemDir(id), meta.video || "video.vsv");
+  }
+
+  /** Kéo về: whether the video of item id (on a cloud drive) is on this PC: true / false / null (not read). */
+  async videoHere(id) {
+    const e = this._find(id);
+    if (!e || !e.cloud) return true;
+    const file = await this._videoPath(e, id);
+    const c = this.o.cloud;
+    const st = c && c.states ? (await c.states([file]).catch(() => new Map())).get(file) : null;
+    if (!st || st.unknown) return null;
+    return st.exists && !st.cloudOnly;
+  }
+
+  /**
+   * Kéo về: downloads the video of item id (on a cloud drive) now. iCloud brings the whole file and holds ~1.7x its
+   * size on that drive while it does. Resolves { ok, cancelled, error }; cancelBringVideo(id) stops it.
+   */
+  async bringVideoHere(id) {
+    const e = this._find(id);
+    if (!e || !e.cloud) return { ok: true, here: true };
+    if ((await this.videoHere(id)) === true) return { ok: true, here: true };
+    const c = this.o.cloud;
+    if (!c || !c.download) return { ok: false, error: "Không tải được video từ mây trên máy này." };
+    const file = await this._videoPath(e, id);
+    const r = await c.download(file);
+    this.cloudTrees.delete(e.id);
+    if (!r || !r.ok) return r || { ok: false, error: "download" };
+    // iCloud may say it is done a moment before the file's attributes do.
+    for (let i = 0; i < 20 && (await this.videoHere(id)) === false; i += 1) await new Promise((resolve) => setTimeout(resolve, 250));
+    if ((await this.videoHere(id)) === false) return { ok: false, error: "Tải xong nhưng video vẫn chưa có trên máy." };
+    this.cloudLocal.set(file.toLowerCase(), Date.now());
+    return r;
+  }
+
+  async cancelBringVideo(id) {
+    const e = this._find(id);
+    if (!e || !e.cloud || !this.o.cloud || !this.o.cloud.cancelDownload) return false;
+    return this.o.cloud.cancelDownload(await this._videoPath(e, id));
+  }
+
+  /** A video brought down for a move that did not happen goes back to the cloud only (its room comes back). */
+  async freeCloudVideo(id) {
+    const e = this._find(id);
+    if (!e || !e.cloud || !this.o.cloud || !this.o.cloud.setPin) return;
+    const file = await this._videoPath(e, id);
+    this.cloudLocal.delete(file.toLowerCase());
+    this.cloudTrees.delete(e.id);
+    await this.o.cloud.setPin([file], false).catch((error) => this._log("warn", `cloud: free after a cancelled pull failed: ${error.message}`));
   }
 
   async readThumb(id) {
@@ -1132,6 +1566,10 @@ class VaultSet {
     if (!entry) return;
     await entry.vault.deleteItem(id);
     this.itemMap.delete(id);
+    // Pushed to iCloud and deleted before iCloud had it (GĐ3): its old copy goes too, or the next open brings it back.
+    for (const e of this.present()) if (e !== entry && this._isMovedCopy(e, id)) await store.rmRetry(e.vault.itemDir(id)).catch(() => {});
+    const waiting = entry.cloud ? this.cloudPending.get(entry.id) : null;
+    if (waiting && waiting.has(id)) await this._dropCloudMove(entry, id).catch(() => {});
   }
 
   /** The newest folder file of the drives that are here. */
@@ -1186,4 +1624,4 @@ class VaultSet {
   }
 }
 
-module.exports = { MOVED_MARK, VaultSet, aadEscrow, readCopies, driveRoot, formatGb, MAX_MEMBERS };
+module.exports = { MOVED_MARK, VaultSet, aadEscrow, readCopies, driveRoot, formatGb, MAX_MEMBERS, cloudFileKind, cloudLabel };

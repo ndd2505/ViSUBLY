@@ -5,8 +5,11 @@
 //   cloud-state   --path <p> | --dir <d> [--recurse] | --stdin  [--quick]   one {"type":"state"} per file
 //                 (--stdin: one path per line; --quick: attributes, size and allocated size only, no handle)
 //   cloud-watch   --path <p> [--ms 500] [--until full|free|sync] [--timeout <s>]   state lines while it changes
-//   cloud-pin     --path <p>    "Always keep on this device": the provider downloads the file and keeps it
-//   cloud-unpin   --path <p>    "Free up space": iCloud frees the local copy itself a few seconds later
+//   cloud-pin     --path <p> | --stdin  [--flat]   "Always keep on this device": the provider downloads the file
+//                 and keeps it. A folder is pinned with everything in it, unless --flat (the folder alone: what
+//                 is put in it later inherits the pin, what is in it now keeps its own). --stdin: one path per line.
+//   cloud-unpin   --path <p> | --stdin  [--flat]   "Free up space": iCloud frees the local copy a few seconds later
+//   cloud-pinstate --state unspecified|pinned|unpinned|excluded|inherit  --path <p> | --stdin  [--flat]   (tests)
 //   cloud-hydrate --path <p> [--offset <n>] [--length <n>]    download (a range of) the file now; blocks until done
 // Measured 21/12 (GĐ0, iCloud for Windows 15.11, sync root policy "full" hydration + auto-dehydration):
 //  * iCloud frees a file a few seconds after it is unpinned, by opening it "with lock" (no sharing). Any other handle
@@ -78,8 +81,9 @@ public static class CloudFiles
     "cloud-root" => Root(opts.Need("path")),
     "cloud-state" => State(opts),
     "cloud-watch" => Watch(opts),
-    "cloud-pin" => SetPin(opts.Need("path"), 1),
-    "cloud-unpin" => SetPin(opts.Need("path"), 2),
+    "cloud-pin" => Pin(opts, 1),
+    "cloud-unpin" => Pin(opts, 2),
+    "cloud-pinstate" => Pin(opts, Array.IndexOf(PinNames, opts.Need("state"))),
     "cloud-hydrate" => Hydrate(opts.Need("path"), opts.Long("offset", 0), opts.Long("length", -1)),
     _ => throw new ArgumentException($"Unknown command {command}.")
   };
@@ -282,7 +286,28 @@ public static class CloudFiles
     }
   }
 
-  static int SetPin(string path, int state)
+  static int Pin(Opts opts, int state)
+  {
+    if (state < 0) throw new ArgumentException("Unknown --state.");
+    bool flat = opts.Str("flat") != null;
+    if (opts.Str("stdin") == null) return SetPin(opts.Need("path"), state, flat);
+    // Kho trên iCloud (GĐ2): the small files of a cloud drive kept on this PC, in one run.
+    int count = 0, failed = 0;
+    var begun = DateTime.UtcNow;
+    using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
+    string? line;
+    while ((line = input.ReadLine()) != null)
+    {
+      var p = line.Trim();
+      if (p.Length == 0) continue;
+      if (SetPin(p, state, flat) != 0) failed++;
+      count++;
+    }
+    Out.Emit(("type", "done"), ("files", count), ("failed", failed), ("ms", (long)(DateTime.UtcNow - begun).TotalMilliseconds));
+    return failed == 0 ? 0 : 4;
+  }
+
+  static int SetPin(string path, int state, bool flat)
   {
     uint attrs = GetFileAttributesW(path);
     bool dir = attrs != Invalid && (attrs & AttrDirectory) != 0;
@@ -296,7 +321,7 @@ public static class CloudFiles
         h.Dispose();
         return err == ErrorAccessDenied ? AccessDenied : unchecked((int)(0x80070000 | (uint)err));
       }
-      using (h) return CfSetPinState(h, state, dir ? 1 /* RECURSE */ : 0, IntPtr.Zero);
+      using (h) return CfSetPinState(h, state, dir && !flat ? 1 /* RECURSE */ : 0, IntPtr.Zero);
     }
     // Attribute access first: a handle with data access would make iCloud's own "free up space" fail.
     string access = "attributes";
@@ -306,7 +331,7 @@ public static class CloudFiles
       access = "data";
       hr = Pin(FileReadData | FileReadAttributes | FileWriteAttributes);
     }
-    Out.Emit(("type", "pin"), ("path", path), ("pin", Name(PinNames, state)), ("ok", hr == 0), ("hresult", Hex(hr)),
+    Out.Emit(("type", "pin"), ("path", path), ("pin", Name(PinNames, state)), ("flat", dir && flat), ("ok", hr == 0), ("hresult", Hex(hr)),
       ("message", HrMessage(hr)), ("access", access));
     return hr == 0 ? 0 : 4;
   }

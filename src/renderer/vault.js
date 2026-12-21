@@ -614,6 +614,11 @@ function vaultCloseTopDialog() {
 async function vaultPlay(id) {
   const item = (vs.items || []).find((i) => i.id === id);
   if (!item || item.broken) return;
+  // Kho trên iCloud (GĐ2): a video only on the cloud is never opened (it would come down whole, minutes, no %).
+  if (item.cloud && item.cloud.only !== false) {
+    showToast(`Video này đang chỉ có trên ${item.cloud.provider}. Để xem: menu ⋯ của video › Kéo về máy… (xem thẳng từ mây sẽ có ở bản sau).`);
+    return;
+  }
   stopVaultPreview();
   const current = document.getElementById("mainPlayerVideo");
   if (current) {
@@ -1209,6 +1214,8 @@ function stopVaultPreview() {
 }
 
 function startVaultPreview(p, item) {
+  // Only on the cloud and no preview clip: nothing to play on hover (the video itself would be downloaded).
+  if (!item.previewUrl && item.cloud && item.cloud.only !== false) return;
   const video = document.createElement("video");
   video.className = "vault-preview";
   video.muted = true;
@@ -3869,8 +3876,8 @@ function patchVaultPinCells(digits) {
 function renderVaultStripDrives(members) {
   const u = vMembersUi();
   const rows = members.map((m) => {
-    const info = (u.drives || []).find((d) => d.root.toUpperCase() === m.root) || null;
-    const name = `ổ ${vMemberLetter(m)} · ${m.primary ? "Kho chính" : (info && info.label) || "Ổ đĩa"}`;
+    const info = m.cloud ? null : (u.drives || []).find((d) => d.root.toUpperCase() === m.root) || null;
+    const name = m.cloud ? `${m.cloud.provider} · trên mây` : `ổ ${vMemberLetter(m)} · ${m.primary ? "Kho chính" : (info && info.label) || "Ổ đĩa"}`;
     const free = m.free && m.free.total ? m.free : null;
     const used = free ? Math.min(100, ((free.total - free.free) / free.total) * 100) : 0;
     const note = !m.present ? (m.state === "missing" ? "Chưa cắm: video trên ổ này hiện mờ, cắm lại là xem được." : (m.error && m.error.message) || "Không mở được Kho trên ổ này.") : m.primary ? "Video mới vào Kho ở ổ này." : "";
@@ -4246,6 +4253,7 @@ function renderVaultSection(name, items, index, animate) {
           ["folder-import", "folder", "Thêm video từ máy tính…"],
           ["folder-edit", "edit", "Sửa tên, mô tả, ảnh bìa"],
           ...(vMoveOk() ? [["mvd-folder", "drive", "Chuyển cả thư mục sang ổ khác…"]] : []),
+          ...vCloudMenu(items, "folder"),
           ["group-export", "out", "Lấy cả thư mục ra khỏi Kho"],
           null,
           ["group-delete", "trash", "Xoá cả thư mục", true]
@@ -4311,6 +4319,8 @@ function renderVaultCard(item, { showGroup = false } = {}) {
           ${vCodec(item) ? `<span class="vault-badge ${item.format !== "keep" ? "is-accent" : ""}">${escapeHtml(vCodec(item))}</span>` : ""}
           ${vHasSub(item) ? `<span class="vault-badge is-sub" title="${escapeAttr(vSubTitle(item))}">SUB</span>` : ""}
           ${item.encrypted ? `<span class="vault-badge" title="Đã mã hoá">${icon("lock", { size: 12, stroke: 2.4 })}</span>` : ""}
+          ${item.cloud && item.cloud.uploading ? `<span class="vault-badge is-moving" title="${escapeAttr(`Đang tải lên ${item.cloud.provider}: bản trên ổ cũ được xoá khi ${item.cloud.provider} nhận đủ`)}">${icon("cloudUp", { size: 12, stroke: 2.4 })}Đang tải lên</span>`
+            : item.cloud ? `<span class="vault-badge ${item.cloud.only !== false ? "is-cloud" : ""}" title="${escapeAttr(item.cloud.only !== false ? `Chỉ có trên ${item.cloud.provider}` : `Trên ${item.cloud.provider}, có cả trên máy này`)}">${icon("cloud", { size: 12, stroke: 2.4 })}</span>` : ""}
           ${playing ? `<span class="vault-badge is-now">Vừa xem</span>` : ""}
           ${vIsNew(item) ? `<span class="vault-badge is-new">Mới</span>` : ""}
           ${item.watched && !vIsResume(item) ? `<span class="vault-badge" title="Đã xem">Đã xem</span>` : ""}
@@ -4332,6 +4342,7 @@ function renderVaultCard(item, { showGroup = false } = {}) {
             ["subs", "captions", (item.subtitles || []).length ? `Phụ đề (${item.subtitles.length})…` : "Thêm phụ đề…"],
             ["move", "folderMove", "Chuyển sang thư mục khác"],
             ...(vMoveOk() ? [["mvd-item", "drive", "Chuyển sang ổ khác…"]] : []),
+            ...vCloudMenu([item], "item"),
             ["export", "out", "Lấy ra khỏi Kho"],
             null,
             ["delete", "trash", "Xoá", true]
@@ -4899,7 +4910,7 @@ function vHealthSnoozed(m) {
 
 /** Another drive of the Kho that can take the failing drive's videos: here, healthy, most free space. */
 function vHealthTarget(m) {
-  return vMembers().filter((x) => x.id !== m.id && x.present && !x.failing).sort((a, b) => ((b.free && b.free.free) || 0) - ((a.free && a.free.free) || 0))[0] || null;
+  return vMembers().filter((x) => x.id !== m.id && x.present && !x.failing && !x.cloud).sort((a, b) => ((b.free && b.free.free) || 0) - ((a.free && a.free.free) || 0))[0] || null;
 }
 
 function renderVaultHealthBanners() {
@@ -5008,7 +5019,7 @@ function vChkTime(sec) {
 /** Problems still open on a drive of the result (kept, deleted and fixed ones are not). */
 function vCheckOpen(d) {
   if (!d || d.skipped) return 0;
-  return (d.partial || []).filter((p) => !p.kept && !p.done).length + (d.missing || []).filter((p) => !p.done).length + (d.orphans && d.orphans.count ? 1 : 0);
+  return (d.partial || []).filter((p) => !p.kept && !p.done).length + (d.missing || []).filter((p) => !p.done).length + (d.orphans && d.orphans.count ? 1 : 0) + (d.cloud && Array.isArray(d.cloud.sizeOff) ? d.cloud.sizeOff.length : 0);
 }
 
 function vCheckLast(sum) {
@@ -5165,7 +5176,9 @@ function renderVaultCheckDrive(d, m) {
       ${tile((d.partial || []).length, "hỏng một phần", (d.partial || []).length ? "is-bad" : "")}
       ${tile((d.missing || []).length, "không thấy file", (d.missing || []).length ? "is-warn" : "")}
       ${tile(orph.count, orph.count ? `file thừa · ${vBytes(orph.bytes)}` : "file thừa", orph.count ? "is-warn" : "")}
+      ${d.cloud ? tile(d.cloud.count, "chỉ trên mây", "") : ""}
     </div>
+    ${d.cloud && d.cloud.count ? `<div class="vault-chk-lock">${icon("cloud", { size: 14, stroke: 2.2 })}<span>${d.cloud.count} video chỉ có trên ${escapeHtml(d.cloud.provider)} (${vBytes(d.cloud.bytes)}): không tải về để giải mã lại, chỉ so cỡ file với bản mã hoá.${(d.cloud.sizeOff || []).length ? ` ${d.cloud.sizeOff.length} video sai cỡ: ${escapeHtml(d.cloud.sizeOff.slice(0, 5).map((p) => p.title || "Video").join(", "))}${d.cloud.sizeOff.length > 5 ? "…" : ""}.` : " Cỡ file đều đúng."}</span></div>` : ""}
     ${lockLine}
     ${probs ? `<div class="vault-chk-probs">${probs}</div>` : `<p class="muted vault-chk-allgood">Không có vấn đề nào trên ổ ${escapeHtml(letter)}.</p>`}`;
 }
@@ -5420,10 +5433,71 @@ function vMembers() {
   return (vs.st && vs.st.members) || [];
 }
 
-/** "Chuyển sang ổ khác" shows when the Kho is open on at least two drives that are here. */
+/** "Chuyển sang ổ khác" shows when the Kho is open on at least two drives that are here (iCloud counts: GĐ3). */
 function vMoveOk() {
   const ms = vMembers();
   return vaultReady() && ms.length > 1 && ms.filter((m) => m.present).length > 1;
+}
+
+// ---- Kho trên iCloud GĐ3: "Đẩy lên iCloud" / "Kéo về máy" ----------------------------------------------------
+const V_CLOUD_UP_BPS = 3 * 1024 * 1024; // iCloud upload measured 21/12: ~3 MB/s
+const V_CLOUD_DOWN_BPS = 13 * 1024 * 1024; // download: 13-18 MB/s (GĐ0)
+const V_CLOUD_STAGE = 1.7; // a download holds ~1.7x the video on the iCloud Drive's disk (+ 512 MB)
+const vRootOf = (m) => String((m && m.root) || "").slice(0, 2).toUpperCase();
+
+/** The cloud drive of the Kho (here or not), or null. */
+function vCloudMember() {
+  return vMembers().find((m) => m.cloud) || null;
+}
+
+function vIsOnCloud(item) {
+  const c = vCloudMember();
+  return Boolean(c && item && item.memberId === c.id);
+}
+
+/** What moving items to drive d means (bảng O + GĐ3): sizes, room, the iCloud parts. */
+function vMovePlan(items, d) {
+  const moving = items.filter((i) => !i.absent && i.memberId !== d.id);
+  const size = moving.reduce((a, i) => a + (i.size || 0), 0);
+  const cloud = vCloudMember();
+  if (d.cloud) {
+    const disk = vRootOf(d);
+    const direct = moving.filter((i) => vRootOf(vMembers().find((m) => m.id === i.memberId)) === disk);
+    const copied = moving.filter((i) => !direct.includes(i));
+    const biggest = copied.reduce((a, i) => Math.max(a, i.size || 0), 0);
+    const room = d.local && d.local.free != null ? d.local.free : null;
+    const needRoom = copied.length ? biggest + V_MOVE_RESERVE : 0;
+    // Copies wait for the videos renamed in to go up and free the room; with none of those the room must be there.
+    const short = copied.length > 0 && !direct.length && room != null && room < needRoom;
+    const copiedSize = copied.reduce((a, i) => a + (i.size || 0), 0);
+    return { up: true, moving, size, direct, copied, disk, room, needRoom, short, seconds: size / V_CLOUD_UP_BPS + copiedSize / V_MOVE_DRIVE_BPS };
+  }
+  const down = cloud ? moving.filter((i) => i.memberId === cloud.id) : [];
+  const free = d.free && d.free.free != null ? d.free.free : null;
+  const plan = { up: false, moving, size, down, free, short: free != null && free < size + V_MOVE_RESERVE, downShort: false, downNeed: 0, cloudDisk: "", cloudRoom: null, seconds: size / V_MOVE_DRIVE_BPS };
+  if (down.length) {
+    const biggest = down.reduce((a, i) => Math.max(a, i.size || 0), 0);
+    plan.cloudDisk = vRootOf(cloud);
+    plan.cloudRoom = cloud.local && cloud.local.free != null ? cloud.local.free : null;
+    plan.downNeed = Math.ceil(biggest * V_CLOUD_STAGE) + 512 * 1024 ** 2 + V_MOVE_RESERVE + (vRootOf(d) === plan.cloudDisk ? biggest : 0);
+    plan.downShort = plan.cloudRoom != null && plan.cloudRoom < plan.downNeed;
+    plan.seconds += down.reduce((a, i) => a + (i.size || 0), 0) / V_CLOUD_DOWN_BPS;
+  }
+  return plan;
+}
+
+/** Menu entries of a folder / a video for iCloud (only with a cloud drive that is here). */
+function vCloudMenu(items, kind) {
+  const c = vCloudMember();
+  if (!c || !c.present || !vaultReady()) return [];
+  const usable = items.filter((i) => !i.absent);
+  const up = usable.some((i) => i.memberId !== c.id);
+  const down = usable.some((i) => i.memberId === c.id);
+  const what = kind === "folder" ? "cả thư mục " : "";
+  return [
+    ...(up ? [[`mvd-up-${kind}`, "cloudUp", `Đẩy ${what}lên ${c.label || "iCloud"}…`]] : []),
+    ...(down ? [[`mvd-down-${kind}`, "cloudDown", `Kéo ${what}về máy…`]] : [])
+  ];
 }
 
 function vLetterOf(memberId) {
@@ -5476,14 +5550,28 @@ function vMoveItemPct(j, it) {
   return Math.max(0, Math.min(100, Math.round(((j.bytesDone - (it.startBytes || 0)) / it.size) * 100)));
 }
 
+/** "đã chờ 3:20" since a moment (uploads and downloads of iCloud have no %). */
+function vWaited(at) {
+  const sec = Math.max(0, Math.round((Date.now() - (at || Date.now())) / 1000));
+  return `đã chờ ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+
 function vMoveItemText(j, it) {
   const from = vItFrom(it) || "ổ cũ";
+  const cloud = vCloudMember();
+  const provider = (cloud && cloud.cloud && cloud.cloud.provider) || "iCloud";
   switch (it.st) {
-    case "done": return it.skipped ? "đã ở ổ này" : `đã chuyển · ${vBytes(it.size)}`;
+    case "done":
+      if (it.skipped) return "đã ở ổ này";
+      if (j.options.cloud === "up") return `đã lên ${provider} · ${vBytes(it.size)}`;
+      return `${it.how === "down" ? "đã kéo về" : "đã chuyển"} · ${vBytes(it.size)}`;
     case "copy": return `đang chép ${vMoveItemPct(j, it)} %${j.speed > 0 ? ` · ${vBytes(j.speed)}/s` : ""}`;
     case "verify": return "đang kiểm tra";
+    case "move": return `đang đưa vào ${provider}`;
+    case "upload": return `đang tải lên ${provider} · ${vWaited(it.upAt)}`;
+    case "download": return `đang tải về từ ${provider} · ${vWaited(it.downAt)}`;
     case "delete": return `đang xoá bản trên ${from}`;
-    case "error": return `đọc lỗi · vẫn ở ${from}`;
+    case "error": return j.options.cloud ? `${it.err || "không chuyển được"} · vẫn ở ${from}` : `đọc lỗi · vẫn ở ${from}`;
     default: return vaultJobPaused(j) ? "tạm dừng" : `chờ${it.size ? ` · ${vBytes(it.size)}` : ""}`;
   }
 }
@@ -5495,11 +5583,14 @@ function vMoveRunLine(j) {
 
 function vMoveNowLine(j) {
   const items = j.items || [];
-  const i = items.findIndex((it) => ["copy", "verify", "delete"].includes(it.st));
-  if (i < 0) return "";
+  const i = items.findIndex((it) => ["copy", "verify", "delete", "move", "download"].includes(it.st));
+  if (i < 0) {
+    const ups = items.filter((it) => it.st === "upload");
+    return ups.length ? `Đang chờ iCloud tải lên ${ups.length} video · ${vWaited(Math.min(...ups.map((it) => it.upAt || Date.now())))}` : "";
+  }
   const it = items[i];
   const next = items.slice(i + 1).find((x) => x.st === "wait");
-  const what = it.st === "copy" ? "Đang chép" : it.st === "verify" ? "Đang kiểm tra" : "Đang xoá bản cũ";
+  const what = it.st === "copy" ? "Đang chép" : it.st === "verify" ? "Đang kiểm tra" : it.st === "move" ? "Đang đưa vào iCloud" : it.st === "download" ? "Đang tải về từ iCloud" : "Đang xoá bản cũ";
   return `${what}: <strong>${escapeHtml(it.title)}</strong>${it.st === "copy" ? ` · ${vMoveItemPct(j, it)} %` : ""}${next ? ` · tiếp theo: ${escapeHtml(next.title)}` : ""}`;
 }
 
@@ -5556,21 +5647,23 @@ function renderVaultMoveBar(name) {
 function renderVaultMoveBadge(item) {
   const mv = vMoveStateOf(item.id);
   if (!mv) return "";
-  if (["copy", "verify", "delete"].includes(mv.it.st)) return `<span class="vault-badge is-moving">${vSpin()}Đang chuyển</span>`;
-  if (mv.it.st === "error") return `<span class="vault-badge is-warn-badge">Đọc lỗi · vẫn ở ${escapeHtml(vItFrom(mv.it) || "ổ cũ")}</span>`;
+  if (["copy", "verify", "delete", "move"].includes(mv.it.st)) return `<span class="vault-badge is-moving">${vSpin()}Đang chuyển</span>`;
+  if (mv.it.st === "download") return `<span class="vault-badge is-moving">${vSpin()}Đang tải về</span>`;
+  if (mv.it.st === "error") return `<span class="vault-badge is-warn-badge">${mv.job.options.cloud ? "Không chuyển được" : "Đọc lỗi"} · vẫn ở ${escapeHtml(vItFrom(mv.it) || "ổ cũ")}</span>`;
   return "";
 }
 
-function openVaultDriveMove(ids, { kind = "sel", name = "", group = null, from = "" } = {}) {
+function openVaultDriveMove(ids, { kind = "sel", name = "", group = null, from = "", to = "" } = {}) {
   const list = ids.filter((id) => findVaultItem(id));
   if (!list.length) return render();
   hideVaultMoveToast();
   const items = list.map(findVaultItem);
-  const ms = vMembers().filter((m) => m.present && !m.failing);
+  // A drive to suggest: the one asked for ("Đẩy lên iCloud"), else the Kho chính or the roomiest drive (never iCloud).
+  const ms = vMembers().filter((m) => m.present && !m.failing && !m.cloud);
   const away = (m) => items.filter((i) => i.memberId !== m.id).length;
   const primary = ms.find((m) => m.primary && away(m) === items.length);
   const roomy = ms.filter((m) => away(m) > 0).sort((a, b) => ((b.free && b.free.free) || 0) - ((a.free && a.free.free) || 0))[0];
-  vs.modal = { type: "drive-move", needsOpen: true, ids: list, kind, name, group, to: (primary || roomy || {}).id || "", phase: "pick", jobId: "", busy: false, error: "", from };
+  vs.modal = { type: "drive-move", needsOpen: true, ids: list, kind, name, group, to: to || (primary || roomy || {}).id || "", phase: "pick", jobId: "", busy: false, error: "", from };
   return render();
 }
 
@@ -5595,51 +5688,86 @@ function vMovePhase(m) {
   return "run";
 }
 
+/** The line under a drive of the pick dialog, and whether it can be picked (GĐ3: iCloud, and videos coming down). */
+function vMovePickRow(items, d) {
+  const plan = vMovePlan(items, d);
+  const here = plan.moving.length === 0;
+  const already = items.length - plan.moving.length;
+  if (here) return { plan, off: true, warn: false, note: d.cloud ? `Đã ở ${d.cloud.provider}` : "Đang ở ổ này" };
+  if (!d.present) return { plan, off: true, warn: false, note: d.cloud ? `Không thấy thư mục Kho trong ${d.cloud.provider}` : "Không thấy ổ này" };
+  if (d.cloud) {
+    const parts = [];
+    if (plan.direct.length) parts.push(`${plan.direct.length} video trên ổ ${plan.disk} chuyển thẳng, không tốn chỗ`);
+    if (plan.copied.length) parts.push(`${plan.copied.length} video chép tạm qua ổ ${plan.disk} (cần ${vBytes(plan.needRoom)} trống, gồm 5 GB dự phòng; còn ${plan.room != null ? vBytes(plan.room) : "?"})`);
+    parts.push(`tải lên khoảng ${vDuration(plan.size / V_CLOUD_UP_BPS)}`);
+    if (already) parts.push(`${already} video đã ở đó`);
+    if (plan.short) return { plan, off: true, warn: true, note: `Thiếu chỗ tạm trên ổ ${plan.disk}: cần ${vBytes(plan.needRoom)}, còn ${vBytes(plan.room)}` };
+    return { plan, off: false, warn: plan.copied.length > 0 && plan.room != null && plan.room < plan.needRoom, note: parts.join(" · ") };
+  }
+  if (d.failing) return { plan, off: true, warn: true, note: "Windows báo ổ này sắp hỏng: không nhận video mới" };
+  if (plan.short) return { plan, off: true, warn: true, note: `Thiếu chỗ: cần ${vBytes(plan.size + V_MOVE_RESERVE)} (gồm 5 GB dự phòng), còn ${vBytes(plan.free)}` };
+  if (plan.downShort) return { plan, off: true, warn: true, note: `Thiếu chỗ trên ổ ${plan.cloudDisk} để tải về từ iCloud: cần ${vBytes(plan.downNeed)}, còn ${vBytes(plan.cloudRoom)}` };
+  const downText = plan.down.length ? ` · ${plan.down.length} video tải về từ iCloud trước` : "";
+  return { plan, off: false, warn: false, note: `Sau khi chuyển còn ${plan.free != null ? vBytes(plan.free - plan.size) : "?"} · ổ tốt${downText}${already ? ` · ${already} video đã ở ổ này` : ""}` };
+}
+
 function renderVaultMovePick(m) {
   const items = m.ids.map(findVaultItem).filter(Boolean);
   const rows = vMembers().map((d) => {
-    const moving = items.filter((i) => i.memberId !== d.id);
-    const need = moving.reduce((a, i) => a + (i.size || 0), 0);
-    const free = d.free && d.free.free != null ? d.free.free : null;
-    const here = moving.length === 0;
-    const short = free != null && free < need + V_MOVE_RESERVE;
-    const off = here || !d.present || d.failing || short;
-    let note;
-    if (here) note = "Đang ở ổ này";
-    else if (!d.present) note = "Không thấy ổ này";
-    else if (d.failing) note = "Windows báo ổ này sắp hỏng: không nhận video mới";
-    else if (short) note = `Thiếu chỗ: cần ${vBytes(need + V_MOVE_RESERVE)} (gồm 5 GB dự phòng), còn ${vBytes(free)}`;
-    else note = `Sau khi chuyển còn ${free != null ? vBytes(free - need) : "?"} · ổ tốt${moving.length < items.length ? ` · ${items.length - moving.length} video đã ở ổ này` : ""}`;
+    const r = vMovePickRow(items, d);
+    const free = d.cloud ? null : d.free && d.free.free != null ? d.free.free : null;
+    const off = r.off;
+    const short = r.warn;
+    const note = r.note;
     const on = !off && m.to === d.id;
     return `
       <label class="vault-mv-drive ${on ? "is-on" : ""} ${off ? "is-off" : ""}">
         <input type="radio" name="vaultMoveDrive" data-vault="mvd-pick" data-value="${escapeAttr(d.id)}" ${on ? "checked" : ""} ${off || m.busy ? "disabled" : ""}>
         <span class="vault-mv-drive-text">
-          <span class="vault-mv-drive-top"><strong>${escapeHtml(vMemberLetter(d))} · ${escapeHtml(vMemberName(d))}</strong><span class="muted up-small">${free != null ? `còn ${vBytes(free)}` : ""}</span></span>
+          <span class="vault-mv-drive-top"><strong>${d.cloud ? `${icon("cloud", { size: 14, stroke: 2 })} ${escapeHtml(d.cloud.provider)} · luôn mã hoá` : `${escapeHtml(vMemberLetter(d))} · ${escapeHtml(vMemberName(d))}`}</strong><span class="muted up-small">${free != null ? `còn ${vBytes(free)}` : ""}</span></span>
           <span class="up-small ${d.failing || short ? "vault-mv-warn" : "muted"}">${escapeHtml(note)}</span>
         </span>
       </label>`;
   }).join("");
   const target = vMembers().find((d) => d.id === m.to);
-  const moving = target ? items.filter((i) => i.memberId !== target.id) : [];
-  const need = moving.reduce((a, i) => a + (i.size || 0), 0);
-  const minutes = Math.max(1, Math.round(need / V_MOVE_DRIVE_BPS / 60));
-  const ok = Boolean(target && moving.length && target.present && !target.failing && !(target.free && target.free.free != null && target.free.free < need + V_MOVE_RESERVE));
+  const picked = target ? vMovePickRow(items, target) : null;
+  const plan = picked ? picked.plan : { moving: [], size: 0, seconds: 0, down: [] };
+  const moving = plan.moving;
+  const need = plan.size;
+  const ok = Boolean(target && picked && !picked.off && moving.length);
+  const toCloud = Boolean(target && target.cloud);
+  const pulling = !toCloud && (plan.down || []).length > 0;
+  const provider = toCloud ? target.cloud.provider : (vCloudMember() && vCloudMember().cloud && vCloudMember().cloud.provider) || "iCloud";
+  const title = toCloud ? `Đẩy lên ${provider}` : pulling && plan.down.length === moving.length ? "Kéo về máy" : "Chuyển sang ổ khác";
+  const info = toCloud
+    ? `
+        <span><strong>Từng video một:</strong> đưa vào ${escapeHtml(provider)} → ${escapeHtml(provider)} tải lên → khi ${escapeHtml(provider)} nhận đủ mới bỏ bản trên máy và xoá bản trên ổ cũ.</span>
+        <span><strong>Luôn mã hoá:</strong> lên mây đúng các file đã mã hoá như trên ổ (tên video, thư mục, ảnh bìa đều khoá), cùng mã PIN. Ảnh bìa và thông tin video vẫn ở trên máy; video chỉ còn trên mây.${need ? ` Ước tính khoảng ${vDuration(plan.seconds)} cho ${vBytes(need)} (${escapeHtml(provider)} tải lên ~3 MB/s).` : ""}</span>
+        <span>Tắt app giữa chừng: không mất video nào. Video đã vào ${escapeHtml(provider)} vẫn được tải lên, lần mở sau app làm nốt việc xoá bản cũ.</span>`
+    : pulling
+      ? `
+        <span><strong>Từng video một:</strong> tải về từ ${escapeHtml(provider)} → chép vào Kho ổ ${escapeHtml(vMemberLetter(target))} → đọc lại để kiểm tra → mới xoá bản trên ${escapeHtml(provider)}.</span>
+        <span><strong>Không nén lại, không mã hoá lại.</strong> ${escapeHtml(provider)} tải cả video một lần (không có %), cần chỗ trống tạm trên ổ ${escapeHtml(plan.cloudDisk || "")} khoảng 1,7 lần video.${need ? ` Ước tính khoảng ${vDuration(plan.seconds)} cho ${vBytes(need)}.` : ""}</span>
+        <span>Tắt app hay bấm Dừng giữa chừng: video chưa kéo về vẫn ở trên ${escapeHtml(provider)}, phần đã tải dở được trả lại mây.</span>`
+      : `
+        <span><strong>Từng video một:</strong> chép sang Kho ổ mới → đọc lại để kiểm tra → mới xoá bản trên ổ cũ.</span>
+        <span><strong>Không nén lại, không mã hoá lại:</strong> các ổ dùng chung chìa Kho nên file được chép nguyên vẹn, chỉ tốn thời gian chép.${need ? ` Ước tính khoảng ${Math.max(1, Math.round(need / V_MOVE_DRIVE_BPS / 60))} phút cho ${vBytes(need)}.` : ""}</span>
+        <span>Tắt app giữa chừng: video đã chuyển nằm ở ổ mới, video chưa chuyển vẫn ở ổ cũ, phần chép dở được dọn ở lần mở sau.</span>`;
+  const label = toCloud ? `Đẩy ${moving.length} video lên ${escapeHtml(provider)}`
+    : pulling && plan.down.length === moving.length ? `Kéo ${moving.length} video về ổ ${escapeHtml(vMemberLetter(target))}`
+      : `Chuyển ${moving.length} video sang ${escapeHtml(target ? vMemberLetter(target) : "")}${m.kind === "merge" ? ` rồi gỡ ${escapeHtml(vLetterOf(m.from))}` : ""}`;
   return vDialog(`
-    ${vDialogHead("Chuyển sang ổ khác", escapeHtml(vMoveSrcLine(m)), !m.busy)}
+    ${vDialogHead(escapeHtml(title), escapeHtml(vMoveSrcLine(m)), !m.busy)}
     <div class="vault-mv-body">
       <span class="vault-mv-label" id="vaultMvLabel">Chuyển tới Kho trên ổ</span>
       <div class="vault-mv-drives" role="radiogroup" aria-labelledby="vaultMvLabel">${rows}</div>
-      <div class="vault-mv-info up-small">
-        <span><strong>Từng video một:</strong> chép sang Kho ổ mới → đọc lại để kiểm tra → mới xoá bản trên ổ cũ.</span>
-        <span><strong>Không nén lại, không mã hoá lại:</strong> các ổ dùng chung chìa Kho nên file được chép nguyên vẹn, chỉ tốn thời gian chép.${need ? ` Ước tính khoảng ${minutes} phút cho ${vBytes(need)}.` : ""}</span>
-        <span>Tắt app giữa chừng: video đã chuyển nằm ở ổ mới, video chưa chuyển vẫn ở ổ cũ, phần chép dở được dọn ở lần mở sau.</span>
+      <div class="vault-mv-info up-small">${info}
       </div>
       ${m.error ? `<div class="inline-error">${escapeHtml(m.error)}</div>` : ""}
     </div>
     <div class="up-dialog-actions">
       <button type="button" class="btn ghost" data-vault="modal-close">Huỷ</button>
-      <button type="button" class="btn primary" data-vault="mvd-start" ${ok && !m.busy ? "" : "disabled"}>${m.busy ? "Đang bắt đầu…" : ok ? `Chuyển ${moving.length} video sang ${escapeHtml(vMemberLetter(target))}${m.kind === "merge" ? ` rồi gỡ ${escapeHtml(vLetterOf(m.from))}` : ""}` : "Chọn ổ"}</button>
+      <button type="button" class="btn primary" data-vault="mvd-start" ${ok && !m.busy ? "" : "disabled"}>${m.busy ? "Đang bắt đầu…" : ok ? label : "Chọn ổ"}</button>
     </div>`, { cls: "vault-mv-dialog" });
 }
 
@@ -5647,16 +5775,18 @@ function renderVaultMoveRun(j) {
   const toLetter = vMoveTo(j);
   const list = (j.items || []).map((it) => {
     const ico = it.st === "done" ? icon("check", { size: 15, stroke: 2.8 }) : it.st === "error" ? icon("warn", { size: 15 })
-      : ["copy", "verify", "delete"].includes(it.st) ? `${vSpin()}` : `<span class="vault-mv-dot" aria-hidden="true"></span>`;
+      : ["copy", "verify", "delete", "move", "upload", "download"].includes(it.st) ? `${vSpin()}` : `<span class="vault-mv-dot" aria-hidden="true"></span>`;
     return `<li class="vault-mv-it is-${it.st}"><span class="vault-mv-ico">${ico}</span><span class="vault-mv-name" title="${escapeAttr(it.title)}">${escapeHtml(it.title)}</span><span class="vault-mv-st up-small" data-mv-it="${escapeAttr(it.id)}">${escapeHtml(vMoveItemText(j, it))}</span></li>`;
   }).join("");
   return vDialog(`
-    ${vDialogHead(`Đang chuyển sang ổ ${escapeHtml(toLetter)}`, escapeHtml(j.name), true)}
+    ${vDialogHead(j.options.cloud === "up" ? `Đang đẩy lên ${escapeHtml(toLetter)}` : j.options.cloud === "down" ? `Đang kéo về ổ ${escapeHtml(toLetter)}` : `Đang chuyển sang ổ ${escapeHtml(toLetter)}`, escapeHtml(j.name), true)}
     <div class="vault-mv-body" data-mv-job="${escapeAttr(j.id)}">
       <div class="vault-mv-top"><strong class="vault-mv-pct" data-mv-pct>${Math.floor(j.percent || 0)}%</strong><span class="muted up-small" data-mv-line>${escapeHtml(vMoveRunLine(j))}</span></div>
       <span class="up-bar ${vaultJobPaused(j) ? "is-paused" : ""}"><span data-mv-bar style="width:${Math.min(100, j.percent || 0).toFixed(1)}%"></span></span>
       <ol class="vault-mv-list" aria-label="Từng video">${list}</ol>
-      <span class="muted up-small">Đóng hộp này thì việc vẫn chạy và hiện trong Tiến trình. Video đang chuyển vẫn xem được, bản trên ổ cũ chỉ bị xoá khi bản mới đã kiểm tra xong.</span>
+      <span class="muted up-small">${j.options.cloud === "up"
+        ? "Đóng hộp này thì việc vẫn chạy và hiện trong Tiến trình. Video đang tải lên vẫn xem được; bản trên ổ cũ chỉ bị xoá khi iCloud đã nhận đủ. Tắt app cũng không sao: lần mở sau app làm nốt."
+        : "Đóng hộp này thì việc vẫn chạy và hiện trong Tiến trình. Video đang chuyển vẫn xem được, bản trên ổ cũ chỉ bị xoá khi bản mới đã kiểm tra xong."}</span>
     </div>
     <div class="up-dialog-actions">
       <button type="button" class="btn danger-text" data-vault="mvd-stop" data-id="${escapeAttr(j.id)}">Dừng</button>
@@ -5669,10 +5799,19 @@ function renderVaultMoveDone(j) {
   const failed = j.failedCount || 0;
   const from = vMoveFromLetters(j);
   const removed = Boolean(j.options.removeAfter) && !vMembers().some((x) => x.id === j.options.removeAfter);
-  const title = failed ? `Đã chuyển ${j.doneCount}/${j.count} video sang ổ ${toLetter}` : `Đã chuyển ${j.doneCount} video sang ổ ${toLetter}`;
+  const up = j.options.cloud === "up";
+  const down = j.options.cloud === "down";
+  const verb = up ? "Đã đẩy" : down ? "Đã kéo" : "Đã chuyển";
+  const where = up ? `lên ${toLetter}` : down ? `về ổ ${toLetter}` : `sang ổ ${toLetter}`;
+  const title = failed ? `${verb} ${j.doneCount}/${j.count} video ${where}` : `${verb} ${j.doneCount} video ${where}`;
+  const freed = vBytes((j.result && j.result.freedBytes) || j.movedBytes || 0);
   const text = failed
-    ? `${failed} video đọc lỗi trên ổ ${from} nên vẫn để ở ổ đó, xem được như cũ.`
-    : `${removed ? `Đã gỡ Kho khỏi ổ ${from}.` : `Ổ ${from} trống thêm ${vBytes((j.result && j.result.freedBytes) || j.movedBytes || 0)}.`} Video vẫn ở đúng thư mục cũ, chỗ đang xem dở và ảnh bìa giữ nguyên.`;
+    ? `${failed} video ${j.options.cloud ? "không chuyển được" : `đọc lỗi trên ổ ${from}`} nên vẫn để ở ổ đó, xem được như cũ.`
+    : up
+      ? `${toLetter} đã nhận đủ, ổ ${from} trống thêm ${freed}. Trên máy chỉ còn ảnh bìa và thông tin video; video ở trên mây, vẫn mã hoá như trên ổ.`
+      : down
+        ? `Video đã về Kho ổ ${toLetter} và được xoá khỏi ${vLetterOf(j.items[0] && j.items[0].from) || "iCloud"}. Thư mục, chỗ đang xem dở và ảnh bìa giữ nguyên.`
+        : `${removed ? `Đã gỡ Kho khỏi ổ ${from}.` : `Ổ ${from} trống thêm ${freed}.`} Video vẫn ở đúng thư mục cũ, chỗ đang xem dở và ảnh bìa giữ nguyên.`;
   return vDialog(`
     ${vDialogHead(failed ? "Chuyển xong, còn video lỗi" : "Đã chuyển xong", "", true)}
     <div class="vault-mv-done">
@@ -5690,7 +5829,9 @@ function renderVaultMoveDone(j) {
 function renderVaultMoveHalt(m, j) {
   const h = m.halted;
   const toLetter = (h && (vLetterOf(h.to) || h.toLetter)) || (j && vMoveTo(j)) || vLetterOf(m.to);
-  const left = h ? h.items.length : j ? (j.items || []).filter((it) => it.st !== "done").length : 0;
+  // Pushed videos still going up are not "left": iCloud finishes them by itself (the old copy goes then).
+  const uploading = !h && j ? (j.items || []).filter((it) => it.st === "upload").length : 0;
+  const left = h ? h.items.length : j ? (j.items || []).filter((it) => it.st !== "done" && it.st !== "upload").length : 0;
   const moved = h ? h.moved : j ? j.doneCount || 0 : 0;
   const from = h ? vLetters(h.items.map((it) => (findVaultItem(it.id) || {}).memberId).filter(Boolean)) || "ổ cũ" : j ? vMoveFromLetters(j) : "ổ cũ";
   const quit = Boolean(h);
@@ -5706,6 +5847,7 @@ function renderVaultMoveHalt(m, j) {
       <div class="vault-mv-halt">${icon("warn", { size: 20 })}<span><strong>${escapeHtml(head)}</strong>${escapeHtml(sub)}</span></div>
       <ul class="vault-mv-bullets">
         <li>${moved} video đã sang ổ ${escapeHtml(toLetter)} (đã kiểm tra, bản trên ổ cũ đã xoá)</li>
+        ${uploading ? `<li>${uploading} video đã vào ${escapeHtml(toLetter)} và đang được tải lên: bản trên ổ cũ được xoá khi tải xong, kể cả khi app tắt rồi mở lại</li>` : ""}
         <li>${left} video vẫn ở ổ ${escapeHtml(from)} và xem bình thường</li>
         <li>${escapeHtml(clean)}</li>
       </ul>
@@ -5760,6 +5902,20 @@ async function vaultDriveMoveAction(action, id, value) {
       return openVaultDriveMove(vs.selected.slice(), { kind: "sel" });
     case "mvd-folder":
       return openVaultDriveMove(vaultGroupItems(value).map((i) => i.id), { kind: "folder", name: value || "Video lẻ", group: value });
+    // Kho trên iCloud GĐ3: the same dialog, iCloud (up) or the roomiest drive of this PC (down) picked.
+    case "mvd-up-folder":
+    case "mvd-down-folder": {
+      const up = action === "mvd-up-folder";
+      const c = vCloudMember();
+      const ids = vaultGroupItems(value).filter((i) => !i.absent && (up ? !vIsOnCloud(i) : vIsOnCloud(i))).map((i) => i.id);
+      return openVaultDriveMove(ids, { kind: "folder", name: value || "Video lẻ", group: value, to: up && c ? c.id : "" });
+    }
+    case "mvd-up-item":
+    case "mvd-down-item": {
+      const item = findVaultItem(id);
+      const c = vCloudMember();
+      return openVaultDriveMove([id], { kind: "video", name: item ? item.title : "", group: item ? item.group || "" : null, to: action === "mvd-up-item" && c ? c.id : "" });
+    }
     case "mvd-drive":
     case "mvd-merge": {
       const ids = vs.items.filter((i) => i.memberId === value).map((i) => i.id);
@@ -5803,7 +5959,7 @@ async function vaultDriveMoveAction(action, id, value) {
       if (m.halted) return startVaultMoveJob(m.halted.items.map((it) => it.id), m.halted.to, { name: m.halted.name });
       const j = vs.jobs.find((x) => x.id === m.jobId);
       if (!j) return undefined;
-      return startVaultMoveJob((j.items || []).filter((it) => it.st !== "done").map((it) => it.id), j.options.to, { name: j.name, detail: j.detail || "", removeAfter: j.options.removeAfter || "" });
+      return startVaultMoveJob((j.items || []).filter((it) => it.st !== "done" && it.st !== "upload").map((it) => it.id), j.options.to, { name: j.name, detail: j.detail || "", removeAfter: j.options.removeAfter || "" });
     }
     case "mvd-leave":
       if (m && m.halted) vaultApi.dismissHaltedMoves();
@@ -5917,7 +6073,7 @@ function renderVaultMoveCard(j) {
     <section class="vault-now vault-mv-card ${paused ? "is-paused" : ""}" data-vault-job="${escapeAttr(j.id)}" aria-label="Việc chuyển sang ổ khác">
       <div class="vault-now-head">
         <div class="vault-now-title">
-          <span class="vault-now-kind muted up-small">Chuyển sang ổ khác</span>
+          <span class="vault-now-kind muted up-small">${j.options.cloud === "up" ? "Đẩy lên iCloud" : j.options.cloud === "down" ? "Kéo về máy" : "Chuyển sang ổ khác"}</span>
           <strong title="${escapeAttr(j.name)}">${escapeHtml(j.name)} · ${j.count} video · ${escapeHtml(vMoveFromLetters(j))} → ${escapeHtml(to)}</strong>
         </div>
         <div class="vault-now-actions">
@@ -5964,6 +6120,9 @@ function vaultLaneList(running) {
     const idle = c.m && !c.m.present ? `Không thấy ổ ${c.letter} · việc cần ổ này chờ tới khi cắm lại` : multi ? `Rảnh · nhận video giữ bản gốc, lấy ra, chuyển giữa các ổ trên ổ ${c.letter}` : "Rảnh · nhận video giữ bản gốc, lấy ra";
     lanes.push({ key: c.key, name: multi ? `Chép · ổ ${c.letter}` : "Chép", sub: "mã hoá, giữ bản gốc, lấy ra", kind: "copy", job: running.find((j) => (j.lanes || []).includes(c.key)) || null, idle });
   }
+  // Kho trên iCloud GĐ3: a push / pull waiting for iCloud (uploads, a download) leaves its copy lanes for this one.
+  const cloud = members.find((m) => m.cloud);
+  if (cloud) lanes.push({ key: "cloud", name: cloud.label || "iCloud", sub: "chờ iCloud tải lên, tải về", kind: "copy", job: running.find((j) => (j.lanes || []).includes("cloud")) || null, idle: `Rảnh · đẩy lên, kéo về ${cloud.cloud.provider}${cloud.uploading ? ` · ${cloud.uploading} video đang tải lên` : ""}` });
   lanes.push({ key: "bg", name: "Việc nền", sub: "không chiếm làn nén", kind: "bg", job: running.find((j) => vLaneOf(j) === "bg") || null, idle: "Rảnh · video xem trước tạo sau khi video đã vào Kho" });
   return lanes;
 }
@@ -5993,7 +6152,7 @@ function renderVaultLane(l, open) {
     const paused = vaultJobPaused(j);
     const stage = (j.stages || []).find((s) => s.key === j.stage);
     const mvTo = j.type === "move-drive" ? (vMoveTo(j)) : "";
-    const label = paused ? "Tạm dừng" : j.note ? j.note : j.type === "move-drive" ? `${l.key === `copy:${j.options.to}` ? "Đang ghi" : "Đang đọc"} cho việc chuyển ${vMoveFromLetters(j)} → ${mvTo}` : j.type === "previews" && j.currentName ? `${stage ? stage.label : ""} · ${j.currentName}` : stage ? stage.label : "";
+    const label = paused ? "Tạm dừng" : j.note ? j.note : j.type === "move-drive" && l.key === "cloud" ? vMoveNowLine(j).replace(/<[^>]+>/g, "") || "Chờ iCloud" : j.type === "move-drive" ? `${l.key === `copy:${j.options.to}` ? "Đang ghi" : "Đang đọc"} cho việc chuyển ${vMoveFromLetters(j)} → ${mvTo}` : j.type === "previews" && j.currentName ? `${stage ? stage.label : ""} · ${j.currentName}` : stage ? stage.label : "";
     body = `
       <span class="vault-lane-title"><strong title="${escapeAttr(j.detail || j.name)}">${escapeHtml(vaultJobTitle(j))}</strong>${label ? `<span class="vault-lane-stage">${escapeHtml(label)}</span>` : ""}</span>
       <span class="vault-lane-prog"><span class="up-bar ${paused ? "is-paused" : ""}"><span data-vl-bar style="width:${Math.min(100, j.percent || 0).toFixed(1)}%"></span></span><span class="muted up-small" data-vl-pct>${escapeHtml(vaultLanePctText(j))}</span></span>`;
@@ -6270,6 +6429,7 @@ async function loadVaultDriveInfo(force = false) {
   u.loading = false;
   if (r.ok) {
     u.drives = r.drives || [];
+    u.icloud = r.icloud || null;
     u.error = "";
     const usable = u.drives.filter((d) => d.add && d.add.allowed);
     if (!usable.some((d) => d.letter === u.pick)) {
@@ -6285,10 +6445,12 @@ async function loadVaultDriveInfo(force = false) {
 }
 
 function vMemberLetter(m) {
+  if (m && m.cloud) return m.label || "iCloud";
   return String(m.root || "").slice(0, 2) || "?";
 }
 
 function vMemberStatus(m) {
+  if (m.cloud) return m.present ? { label: "Trên mây", cls: "is-ok" } : m.state === "missing" ? { label: "Không thấy", cls: "is-away" } : { label: "Lỗi", cls: "is-danger" };
   if (m.present && m.health && m.health.status === "bad") return { label: "Đang hỏng", cls: "is-danger" };
   if (m.present && m.failing) return { label: "Sắp hỏng", cls: "is-warn" };
   if (m.present) return { label: "Tốt", cls: "is-ok" };
@@ -6307,6 +6469,7 @@ function renderVaultMembers({ ready, locked, busy }) {
   const total = members.reduce((sum, m) => ({ count: sum.count + (m.count || 0), bytes: sum.bytes + (m.bytes || 0) }), { count: 0, bytes: 0 });
   const busyTitle = busy ? 'disabled title="Chờ các việc trong Tiến trình xong"' : "";
   const cards = members.map((m) => {
+    if (m.cloud) return renderVaultCloudMember(m, { busyTitle });
     const info = (u.drives || []).find((d) => d.root.toUpperCase() === m.root) || null;
     const name = (info && info.label) || (info && info.system ? "Ổ hệ thống" : "Ổ đĩa");
     const st = vMemberStatus(m);
@@ -6381,7 +6544,73 @@ function renderVaultMembers({ ready, locked, busy }) {
         <button type="button" class="btn secondary" data-vault="member-add-open" aria-expanded="${u.adding}" ${busyTitle}>${u.adding ? "Đóng" : "Thêm Kho trên ổ khác"}</button>
       </div>
       ${u.adding ? renderVaultMemberAdd(locked) : ""}
-      ${several ? renderVaultTargetRule(members) : ""}
+      ${renderVaultIcloudAdd(busyTitle)}
+      ${members.filter((x) => !x.cloud).length > 1 ? renderVaultTargetRule(members) : ""}
+    </div>`;
+}
+
+// ---- Kho trên iCloud (GĐ2) -----------------------------------------------------------------------------------
+// iCloud Drive as one drive of the Kho: same PIN, everything on it encrypted, never where a new video goes. Pushing
+// folders up and bringing them back is GĐ3; until then the card says so.
+
+/** The card of the cloud drive in "Kho trên từng ổ". */
+function renderVaultCloudMember(m, { busyTitle }) {
+  const u = vMembersUi();
+  const provider = (m.cloud && m.cloud.provider) || "iCloud Drive";
+  const st = vMemberStatus(m);
+  const open = u.open === m.id;
+  const local = m.local && m.local.total ? m.local : null;
+  const disk = String(m.root || "").slice(0, 2);
+  const meta = `${m.count} video · ${vBytes(m.bytes)} trong Kho${local ? ` · ổ ${disk} còn trống ${vBytes(local.free)}` : ""}`;
+  let note;
+  let actions = "";
+  if (u.confirm === `remove:${m.id}`) {
+    note = `Xoá thư mục Kho trống trong ${provider}? Ổ này không còn video nào trong Kho.`;
+    actions = `<button type="button" class="btn small danger" data-vault="member-remove-yes" data-value="${escapeAttr(m.id)}" ${u.busy ? "disabled" : ""}>${u.busy === m.id ? "Đang gỡ…" : `Gỡ Kho khỏi ${escapeHtml(provider)}`}</button>
+      <button type="button" class="btn small ghost" data-vault="member-confirm-no">Thôi</button>`;
+  } else if (u.confirm === `forget:${m.id}`) {
+    note = `Kho thôi nhớ thư mục trong ${provider}. Video trên đó không bị xoá: bật lại iCloud Drive rồi bấm “Thêm Kho trên ${provider}” là thấy lại.`;
+    actions = `<button type="button" class="btn small danger" data-vault="member-forget-yes" data-value="${escapeAttr(m.id)}" ${u.busy ? "disabled" : ""}>${u.busy === m.id ? "Đang quên…" : "Quên thư mục này"}</button>
+      <button type="button" class="btn small ghost" data-vault="member-confirm-no">Thôi</button>`;
+  } else if (m.present) {
+    note = `Video trên ${provider} luôn được mã hoá như trên ổ: tên video, thư mục, ảnh bìa đều khoá, Apple chỉ thấy các file đã mã hoá. Video mới không vào thẳng đây: mở menu ⋯ của một thư mục hay video › "Đẩy lên ${m.label || "iCloud"}…" (và "Kéo về máy…" để lấy lại).${m.uploading ? ` Đang tải lên ${m.uploading} video: bản trên ổ cũ được xoá khi ${provider} nhận đủ.` : ""}${local ? ` Video trên ổ ${disk} chuyển thẳng vào, video ở ổ khác cần chỗ tạm trên ổ ${disk} bằng cỡ của nó cộng 5 GB dự phòng (ổ ${disk} còn ${vBytes(local.free)}).` : ""}`;
+    if (m.count === 0) actions = `<button type="button" class="btn small danger-text" data-vault="member-remove" data-value="${escapeAttr(m.id)}" ${busyTitle}>Gỡ Kho khỏi ${escapeHtml(provider)}</button>`;
+  } else {
+    note = m.state === "missing"
+      ? `Không thấy thư mục Kho trong ${provider} (iCloud cho Windows đang tắt hoặc đã đăng xuất?). Video trên đó hiện mờ trong Kho, bật lại là xem được.`
+      : (m.error && m.error.message) || `Không mở được Kho trong ${provider}.`;
+    actions = `<button type="button" class="btn small danger-text" data-vault="member-forget" data-value="${escapeAttr(m.id)}" ${busyTitle}>Quên thư mục này…</button>`;
+  }
+  return `
+      <div class="vault-member is-cloud ${m.present ? "" : "is-away"}">
+        <button type="button" class="vault-member-head" data-vault="member-toggle" data-value="${escapeAttr(m.id)}" aria-expanded="${open}">
+          <span class="vault-member-icon">${icon("cloud", { size: 18, stroke: 1.9 })}</span>
+          <span class="vault-member-main">
+            <span class="vault-member-title"><strong class="vault-member-letter">${escapeHtml(provider)}</strong><span class="vault-tag">Trên mây · luôn mã hoá</span></span>
+            <span class="muted up-small">${escapeHtml(meta)}</span>
+          </span>
+          <span class="vault-member-pill ${st.cls}">${escapeHtml(st.label)}</span>
+          <span class="vault-member-chev" aria-hidden="true">${icon("chevronRight", { size: 16 })}</span>
+        </button>
+        ${open ? `<div class="vault-member-body"><span class="up-small ${m.present || m.state === "missing" ? "muted" : "is-danger"}">${escapeHtml(note)}</span>${actions.trim() ? `<div class="vault-member-actions">${actions}</div>` : ""}</div>` : ""}
+      </div>`;
+}
+
+/** "Thêm Kho trên iCloud Drive": when this PC has iCloud Drive and the Kho has no cloud drive yet. */
+function renderVaultIcloudAdd(busyTitle) {
+  const u = vMembersUi();
+  const c = u.icloud;
+  if (!c || c.member) return "";
+  const local = c.local && c.local.total ? c.local : null;
+  const disk = String(c.dir || "").slice(0, 2);
+  const text = c.allowed
+    ? `Một ổ nữa của Kho, nằm trong ${c.provider} (${c.target}). Dùng chung mã PIN; mọi thứ lên đó đều mã hoá trước, Apple chỉ thấy các file đã khoá.${local ? ` Ổ ${disk} còn ${vBytes(local.free)}.` : ""}`
+    : c.reason;
+  return `
+    <div class="vault-icloud-add">
+      <span class="vault-member-icon">${icon("cloud", { size: 18, stroke: 1.9 })}</span>
+      <div class="vault-icloud-text"><strong>Kho trên ${escapeHtml(c.provider)}</strong><span class="${c.allowed ? "muted" : "is-warn"} up-small">${escapeHtml(text)}</span></div>
+      <button type="button" class="btn secondary" data-vault="member-icloud" ${c.allowed && !u.busy ? busyTitle : "disabled"}>${u.busy === "icloud" ? "Đang tạo…" : `Thêm Kho trên ${escapeHtml(c.provider)}`}</button>
     </div>`;
 }
 
@@ -6493,6 +6722,20 @@ async function vaultMemberAction(action, value) {
       }
       u.adding = false;
       showToast(r.member && !r.member.created ? `Đã gắn lại Kho trên ${d.letter}` : `Đã tạo Kho trên ${d.letter}`);
+      return loadVaultDriveInfo(true);
+    }
+    case "member-icloud": {
+      if (u.busy || !u.icloud || !u.icloud.allowed) return undefined;
+      u.busy = "icloud";
+      render();
+      const r = await vaultApi.addCloudMember();
+      u.busy = "";
+      const name = (u.icloud && u.icloud.provider) || "iCloud Drive";
+      if (!r.ok) {
+        showToast(vError(r, `Không tạo được Kho trên ${name}.`));
+        return render();
+      }
+      showToast(r.member && !r.member.created ? `Đã gắn lại Kho trên ${name}` : `Đã tạo Kho trên ${name}`);
       return loadVaultDriveInfo(true);
     }
     case "member-remove":

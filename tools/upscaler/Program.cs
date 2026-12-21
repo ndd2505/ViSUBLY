@@ -43,7 +43,7 @@ public static class App
 
   static int Usage()
   {
-    Console.Error.WriteLine("usage: visubly-upscaler probe | bench [--seconds 1.5] | run --input <file> --output <file> --ffmpeg <exe> --mode ffmpeg|nvidia|intel ... | keep-awake [--parent <pid>] | cloud-root|cloud-state|cloud-watch|cloud-pin|cloud-unpin|cloud-hydrate --path <p> (see CloudFiles.cs)");
+    Console.Error.WriteLine("usage: visubly-upscaler probe | bench [--seconds 1.5] | run --input <file> --output <file> --ffmpeg <exe> --mode ffmpeg|nvidia|intel ... | keep-awake [--parent <pid>] | cloud-root|cloud-state|cloud-watch|cloud-pin|cloud-unpin|cloud-pinstate|cloud-hydrate --path <p> (see CloudFiles.cs)");
     return 1;
   }
 

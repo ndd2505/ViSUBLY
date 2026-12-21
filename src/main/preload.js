@@ -207,6 +207,7 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     downloadDrive: (opts) => ipcRenderer.invoke("vault:downloadDrive", opts || {}),
     drives: () => ipcRenderer.invoke("vault:drives"),
     addMember: (dir) => ipcRenderer.invoke("vault:addMember", { dir }),
+    addCloudMember: (dir) => ipcRenderer.invoke("vault:addMember", { cloud: "icloud", dir: dir || "" }),
     removeMember: (id, forget = false) => ipcRenderer.invoke("vault:removeMember", { id, forget }),
     setPrimary: (id) => ipcRenderer.invoke("vault:setPrimary", { id }),
     makePreviews: (ids) => ipcRenderer.invoke("vault:makePreviews", { ids: ids || null }),

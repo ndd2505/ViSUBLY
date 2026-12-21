@@ -12,6 +12,11 @@
 //   <vault>/.set/<member id>.json         Kho trên nhiều ổ (1.7.0): copies of the other drives' headers, to find
 //                                         them again (new PC / reinstall) and to repair a lost header
 //
+// Kho trên iCloud (GĐ2): a drive of the Kho inside iCloud Drive gets a liveDir on this PC, outside the sync folder
+// on the same volume: .lock (a heartbeat every minute) and .tmp (files being written) live there, so iCloud
+// uploads only finished items, renamed in whole. Swapped-out item folders (.tmp/<id>.old) stay inside the vault
+// folder (swapDir): moving a cloud file out of the sync folder would make iCloud download it first.
+//
 // Kho trên nhiều ổ: one vault folder per drive, shown as one Kho (vault-set.js). The first one keeps its id; the
 // others are created with setId = that id. Every key derivation and AAD that names the vault uses keyId
 // (setId || id), so all of them share the master key and an item folder moves between drives byte for byte.
@@ -290,8 +295,10 @@ const aadTotp = (vaultId) => `visubly-vault:${vaultId}:totp`;
 // ---- the vault ----------------------------------------------------------------------------------------
 
 class Vault {
-  constructor(dir, header) {
+  constructor(dir, header, { liveDir = "" } = {}) {
     this.dir = path.resolve(dir);
+    // Where .lock and .tmp are: the vault folder itself, or for a drive inside iCloud a folder outside it (GĐ2).
+    this.liveDir = liveDir ? path.resolve(liveDir) : this.dir;
     this.header = header;
     this.mk = null;
     this.metaKey = null;
@@ -300,7 +307,7 @@ class Vault {
   }
 
   /** setId (+ the lock copy): a new drive of an existing Kho (vault-set.js addMember). */
-  static async create(dir, { setId = null, lock = null, lockVersion = 0, lockAt = "" } = {}) {
+  static async create(dir, { setId = null, lock = null, lockVersion = 0, lockAt = "", liveDir = "" } = {}) {
     const target = path.resolve(dir);
     await fsp.mkdir(path.join(target, ITEMS_DIR), { recursive: true });
     const header = { format: FORMAT, version: setId ? 2 : 1, id: vc.randomId(), createdAt: new Date().toISOString(), lock: setId ? lock : null, movedFrom: null };
@@ -312,14 +319,14 @@ class Vault {
       }
     }
     await writeHeader(target, header);
-    return new Vault(target, header);
+    return new Vault(target, header, { liveDir });
   }
 
-  static async open(dir) {
+  static async open(dir, { liveDir = "" } = {}) {
     const target = path.resolve(dir);
     const header = await readHeader(target);
     await fsp.mkdir(path.join(target, ITEMS_DIR), { recursive: true }).catch(() => {});
-    return new Vault(target, header);
+    return new Vault(target, header, { liveDir });
   }
 
   get id() {
@@ -343,7 +350,7 @@ class Vault {
 
   /** p is inside the download staging folder (.incoming). */
   isIncoming(p) {
-    return isInside(p, path.join(this.dir, INCOMING_DIR));
+    return isInside(p, path.join(this.liveDir, INCOMING_DIR));
   }
 
   get hasLock() {
@@ -409,7 +416,8 @@ class Vault {
   // -- owner lock file ---------------------------------------------------------------------------------
 
   async acquire({ host = os.hostname(), pid = process.pid, now = Date.now } = {}) {
-    const file = path.join(this.dir, LOCK_FILE);
+    const file = path.join(this.liveDir, LOCK_FILE);
+    if (this.liveDir !== this.dir) await fsp.mkdir(this.liveDir, { recursive: true });
     const token = crypto.randomBytes(8).toString("hex");
     try {
       const current = JSON.parse(await fsp.readFile(file, "utf8"));
@@ -441,7 +449,7 @@ class Vault {
     clearInterval(this.heartbeat);
     this.heartbeat = null;
     if (!this.lockToken) return;
-    const file = path.join(this.dir, LOCK_FILE);
+    const file = path.join(this.liveDir, LOCK_FILE);
     try {
       const current = JSON.parse(await fsp.readFile(file, "utf8"));
       if (current.token === this.lockToken) await fsp.unlink(file);
@@ -454,7 +462,7 @@ class Vault {
     clearInterval(this.heartbeat);
     this.heartbeat = null;
     if (!this.lockToken) return;
-    const file = path.join(this.dir, LOCK_FILE);
+    const file = path.join(this.liveDir, LOCK_FILE);
     try {
       const current = JSON.parse(fs.readFileSync(file, "utf8"));
       if (current.token === this.lockToken) fs.unlinkSync(file);
@@ -666,6 +674,11 @@ class Vault {
   }
 
   tmpDir() {
+    return path.join(this.liveDir, TMP_DIR);
+  }
+
+  /** Where swapItem parks the old folder: always inside the vault folder (the same as tmpDir but on iCloud). */
+  swapDir() {
     return path.join(this.dir, TMP_DIR);
   }
 
@@ -687,8 +700,9 @@ class Vault {
   /** Replaces items/<id> with newDir: old -> .tmp/<id>.old, new -> items/<id>, then drop old. */
   async swapItem(id, newDir) {
     const target = this.itemDir(id);
-    const old = path.join(this.tmpDir(), `${id}.old`);
+    const old = path.join(this.swapDir(), `${id}.old`);
     await rmRetry(old);
+    await fsp.mkdir(this.swapDir(), { recursive: true });
     await renameRetry(target, old);
     try {
       await renameRetry(newDir, target);
@@ -1033,19 +1047,30 @@ class Vault {
     return { count, bytes, largest, plain };
   }
 
-  /** Recovers interrupted item swaps, then empties .tmp. */
+  /** Recovers interrupted item swaps, then empties .tmp (and, on iCloud, the vault folder's own .tmp). */
   async cleanupTemp() {
     const tmp = this.tmpDir();
+    const swap = this.swapDir();
+    const split = swap !== tmp;
     let entries = [];
+    let swapped = [];
     try {
       entries = await fsp.readdir(tmp, { withFileTypes: true });
-    } catch {
+    } catch {}
+    if (split) {
+      try {
+        swapped = await fsp.readdir(swap, { withFileTypes: true });
+      } catch {}
+    } else swapped = entries;
+    if (!entries.length && !swapped.length) {
+      if (split) await fsp.rmdir(swap).catch(() => {});
       return;
     }
     // What could not be put back stays in .tmp for the next open: never deleted with the rest (QA-03, 16/12: a
     // failed rename used to be followed by deleting the only copy).
     const keep = new Set();
-    for (const entry of entries) {
+    const keepSwap = new Set();
+    for (const entry of swapped) {
       const match = /^([0-9a-f]{32})\.old$/.exec(entry.name);
       if (!match || !entry.isDirectory()) continue;
       const id = match[1];
@@ -1054,12 +1079,16 @@ class Vault {
       const fresh = path.join(tmp, `${id}.new`);
       const freshDone = (await exists(path.join(fresh, "meta.json"))) || (await exists(path.join(fresh, "meta.vsm")));
       try {
-        await renameRetry(freshDone ? fresh : path.join(tmp, entry.name), target);
+        await renameRetry(freshDone ? fresh : path.join(swap, entry.name), target);
       } catch {
-        keep.add(entry.name);
+        keepSwap.add(entry.name);
         keep.add(`${id}.new`);
       }
     }
+    if (split) {
+      if (!keepSwap.size) await rmRetry(swap).catch(() => {});
+      else for (const entry of swapped) if (!keepSwap.has(entry.name)) await rmRetry(path.join(swap, entry.name)).catch(() => {});
+    } else for (const name of keepSwap) keep.add(name);
     // An import that renamed the original in and stopped before its commit: the original goes back where it was
     // (next to it under another name when that place is taken now).
     for (const entry of entries) {

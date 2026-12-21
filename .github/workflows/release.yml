@@ -80,6 +80,7 @@ jobs:
           node scripts/test-safe-json.js
           node scripts/test-keep-awake.js
           node scripts/test-cloud-files.js
+          node scripts/test-vault-cloud.js
           python engine/downloader/test_fastdl.py
 
       - name: Build installer and portable app

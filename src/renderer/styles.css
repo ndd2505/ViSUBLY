@@ -4723,6 +4723,12 @@ body.is-dropping:has(.vault-takes-drop) .drop-overlay { display: none; }
 .vault-member-head:hover { background: var(--hover); }
 .vault-member-head:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .vault-member-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; background: var(--hover); color: var(--muted); }
+/* Kho trên iCloud (GĐ2): the cloud drive card, "Thêm Kho trên iCloud Drive", the cloud badge of a video. */
+.vault-member.is-cloud .vault-member-icon { color: var(--accent); }
+.vault-icloud-add { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 12px; }
+.vault-icloud-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.vault-icloud-text .is-warn { color: var(--warn, #b7791f); }
+.vault-badge.is-cloud { color: var(--accent); }
 .vault-member-main { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 0; }
 .vault-member-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .vault-member-letter { font-family: var(--font-mono); font-size: 14px; font-weight: 500; }

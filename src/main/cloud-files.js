@@ -10,6 +10,7 @@ const fs = require("fs");
 const path = require("path");
 
 const NOT_LOCAL = 0x1000 | 0x40000 | 0x400000; // OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+const PINNED = 0x80000; // FILE_ATTRIBUTE_PINNED: "Always keep on this device"
 const SYNC_ROOT_KEY = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager";
 // Before the registry answers (or when it cannot be read): the usual folder names.
 const NAME_GUESS = /^(.*?[\\/](?:iCloudDrive|iCloud Photos|OneDrive(?: - [^\\/]+)?))(?:[\\/]|$)/i;
@@ -60,7 +61,7 @@ function guessRoot(filePath) {
   return { provider: providerName(/^onedrive/i.test(name) ? "OneDrive" : name), id: name, dir: m[1], guessed: true };
 }
 
-/** One state line of cloud-state --quick into what ViSUBLY uses. */
+/** One state line of cloud-state into what ViSUBLY uses (inSync / pin: only without --quick, else null). */
 function toState(line) {
   const attrs = typeof line.attrs === "string" ? parseInt(line.attrs, 16) : Number(line.attrs) || 0;
   return {
@@ -69,7 +70,10 @@ function toState(line) {
     size: Number(line.size) || 0,
     onDisk: line.onDisk == null ? null : Number(line.onDisk),
     attrs,
-    cloudOnly: Boolean(line.exists) && Boolean(attrs & NOT_LOCAL)
+    cloudOnly: Boolean(line.exists) && Boolean(attrs & NOT_LOCAL),
+    pinned: Boolean(attrs & PINNED),
+    inSync: line.inSync == null ? null : Boolean(line.inSync),
+    pin: line.pin || null
   };
 }
 
@@ -139,14 +143,18 @@ function createCloudFiles({
     return rootOfSync(filePath);
   }
 
-  /** Map(path -> state) for the paths inside a sync root; paths elsewhere are left out (they are on this PC). */
-  async function states(paths) {
+  /**
+   * Map(path -> state) for the paths inside a sync root; paths elsewhere are left out (they are on this PC).
+   * sync: also whether each is up on the cloud (inSync; Kho trên iCloud GĐ3). That opens each file for its attributes
+   * only (no data): safe on a cloud-only file and while iCloud uploads it (measured 21/12, 8 polls during an upload).
+   */
+  async function states(paths, { sync = false } = {}) {
     await loadRoots();
     const wanted = [...new Set((paths || []).map(String).filter((p) => rootOfSync(p)))];
     const out = new Map();
     if (!wanted.length) return out;
     if (hasHelper()) {
-      const lines = await runHelper(["cloud-state", "--stdin", "--quick"], `${wanted.join("\n")}\n`, 30000).catch((error) => {
+      const lines = await runHelper(["cloud-state", "--stdin", ...(sync ? [] : ["--quick"])], `${wanted.join("\n")}\n`, sync ? 120000 : 30000).catch((error) => {
         log("warn", `cloud: cloud-state failed: ${error.message}`);
         return null;
       });
@@ -192,6 +200,41 @@ function createCloudFiles({
       Object.assign(result, { drive: drive.replace(/\\$/, ""), free, need: needs.bytes, estimateSec: needs.seconds, enoughSpace: free == null || free >= needs.bytes });
     }
     return result;
+  }
+
+  /**
+   * Every file under dir (inside a sync root) with its state, in one helper run: [{ path, ...state }]. Reads the
+   * directory entries only, never a file. null when it cannot be read (no helper, dir not in a sync root).
+   */
+  async function tree(dir) {
+    await loadRoots();
+    if (!rootOfSync(dir) || !hasHelper()) return null;
+    const lines = await runHelper(["cloud-state", "--dir", String(dir), "--recurse", "--quick"], null, 60000).catch((error) => {
+      log("warn", `cloud: tree state failed: ${error.message}`);
+      return null;
+    });
+    if (!lines) return null;
+    return lines.filter((l) => l.type === "state" && l.path).map((l) => ({ path: String(l.path), ...toState(l) }));
+  }
+
+  /**
+   * "Always keep on this device" (pinned) / "Free up space" (unpinned) for many paths in one run. flat: a folder
+   * gets the pin alone (what is put in it later inherits it; what is in it now keeps its own: measured 21/12, a
+   * flat-pinned folder never pulled down a cloud-only file inside it). Without flat a folder pins everything in it.
+   * Resolves { files, failed }; paths outside a sync root are left out.
+   */
+  async function setPin(paths, pinned, { flat = false } = {}) {
+    await loadRoots();
+    const wanted = [...new Set((paths || []).map(String).filter((p) => rootOfSync(p)))];
+    if (!wanted.length) return { files: 0, failed: 0 };
+    if (!hasHelper()) throw new Error("no helper");
+    const args = [pinned ? "cloud-pin" : "cloud-unpin", "--stdin"];
+    if (flat) args.push("--flat");
+    const lines = await runHelper(args, `${wanted.join("\n")}\n`, 60000);
+    const done = lines.find((l) => l.type === "done");
+    const failed = lines.filter((l) => l.type === "pin" && !l.ok);
+    if (failed.length) log("warn", `cloud: ${pinned ? "pin" : "unpin"} failed for ${failed.length} of ${wanted.length} (${failed[0].hresult})`);
+    return { files: done ? Number(done.files) || 0 : wanted.length, failed: failed.length };
   }
 
   /** For seek-preview.js: the attributes of a file (null when they cannot be read). */
@@ -309,7 +352,12 @@ function createCloudFiles({
     });
   }
 
-  return { enabled, loadRoots, rootOf, rootOfSync, states, info, attributes, download, cancelDownload, busy, dispose };
+  /** The sync roots of this PC (registry, 5-minute cache): [{ provider, id, dir }]. */
+  async function roots_() {
+    return (await loadRoots()).slice();
+  }
+
+  return { enabled, loadRoots, roots: roots_, rootOf, rootOfSync, states, tree, setPin, info, attributes, download, cancelDownload, busy, dispose };
 }
 
 function parseLines(text) {
@@ -325,4 +373,4 @@ function parseLines(text) {
   return out;
 }
 
-module.exports = { createCloudFiles, parseSyncRoots, downloadNeeds, guessRoot, NOT_LOCAL, STAGE_FACTOR, STAGE_MARGIN };
+module.exports = { createCloudFiles, parseSyncRoots, downloadNeeds, guessRoot, NOT_LOCAL, PINNED, STAGE_FACTOR, STAGE_MARGIN };

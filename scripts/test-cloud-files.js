@@ -233,13 +233,15 @@ function staticChecks() {
   check("Explorer: several videos opened together are marked too (no scan for them)", /const marks = await desktop\.cloud\.mark\(videos\);/.test(app));
 
   const ipc = read("src/main/vault-ipc.js");
-  const blocked = /function blockedReason\(dir\) \{[\s\S]*?\n {2}\}\n/.exec(ipc);
-  check("Kho: a folder in iCloud / OneDrive is refused (new Kho, open, add a drive, move)", Boolean(blocked) && /const cloud = cloudRootOf\(dir\);\n\s*if \(cloud\) return \{ code: "cloud"/.test(blocked[0]));
+  const blocked = /function blockedReason\(dir, \{ member = false \} = \{\}\) \{[\s\S]*?\n {2}\}\n/.exec(ipc);
+  // GĐ2: never the Kho chính (new Kho, open, move); a drive of the Kho only in iCloud Drive (vault:addMember, member: true).
+  check("Kho: a folder in iCloud / OneDrive is refused as the Kho chính (new Kho, open, move)", Boolean(blocked) && /const cloud = cloudRootOf\(dir\);\n\s*if \(cloud && !member\) return \{ code: "cloud"/.test(blocked[0]));
+  check("Kho: as a drive of the Kho, iCloud Drive only (not OneDrive)", Boolean(blocked) && /if \(cloud && !\/\^iCloud Drive\$\/i\.test\(String\(cloud\.provider\)\)\) return \{ code: "cloud"/.test(blocked[0]) && /const blocked = blockedReason\(target, \{ member: true \}\);/.test(ipc) && (ipc.match(/blockedReason\([^)]*\{ member: true \}\)/g) || []).length === 1);
   const disable = /handle\("vault:disableLock"[\s\S]*?withPin\(/.exec(ipc);
   check("Kho: Tắt khoá refused before the PIN when a Kho folder is in the cloud", Boolean(disable) && /vaultCloudRoot\(v\);\n\s*if \(cloud\) throw vaultError\("cloud"/.test(disable[0]));
   check("Kho: the state says so (button off in Cài đặt)", /cloud: \(\(\) => \{\n\s*const root = vaultCloudRoot\(\);/.test(ipc) && /s\.cloud\n\s*\? `<button type="button" class="btn small danger-text" disabled/.test(read("src/renderer/vault.js")));
 
-  check("Kho import list: no ffprobe / fingerprint for a cloud-only file", /const info = remote \? null : await probeMedia\(c\.path\);/.test(ipc) && /const quick = remote \? "" : await quickFingerprint/.test(ipc) && /cloudStates: \(paths\) => cloudFiles\.states\(paths\)/.test(main));
+  check("Kho import list: no ffprobe / fingerprint for a cloud-only file", /const info = remote \? null : await probeMedia\(c\.path\);/.test(ipc) && /const quick = remote \? "" : await quickFingerprint/.test(ipc) && /cloudStates: \(paths(, opts)?\) => cloudFiles\.states\(paths(, opts)?\)/.test(main));
   check("Kho import: a cloud file is copied, never moved by a rename", /!\(this\.o\.inCloud && this\.o\.inCloud\(src\.path\)\)/.test(read("src/main/vault-jobs.js")) && /inCloud: \(file\) => Boolean\(cloudRootOf\(file\)\)/.test(ipc));
   const cs = read("tools/upscaler/CloudFiles.cs");
   check("helper: cloud-state --stdin reads UTF-8", /opts\.Str\("stdin"\) != null/.test(cs) && /new StreamReader\(Console\.OpenStandardInput\(\), new System\.Text\.UTF8Encoding\(false\)\)/.test(cs));

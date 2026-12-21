@@ -326,6 +326,12 @@ function buildHeader(fileNonce, chunkLog2, plainSize) {
   return header;
 }
 
+/** Bytes of the .vsv file of a video of plainSize bytes (what EncryptedFileReader.open expects). */
+function encryptedSize(plainSize, chunkLog2 = DEFAULT_CHUNK_LOG2) {
+  const size = Math.max(0, Number(plainSize) || 0);
+  return FILE_HEADER_BYTES + size + Math.max(1, Math.ceil(size / 2 ** chunkLog2)) * TAG_BYTES;
+}
+
 /** Streams plaintext into an encrypted .vsv file; finish() patches the size into the header and fsyncs. */
 class EncryptedFileWriter {
   static async create(filePath, fileKey, { chunkLog2 = DEFAULT_CHUNK_LOG2 } = {}) {
@@ -622,6 +628,7 @@ function readerStream(reader, start, end, { onData } = {}) {
 }
 
 module.exports = {
+  encryptedSize,
   KEY_BYTES,
   SCRYPT_PARAMS,
   SCRYPT_PARAMS_STRONG,

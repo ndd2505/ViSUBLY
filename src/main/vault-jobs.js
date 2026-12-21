@@ -21,6 +21,7 @@ const { MOVED_MARK } = require("./vault-set");
 const mediaGaps = require("./media-gaps");
 const vresume = require("./vault-resume");
 const { purgeFile } = require("./discard-file");
+const { downloadNeeds } = require("./cloud-files");
 
 const { vaultError } = vc;
 const GiB = 1024 ** 3;
@@ -90,6 +91,7 @@ const STAGE_LABELS = {
   fix: "Lấp chỗ thiếu",
   scan: "Quét video",
   "move-drive": "Chuyển sang ổ khác",
+  "cloud-up": "Chờ iCloud tải lên",
   check: "Giải mã lại và so mã kiểm tra"
 };
 
@@ -650,6 +652,11 @@ class VaultJobs extends EventEmitter {
       items.push({ id, title: String((titles && titles[id]) || "Video").slice(0, 300), size: 0, from, fromLetter: vault.letterOf(from) || "", st: "wait", pct: 0, err: "" });
     }
     if (!items.length) throw vaultError("nothing-to-move", "Các video này đã ở ổ đó.");
+    // Kho trên iCloud (GĐ3): one push / pull at a time (they share the room on the iCloud Drive's volume).
+    const cloudJob = Boolean(vault.isCloudMember) && (vault.isCloudMember(to) || items.some((it) => vault.isCloudMember(it.from)));
+    if (cloudJob && this.jobs.some((j) => j.type === "move-drive" && ACTIVE.has(j.status) && j.options.cloud)) {
+      throw vaultError("busy", "Đang có một việc đẩy lên hoặc kéo về iCloud. Hãy đợi việc đó xong.");
+    }
     const letter = vault.letterOf(to) || "ổ khác";
     return this._add([this._newJob("move-drive", {
       name: String(name || (items.length === 1 ? items[0].title : `${items.length} video`)).slice(0, 300),
@@ -659,7 +666,7 @@ class VaultJobs extends EventEmitter {
       count: items.length,
       doneCount: 0,
       failedCount: 0,
-      options: { to, toLetter: letter, removeAfter: /^[0-9a-f]{32}$/.test(String(removeAfter)) ? removeAfter : "" }
+      options: { to, toLetter: letter, removeAfter: /^[0-9a-f]{32}$/.test(String(removeAfter)) ? removeAfter : "", cloud: cloudJob ? (vault.isCloudMember(to) ? "up" : "down") : "" }
     })]);
   }
 
@@ -941,7 +948,8 @@ class VaultJobs extends EventEmitter {
   _lanesOf(job) {
     if (job.type === "previews" || job.type === "check") return ["bg"];
     // A move between drives reads one drive and writes the other: it holds the copy lane of both (bảng O2).
-    if (job.type === "move-drive") return [...new Set([...(job.fromDrives || []), job.options.to])].map((id) => `copy:${id}`);
+    // Kho trên iCloud: while it only waits for iCloud (uploads, a download) it gives those lanes back (GĐ3).
+    if (job.type === "move-drive") return job.cloudWait ? ["cloud"] : [...new Set([...(job.fromDrives || []), job.options.to])].map((id) => `copy:${id}`);
     if (job.type !== "import" && job.type !== "export" && job.type !== "repair") return ["excl"];
     if (this._wantsEncode(job)) return ["enc"];
     const vault = this.o.getVault();
@@ -1997,7 +2005,11 @@ class VaultJobs extends EventEmitter {
     this._stage(job, "prepare");
     const sec = Math.max(5, Math.min(60, Number(job.options.sec) || 15));
     const all = await vault.listItems();
-    const items = all.filter((item) => !item.broken && job.options.ids.includes(item.id));
+    // Kho trên iCloud (GĐ2): a video only on the cloud is never read (it would come down whole): passed by.
+    const cloudOnly = vault.cloudOnlyIds ? await vault.cloudOnlyIds().catch(() => new Set()) : new Set();
+    const wanted = all.filter((item) => !item.broken && job.options.ids.includes(item.id));
+    const items = wanted.filter((item) => !cloudOnly.has(item.id));
+    const cloudSkipped = wanted.length - items.length;
     // "Quét lại Kho" (options.scan): every video is also checked for holes (media-gaps.js, from its index: a few
     // small reads), and previews are made only where missing (options.previews: the setting is on).
     const scan = Boolean(job.options.scan);
@@ -2064,7 +2076,7 @@ class VaultJobs extends EventEmitter {
     const failed = failures.length;
     const order = { red: 3, warn: 2, note: 1, none: 0 };
     gapItems.sort((a, b) => (order[b.level] || 0) - (order[a.level] || 0) || b.missingSec - a.missingSec);
-    job.result = { made, failed, failures: failures.slice(0, MAX_LISTED_FAILURES), ...(scan ? { scan: true, checked: items.length, scanned, gapItems: gapItems.slice(0, MAX_LISTED_FAILURES) } : {}) };
+    job.result = { made, failed, failures: failures.slice(0, MAX_LISTED_FAILURES), cloudSkipped, ...(scan ? { scan: true, checked: items.length, scanned, gapItems: gapItems.slice(0, MAX_LISTED_FAILURES) } : {}) };
     if (failed) job.warning = { code: "preview-failed", message: `${failed} video không tạo được video xem trước; khi rê chuột sẽ phát thẳng video. Bấm "Thử lại" để làm lại riêng các video này.` };
   }
 
@@ -2108,8 +2120,12 @@ class VaultJobs extends EventEmitter {
     const work = [];
     for (const e of entries) {
       const d = { id: e.id, letter: letterOf(e), primary: Boolean(e.primary), count: 0, bytes: 0, ms: 0, good: 0, partial: [], missing: [], orphans: { count: 0, bytes: 0, names: [] }, lock: null, skipped: !e.vault };
+      // Kho trên iCloud (GĐ2): videos only on the cloud are not read back (each would come down whole); their file
+      // has to be there with the size of an encrypted copy of the video, nothing more is checked.
+      if (e.cloud) d.cloud = { provider: e.cloud.provider, count: 0, bytes: 0, sizeOff: [] };
       drives.push(d);
       if (!e.vault) continue;
+      const cloudVideos = e.cloud && vault.cloudVideos ? await vault.cloudVideos(e, { fresh: true }).catch(() => null) : null;
       const lock = locks.find((l) => l.id === e.id);
       if (lock) d.lock = { sameAsIds: lock.sameAs, sameAs: lock.sameAs.map((id) => letterOf(entries.find((x) => x.id === id) || { id, dir: "" })), local: lock.local };
       let dirs = [];
@@ -2139,6 +2155,16 @@ class VaultJobs extends EventEmitter {
           d.missing.push(info);
           continue;
         }
+        if (d.cloud) {
+          const cv = cloudVideos ? cloudVideos.get(id) : null;
+          // Unknown state: counts as only on the cloud (never read by surprise).
+          if (!cv || cv.cloudOnly) {
+            d.cloud.count += 1;
+            d.cloud.bytes += meta.size || 0;
+            if (cv && meta.encrypted && cv.size !== vc.encryptedSize(meta.size || 0)) d.cloud.sizeOff.push(info);
+            continue;
+          }
+        }
         work.push({ d, e, meta, file, info });
       }
     }
@@ -2158,8 +2184,10 @@ class VaultJobs extends EventEmitter {
       job.doneCount += 1;
     }
     this._stage(job, "finalize");
-    const problems = drives.reduce((n, d) => n + d.partial.length + d.missing.length + (d.orphans.count ? 1 : 0), 0);
-    job.result = { at: job.startedAt, finishedAt: this.o.now(), drives, total: work.length + drives.reduce((n, d) => n + d.missing.length, 0), good: drives.reduce((n, d) => n + d.good, 0), problems };
+    const problems = drives.reduce((n, d) => n + d.partial.length + d.missing.length + (d.orphans.count ? 1 : 0) + (d.cloud ? d.cloud.sizeOff.length : 0), 0);
+    // cloud: the videos left on the cloud (size checked only), shown apart from the ones read back.
+    const cloud = drives.reduce((c, d) => (d.cloud ? { count: c.count + d.cloud.count, bytes: c.bytes + d.cloud.bytes } : c), { count: 0, bytes: 0 });
+    job.result = { at: job.startedAt, finishedAt: this.o.now(), drives, total: work.length + drives.reduce((n, d) => n + d.missing.length, 0), good: drives.reduce((n, d) => n + d.good, 0), problems, cloud };
     if (this.o.onCheckDone) await Promise.resolve(this.o.onCheckDone(job)).catch(() => {});
   }
 
@@ -2290,9 +2318,12 @@ class VaultJobs extends EventEmitter {
   async _runConvertAll(job, toEncrypted) {
     const vault = this._vault();
     if (toEncrypted && !vault.hasLock) throw vaultError("no-lock", "Kho chưa có khoá.");
+    // Kho trên iCloud: never a video in the clear on the cloud (vault:disableLock refuses first; this is the backstop).
+    const cloud = !toEncrypted && vault.cloudEntry ? vault.cloudEntry() : null;
+    if (cloud) throw vaultError("cloud", `Kho có ổ trên ${cloud.cloud.provider}: không giải mã video.`);
     vault.requireKey(); // a screens-only lock keeps the keys for jobs that were already here
     this._stage(job, "prepare");
-    const items = (await vault.listItems({ forJobs: true })).filter((item) => !item.broken && item.encrypted !== toEncrypted);
+    const items = (await vault.listItems({ forJobs: true })).filter((item) => !item.broken && item.encrypted !== toEncrypted && !(item.cloud && item.cloud.only !== false));
     job.stages = ["prepare", "convert", "finalize"];
     job.count = items.length;
     job.doneCount = 0;
@@ -2401,15 +2432,24 @@ class VaultJobs extends EventEmitter {
 
   // ---- videos to another drive of the Kho (bảng O) -----------------------------------------------------------
 
+  // Kho trên iCloud GĐ3: the same job pushes videos to a cloud drive ("Đẩy lên iCloud") and brings them back ("Kéo
+  // về máy"). it.how: "copy" (drive to drive), "rename" (same volume as iCloud Drive: renamed in at once, no room
+  // needed), "up" (copied to the cloud drive's live folder, read back, renamed in), "down" (downloaded from iCloud,
+  // then copied; the copy on the cloud goes last). A pushed video then waits for iCloud (st "upload"):
+  // VaultSet.settleCloudMoves frees it on this PC and deletes its old copy once every file of it is up. While the job
+  // only waits for iCloud (uploads, a download) it holds the lane "cloud" instead of its drives' copy lanes, so the
+  // other jobs on those drives go on.
   async _runMoveDrive(job) {
     const vault = this._vault();
     const to = job.options.to;
     job.stages = ["prepare", "move-drive"];
     this._stage(job, "prepare");
     const target = vault.entryOf(to);
+    const toCloud = Boolean(target.cloud);
+    if (toCloud) job.stages.push("cloud-up");
+    const waitingUp = vault.cloudPendingIds ? vault.cloudPendingIds() : new Set();
     for (const it of job.items) {
       if (it.st === "done") continue;
-      it.st = "wait";
       it.pct = 0;
       it.err = "";
       const from = vault._find(it.id);
@@ -2418,40 +2458,63 @@ class VaultJobs extends EventEmitter {
         it.err = "Không thấy video trong Kho.";
         continue;
       }
-      it.from = from.id;
       if (from === target) {
-        it.st = "done";
-        it.skipped = true;
+        // Already there: done, or pushed before and iCloud has not confirmed it yet (waited for once more).
+        if (toCloud && waitingUp.has(it.id)) {
+          it.st = "upload";
+          it.how = it.how || "rename";
+          it.size = it.size || (await store.dirStats(from.vault.itemDir(it.id))).bytes;
+          it.upAt = it.upAt || Date.now();
+        } else {
+          it.st = "done";
+          it.skipped = true;
+        }
         continue;
       }
+      it.st = "wait";
+      it.from = from.id;
+      it.fromLetter = vault.letterOf(from.id) || it.fromLetter || "";
       it.size = (await store.dirStats(from.vault.itemDir(it.id))).bytes;
+      it.how = toCloud ? ((await vault.onSameVolume(from.vault.itemDir(it.id), target.dir)) ? "rename" : "up") : from.cloud ? "down" : "copy";
     }
-    const pending = job.items.filter((it) => it.st === "wait");
-    job.size = pending.reduce((a, it) => a + it.size, 0);
-    job.bytesTotal = Math.max(1, job.size * 2); // copy + read back
+    // Renamed in first: they need no room, and once up they free the room the copies need on that volume.
+    const pending = job.items.filter((it) => it.st === "wait").sort((a, b) => (a.how === "rename" ? 0 : 1) - (b.how === "rename" ? 0 : 1));
+    const ups = job.items.filter((it) => it.st === "upload");
+    job.size = pending.reduce((a, it) => a + it.size, 0) + ups.reduce((a, it) => a + it.size, 0);
+    // copy + read back for a copied video, + its upload (counted when iCloud confirms it) for a pushed one
+    job.bytesTotal = Math.max(1, pending.reduce((a, it) => a + (it.how === "rename" ? 0 : it.size * 2) + (toCloud ? it.size : 0), 0) + ups.reduce((a, it) => a + it.size, 0));
     job.doneCount = job.items.filter((it) => it.st === "done").length;
     job.failedCount = job.items.filter((it) => it.st === "error").length;
     job.movedBytes = job.movedBytes || 0;
     this._stage(job, "move-drive");
     for (const it of pending) {
       await this._checkpoint(job);
-      // Not enough room left on the new drive: stop here (moved videos stay moved, the rest stay where they are).
-      await this._checkSpace(target.dir, this.o.reserveBytes + it.size);
       const from = vault._find(it.id);
       if (!from || from === target) {
         it.st = from ? "done" : "error";
         it.err = from ? "" : "Không thấy video trong Kho.";
         continue;
       }
+      if (it.how === "rename") {
+        await this._moveRenameIn(job, vault, it, to);
+        continue;
+      }
+      // Not enough room left: stop here (moved videos stay moved, the rest stay where they are).
+      if (it.how === "up") await this._roomForUp(job, target, it);
+      else if (it.how === "down") await this._roomForDown(job, vault, from, target, it);
+      else await this._checkSpace(target.dir, this.o.reserveBytes + it.size);
       job.current = it.id;
-      it.startBytes = job.bytesDone; // the screens: copy % = (bytesDone - startBytes) / size
-      const stage = await vault.moveStage(it.id, to);
+      let brought = false;
       let committed = false;
+      let stage = "";
       try {
+        if (it.how === "down") brought = await this._bringDown(job, vault, it);
+        stage = await vault.moveStage(it.id, to);
+        it.startBytes = job.bytesDone; // the screens: copy % = (bytesDone - startBytes) / size
         const startedAt = Date.now();
         it.st = "copy";
         this._emit(true);
-        const files = await this._copyTreeTracked(job, from.vault.itemDir(it.id), stage, target.dir, it);
+        const files = await this._copyTreeTracked(job, from.vault.itemDir(it.id), stage, target.vault.tmpDir(), it);
         it.st = "verify";
         this._emit(true);
         for (const f of files) {
@@ -2459,17 +2522,26 @@ class VaultJobs extends EventEmitter {
         }
         // Changed while it was copied (where the video was stopped, a new cover): those small files once more.
         await this._syncSmallChanges(from.vault.itemDir(it.id), stage, startedAt);
-        it.st = "delete";
+        it.st = toCloud ? "move" : "delete";
         this._emit(true);
         const old = await vault.commitMove(it.id, stage, to);
         committed = true;
-        if (!(await vault.retireMoved(it.id, old.id))) this._retireLater(it.id, old.id);
-        it.st = "done";
-        it.pct = 100;
-        job.doneCount += 1;
-        job.movedBytes += it.size;
+        if (toCloud) {
+          // The old copy stays until iCloud has this one (settleCloudMoves deletes it then).
+          it.st = "upload";
+          it.upAt = Date.now();
+          it.pct = 0;
+        } else {
+          if (!(await vault.retireMoved(it.id, old.id))) this._retireLater(it.id, old.id);
+          it.st = "done";
+          it.pct = 100;
+          job.doneCount += 1;
+          job.movedBytes += it.size;
+        }
       } catch (rawError) {
-        if (!committed) await store.rmRetry(stage).catch(() => {});
+        if (!committed && stage) await store.rmRetry(stage).catch(() => {});
+        // Downloaded for a move that did not happen: back to the cloud only, its room comes back.
+        if (!committed && brought) await vault.freeCloudVideo(it.id).catch(() => {});
         const error = friendlyError(rawError);
         if (["cancelled", "locked", "disk-full"].includes(error.code) || job.ctl.cancelled) {
           it.st = "wait";
@@ -2478,7 +2550,7 @@ class VaultJobs extends EventEmitter {
         }
         // A read error on the old drive: this video stays there, the others go on (bảng M, O2).
         it.st = "error";
-        it.err = error.code === "verify-failed" ? error.message : `Đọc lỗi: ${error.message}`;
+        it.err = error.code === "verify-failed" || error.code === "download-failed" ? error.message : `Đọc lỗi: ${error.message}`;
         job.failedCount += 1;
         this._log("warn", `move to another drive failed for ${it.id}: ${error.message}`);
       } finally {
@@ -2486,11 +2558,153 @@ class VaultJobs extends EventEmitter {
         this._emit(true);
       }
     }
-    if (job.failedCount) job.warning = { code: "some-failed", message: `${job.failedCount} video đọc lỗi nên vẫn ở ổ cũ.` };
-    job.result = { moved: job.doneCount, failed: job.failedCount, freedBytes: job.movedBytes, to, toLetter: job.options.toLetter };
+    if (toCloud && job.items.some((it) => it.st === "upload")) {
+      this._stage(job, "cloud-up");
+      await this._waitCloud(job);
+    }
+    if (job.failedCount) job.warning = { code: "some-failed", message: `${job.failedCount} video ${job.options.cloud ? "không chuyển được" : "đọc lỗi"} nên vẫn ở ổ cũ.` };
+    job.result = { moved: job.doneCount, failed: job.failedCount, freedBytes: job.movedBytes, to, toLetter: job.options.toLetter, cloud: toCloud ? "up" : job.items.some((it) => it.how === "down") ? "down" : "" };
     try {
       this.o.onMoveDriveDone(job);
     } catch {}
+  }
+
+  /** Up by rename (same volume as iCloud Drive): instant; then it waits for iCloud like a copied one. */
+  async _moveRenameIn(job, vault, it, to) {
+    job.current = it.id;
+    it.st = "move";
+    this._emit(true);
+    try {
+      await vault.moveIntoCloud(it.id, to);
+      it.st = "upload";
+      it.upAt = Date.now();
+      it.pct = 0;
+    } catch (rawError) {
+      const error = friendlyError(rawError);
+      if (["cancelled", "locked"].includes(error.code) || job.ctl.cancelled) {
+        it.st = "wait";
+        throw error;
+      }
+      it.st = "error";
+      it.err = error.message;
+      job.failedCount += 1;
+      this._log("warn", `move into the cloud drive failed for ${it.id}: ${error.code || ""} ${error.message}`);
+    } finally {
+      job.current = "";
+      this._emit(true);
+    }
+  }
+
+  /** The volume of iCloud Drive needs room for one more copy: this job's pushed videos going up make it. */
+  async _roomForUp(job, target, it) {
+    const dir = target.vault.liveDir;
+    const need = this.o.reserveBytes + it.size;
+    const enough = async () => (await this.o.freeSpace(dir)).free >= need;
+    if (await enough()) return;
+    if (job.items.some((x) => x.st === "upload")) await this._waitCloud(job, { until: enough });
+    if (await enough()) return;
+    const { free } = await this.o.freeSpace(dir);
+    const drive = path.parse(path.resolve(dir)).root.replace(/\\$/, "");
+    throw vaultError("disk-full", `Ổ ${drive} (nơi có ${target.cloud.provider}) còn ${formatBytes(free)}, cần ${formatBytes(need)} (gồm ${formatBytes(this.o.reserveBytes)} dự phòng) để chép video kế tiếp lên. Video đã đẩy lên vẫn được tải lên tiếp.`);
+  }
+
+  /** Kéo về: room for the download on the iCloud Drive's volume (~1.7x the video) and for the copy on the new drive. */
+  async _roomForDown(job, vault, from, target, it) {
+    const here = (await vault.videoHere(it.id)) === true;
+    const down = here ? 0 : downloadNeeds(it.size).bytes;
+    const reserve = this.o.reserveBytes;
+    const check = async (dir, need, what) => {
+      const { free } = await this.o.freeSpace(dir);
+      if (free >= need) return;
+      const drive = path.parse(path.resolve(dir)).root.replace(/\\$/, "");
+      throw vaultError("disk-full", `Ổ ${drive} còn ${formatBytes(free)}, cần ${formatBytes(need)} (gồm ${formatBytes(reserve)} dự phòng) ${what}.`);
+    };
+    if (await vault.onSameVolume(from.dir, target.dir)) return check(target.dir, reserve + down + it.size, down ? "để tải video về từ iCloud rồi chép vào Kho" : "để chép video vào Kho");
+    if (down) await check(from.dir, reserve + down, "để tải video về từ iCloud");
+    return check(target.dir, reserve + it.size, "để chép video vào Kho");
+  }
+
+  /** Kéo về: the video comes down from iCloud first (the whole file, no %). Resolves true when it was downloaded now. */
+  async _bringDown(job, vault, it) {
+    if ((await vault.videoHere(it.id)) === true) return false;
+    it.st = "download";
+    it.downAt = Date.now();
+    this._releaseLanes(job);
+    const ctl = job.ctl;
+    const watch = setInterval(() => {
+      if (ctl.cancelled || ctl.lockedAbort || ctl.preempted) vault.cancelBringVideo(it.id).catch(() => {});
+    }, 500); // kept ref'd: a cancel must still reach a download that holds nothing else open
+    try {
+      const r = await vault.bringVideoHere(it.id);
+      if (!r.ok) {
+        if (r.cancelled || ctl.cancelled) throw vaultError("cancelled", "Đã huỷ.");
+        throw vaultError("download-failed", `iCloud không tải video về được${r.error ? ` (${String(r.error).slice(0, 120)})` : ""}.`);
+      }
+      return !r.here;
+    } finally {
+      clearInterval(watch);
+      await this._regainLanes(job);
+    }
+  }
+
+  /**
+   * Waits for this job's pushed videos until iCloud has them (each becomes "done" then), or until until() says
+   * yes. The job holds the lane "cloud" meanwhile. Resolves true when until() said yes.
+   */
+  async _waitCloud(job, { until = null } = {}) {
+    const vault = this._vault();
+    this._releaseLanes(job);
+    try {
+      for (;;) {
+        await vault.settleCloudMoves().catch((error) => this._log("warn", `cloud settle: ${error.message}`));
+        const still = vault.cloudPendingIds();
+        for (const it of job.items) {
+          if (it.st !== "upload" || still.has(it.id)) continue;
+          it.st = "done";
+          it.pct = 100;
+          job.doneCount += 1;
+          job.movedBytes += it.size;
+          this._advance(job, it.size);
+        }
+        this._emit(true);
+        if (until && (await until())) return true;
+        if (!job.items.some((it) => it.st === "upload")) return false;
+        await this._nap(job, this.o.cloudPollMs || 10000);
+      }
+    } finally {
+      await this._regainLanes(job);
+    }
+  }
+
+  /** While the job only waits for iCloud: lane "cloud" instead of its drives' copy lanes (others may start). */
+  _releaseLanes(job) {
+    job.cloudWait = true;
+    this._emit(true);
+    this._pump();
+  }
+
+  /** Back to its drives' copy lanes: waits until the jobs that started meanwhile on them are done. */
+  async _regainLanes(job) {
+    job.cloudWait = false;
+    const mine = this._lanesOf(job);
+    for (;;) {
+      const others = this.runningList.map((r) => r.job).filter((j) => j !== job);
+      if (!others.some((j) => this._lanesOf(j).some((lane) => mine.includes(lane)))) break;
+      // Holding its lanes again (nothing new starts on them), it waits for the ones that started meanwhile.
+      await this._nap(job, 1000);
+    }
+    this._emit(true);
+  }
+
+  /** Sleeps ms in short steps; pause / cancel / lock are seen at once. */
+  async _nap(job, ms) {
+    const end = Date.now() + ms;
+    for (;;) {
+      await this._checkpoint(job);
+      const left = end - Date.now();
+      if (left <= 0) return;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, left)));
+    }
   }
 
   /** Copies a folder with progress (job and it.pct); returns [{ to, size, sha256 }] to read back. */
@@ -2542,6 +2756,7 @@ class VaultJobs extends EventEmitter {
 
   /** Old copies still being played: deleted once nothing reads them (and at the next open otherwise). */
   _retireLater(id, fromId) {
+    this._log("info", `move: old copy of ${id} deleted later (played a moment ago, or busy)`);
     this.retired = (this.retired || []).filter((r) => r.id !== id);
     this.retired.push({ id, fromId });
     if (this.retireTimer) return;

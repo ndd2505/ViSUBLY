@@ -370,6 +370,8 @@ function setupVault(ctx) {
     keepStaging: (file) => Boolean(heldStaging && store.samePath(heldStaging, file)),
     onStagingLeft: (file) => { addStagingLeftover(file).catch(() => {}); },
     freeSpace: store.freeSpace,
+    // Kho trên iCloud GĐ3: how often a push asks whether iCloud has its videos yet.
+    cloudPollMs: Number(ctx.cloudPollMs) || 10000,
     previewSettings: () => ({ enabled: settings().vaultPreview !== false, sec: settings().vaultPreviewSec || 15 }),
     previewSource: (id) => previewSource(id),
     onEncodeStats: (stat) => { recordEncodeStats(stat).catch(() => {}); },
@@ -665,6 +667,14 @@ function setupVault(ctx) {
     const out = [];
     for (const m of vault.members) {
       const st = per.get(m.id) || {};
+      if (m.cloud) {
+        // A cloud drive: no free space of its own (the iCloud plan) and no disk health; local = the disk iCloud
+        // Drive is on (what "Đẩy lên iCloud" needs for its copies on the way up, GĐ3).
+        // uploading: videos put there whose upload iCloud has not confirmed yet (their old copy waits for it).
+        const uploading = vault.cloudPending && vault.cloudPending.get(m.id) ? vault.cloudPending.get(m.id).size : 0;
+        out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: null, local: m.present ? await freeFor(m.dir) : null, health: null, failing: false, uploading });
+        continue;
+      }
       const h = m.present ? healthOf(m.dir) : null;
       out.push({ ...m, count: st.count || 0, bytes: st.bytes || 0, free: m.present ? await freeFor(m.dir) : null, health: h, failing: Boolean(h && diskHealth.isFailingStatus(h.status)) });
     }
@@ -767,7 +777,7 @@ function setupVault(ctx) {
     }
     let opened;
     try {
-      opened = await VaultSet.open(dir, { members: settings().vaultMembers || [], copiesDir: headerCopiesDir, adminKey: adminPublicKey, log, isFailing: failingDir });
+      opened = await VaultSet.open(dir, { members: settings().vaultMembers || [], copiesDir: headerCopiesDir, adminKey: adminPublicKey, log, isFailing: failingDir, cloud: cloudHooks() });
     } catch (error) {
       // Folder gone (drive unplugged, renamed) or no header any more -> "missing"; unreadable header -> "broken".
       vault = null;
@@ -803,8 +813,9 @@ function setupVault(ctx) {
     vault = opened;
     status = "ready";
     statusError = null;
-    // Always hidden from Explorer (Hidden + System, not indexed); re-applied on every open, also after a move.
-    for (const entry of opened.present()) hideVaultFolder(entry.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+    // Always hidden from Explorer (Hidden + System, not indexed); re-applied on every open, also after a move. A cloud
+    // drive: the folder only (attributes set on every file inside would touch files that are only on the cloud).
+    for (const entry of opened.present()) hideVaultFolder(entry.dir, { shallow: Boolean(entry.cloud), onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
     await rememberMembers(opened).catch(() => {});
     rotateMediaKey();
     if (vault.hasLock && !vault.isLocked) session.unlocked();
@@ -847,6 +858,48 @@ function setupVault(ctx) {
     return ctx.cloudRootOf && dir ? ctx.cloudRootOf(dir) : null;
   }
 
+  // Kho trên iCloud (GĐ2): a cloud drive's .lock and .tmp live on this PC, on the volume of its folder (a finished
+  // item goes in by one rename): <userData>/vault-live/<id> when userData is on that volume, else <volume>\.visubly-live\<id>
+  // (hidden). A function, not a const: openCurrent can run before this part of the file has (TDZ, 1.9.0).
+  function cloudLiveDir(id, dir) {
+    const root = path.parse(path.resolve(String(dir))).root;
+    const userData = ctx.userDataDir ? path.resolve(ctx.userDataDir) : "";
+    if (userData && path.parse(userData).root.toLowerCase() === root.toLowerCase()) return path.join(userData, "vault-live", id);
+    const base = path.join(root, ".visubly-live");
+    if (!fs.existsSync(base)) {
+      try {
+        fs.mkdirSync(base, { recursive: true });
+        hideVaultFolder(base, { onError: (error) => log("warn", `hide live folder failed: ${error.message}`) });
+      } catch (error) {
+        log("warn", `cloud live folder on ${root} not made (${error.code || error.message}): userData used`);
+        return path.join(userData || os.tmpdir(), "vault-live", id);
+      }
+    }
+    return path.join(base, id);
+  }
+
+  /** What vault-set needs from cloud-files.js (main.js gives it through ctx). */
+  function cloudHooks() {
+    if (!ctx.cloudRootOf) return null;
+    return {
+      rootOf: (dir) => cloudRootOf(dir),
+      liveDir: cloudLiveDir,
+      tree: (dir) => (ctx.cloudTree ? ctx.cloudTree(dir) : Promise.resolve(null)),
+      states: (paths, opts) => (ctx.cloudStates ? ctx.cloudStates(paths, opts) : Promise.resolve(new Map())),
+      // GĐ3 "Kéo về máy": the video comes down first (the whole file), cancellable.
+      download: (file) => (ctx.cloudDownload ? ctx.cloudDownload(file) : Promise.resolve({ ok: false, error: "no helper" })),
+      cancelDownload: (file) => (ctx.cloudCancelDownload ? ctx.cloudCancelDownload(file) : false),
+      setPin: (paths, pinned, opts) => (ctx.cloudSetPin ? ctx.cloudSetPin(paths, pinned, opts) : Promise.reject(new Error("no cloud pins")))
+    };
+  }
+
+  /** iCloud Drive on this PC, for "Thêm Kho trên iCloud Drive": { provider, dir } or null. */
+  async function icloudDriveRoot() {
+    const roots = ctx.cloudRoots ? await Promise.resolve(ctx.cloudRoots()).catch(() => []) : [];
+    const hit = roots.find((r) => /^iCloud Drive$/i.test(String(r.provider || "")) && fs.existsSync(r.dir));
+    return hit ? { provider: hit.provider, dir: hit.dir } : null;
+  }
+
   /** The first of the Kho's folders that is in a cloud sync root, or null. */
   function vaultCloudRoot(v = vault) {
     if (!v) return null;
@@ -857,12 +910,14 @@ function setupVault(ctx) {
     return null;
   }
 
-  function blockedReason(dir) {
+  function blockedReason(dir, { member = false } = {}) {
     if (!dir || !path.isAbsolute(dir)) return { code: "invalid", message: "Đường dẫn không hợp lệ." };
-    // iCloud GĐ1: the sync app would upload the Kho's live files (lock, files being written) and could free videos
-    // from this PC behind the Kho's back. A Kho on iCloud comes with GĐ2 (its own format and checks).
+    // iCloud: the sync app would upload the Kho's live files (lock, files being written) and could free videos from
+    // this PC behind the Kho's back. GĐ2: iCloud Drive only as one drive of the Kho (vault-set "cloud"), never the
+    // Kho chính, never another provider (not measured).
     const cloud = cloudRootOf(dir);
-    if (cloud) return { code: "cloud", message: `Chưa đặt được Kho trong thư mục ${cloud.provider}. Kho trên ${cloud.provider} sẽ có ở bản sau.` };
+    if (cloud && !member) return { code: "cloud", message: `Kho chính không đặt được trong ${cloud.provider}. Thêm ${cloud.provider} làm một ổ của Kho trong Cài đặt › Kho trên từng ổ.` };
+    if (cloud && !/^iCloud Drive$/i.test(String(cloud.provider))) return { code: "cloud", message: `Kho trên ${cloud.provider} chưa có: hiện chỉ dùng được iCloud Drive.` };
     for (const protectedDir of (ctx.protectedDirs ? ctx.protectedDirs() : []).filter(Boolean)) {
       if (store.samePath(dir, protectedDir) || store.isInside(dir, protectedDir)) {
         return { code: "system", message: "Không thể đặt Kho trong thư mục hệ thống hoặc thư mục của ViSUBLY." };
@@ -1470,7 +1525,8 @@ function setupVault(ctx) {
       free: await freeFor(v.dir),
       reserveBytes: DEFAULT_RESERVE,
       // Kho trên nhiều ổ: [{ id, dir, root, primary, present, failing, free }] for the dialog's "Ổ" column and totals.
-      drives: drives || [],
+      // A cloud drive takes no new video (GĐ2): not offered in the dialog.
+      drives: (drives || []).filter((d) => !d.cloud),
       targetRule: rule
     };
   }
@@ -1646,10 +1702,15 @@ function setupVault(ctx) {
     }
     const kind = url.hostname;
     const id = decodeURIComponent(url.pathname.replace(/^\/+/, "")).split("/")[0];
-    if (!vault || status !== "ready") return new Response("Vault unavailable", { status: 404 });
-    if (vault.isLocked) return new Response("Locked", { status: 403 });
-    if (jobs.hasMove()) return new Response("Busy", { status: 409 });
-    if (url.searchParams.get("k") !== mediaKey) return new Response("Expired link", { status: 403 });
+    // A video that does not play says why in main.log: these answers are otherwise silent (once in the iCloud E2E, 21/12).
+    const refuse = (code, text) => {
+      if (kind === "media") log("info", `protocol media ${id}: ${code} ${text}`);
+      return new Response(text, { status: code });
+    };
+    if (!vault || status !== "ready") return refuse(404, "Vault unavailable");
+    if (vault.isLocked) return refuse(403, "Locked");
+    if (jobs.hasMove()) return refuse(409, "Busy");
+    if (url.searchParams.get("k") !== mediaKey) return refuse(403, "Expired link");
     if (kind === "staging") {
       session.touch();
       try {
@@ -1708,8 +1769,8 @@ function setupVault(ctx) {
         return new Response(Readable.toWeb(stream), { status: range ? 206 : 200, headers });
       }
     } catch (error) {
-      if (error.code === "not-found") return new Response("Not found", { status: 404 });
-      if (error.code === "locked") return new Response("Locked", { status: 403 });
+      if (error.code === "not-found") return refuse(404, "Not found");
+      if (error.code === "locked") return refuse(403, "Locked");
       log("warn", `protocol ${kind} ${id}: ${error.code || ""} ${error.message}`);
       return new Response("Unavailable", { status: 500 });
     }
@@ -1788,15 +1849,21 @@ function setupVault(ctx) {
   const checkFile = path.join(ctx.userDataDir || ".", "vault-check.json");
   const aadCheck = (keyId) => `visubly-vault:${keyId}:check`;
 
+  /** A video of a cloud drive that is not on this PC (or whose state could not be read): nothing reads it. */
+  function onCloudOnly(item) {
+    return Boolean(item && item.cloud && item.cloud.only !== false);
+  }
+
   function checkSummary(result) {
     return {
+      cloud: result.cloud && result.cloud.count ? { count: result.cloud.count, bytes: result.cloud.bytes || 0 } : null,
       at: result.at || 0,
       finishedAt: result.finishedAt || 0,
       total: result.total || 0,
       good: result.good || 0,
       problems: result.problems || 0,
       found: (result.drives || []).reduce((n, d) => n + (d.partial || []).length + (d.missing || []).length + ((d.orphans && (d.orphans.count || d.orphans.cleaned)) ? 1 : 0), 0),
-      drives: (result.drives || []).map((d) => ({ id: d.id, letter: d.letter, count: d.count, good: d.good, bytes: d.bytes || 0, ms: d.ms || 0, skipped: Boolean(d.skipped), problems: (d.partial || []).filter((p) => !p.kept && !p.done).length + (d.missing || []).filter((p) => !p.done).length + (d.orphans && d.orphans.count ? 1 : 0) }))
+      drives: (result.drives || []).map((d) => ({ id: d.id, letter: d.letter, count: d.count, good: d.good, bytes: d.bytes || 0, ms: d.ms || 0, skipped: Boolean(d.skipped), cloud: d.cloud ? { provider: d.cloud.provider, count: d.cloud.count || 0, sizeOff: (d.cloud.sizeOff || []).length } : null, problems: (d.partial || []).filter((p) => !p.kept && !p.done).length + (d.missing || []).filter((p) => !p.done).length + (d.orphans && d.orphans.count ? 1 : 0) + (d.cloud ? (d.cloud.sizeOff || []).length : 0) }))
     };
   }
 
@@ -1929,6 +1996,7 @@ function setupVault(ctx) {
   let drivesTimer = null;
   let drivesBusy = false;
   const DRIVES_EVERY_MS = Number(ctx.drivesEveryMs) || 4000;
+  const CLOUD_SETTLE_EVERY_MS = Number(ctx.cloudSettleEveryMs) || 15000;
 
   function loadKnownLists() {
     if (!vault || !vault.isVaultSet || vault.entries.length < 2) return;
@@ -1988,15 +2056,32 @@ function setupVault(ctx) {
     if (drivesTimer.unref) drivesTimer.unref();
   }
 
+  /**
+   * Kho trên iCloud GĐ3: videos pushed up whose upload is confirmed now are freed on this PC and their old copy is
+   * deleted (VaultSet.settleCloudMoves), also when no job waits for them any more (a quit, "Dừng").
+   */
+  let cloudSettleAt = 0;
+  async function settleCloud() {
+    if (!vault || !vault.settleCloudMoves || !vault.cloudPendingIds || !vault.cloudPendingIds().size) return;
+    if (Date.now() - cloudSettleAt < CLOUD_SETTLE_EVERY_MS) return;
+    cloudSettleAt = Date.now();
+    const r = await vault.settleCloudMoves();
+    if (!r.done.length) return;
+    log("info", `cloud: ${r.done.length} pushed video(s) up on the cloud, freed here`);
+    statsCache = null;
+    await broadcast();
+  }
+
   async function checkDrives() {
     if (drivesBusy || quitting || !vault || status !== "ready" || !vault.refreshPresence) return;
     drivesBusy = true;
     try {
+      await settleCloud().catch((error) => log("warn", `cloud settle failed: ${error.message}`));
       const { back, gone } = await vault.refreshPresence();
       if (!back.length && !gone.length) return;
       for (const id of back) {
         const e = vault.entries.find((x) => x.id === id);
-        if (e) hideVaultFolder(e.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+        if (e) hideVaultFolder(e.dir, { shallow: Boolean(e.cloud), onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
       }
       log("info", `vault drives: ${back.length} back, ${gone.length} away`);
       if (back.length) scheduleHealth(1000);
@@ -2310,7 +2395,8 @@ function setupVault(ctx) {
       reserve: DEFAULT_RESERVE
     });
     const info = await vault.drivesInfo();
-    const drives = info.map((d) => ({
+    // A cloud drive is left out: downloads never go straight to the cloud (GĐ2).
+    const drives = info.filter((d) => !d.cloud).map((d) => ({
       id: d.id, letter: d.root.slice(0, 2).toUpperCase(), primary: d.primary, present: d.present, failing: d.failing, free: d.free,
       fits: d.present && !d.failing && (!d.free || d.free.free >= want + DEFAULT_RESERVE)
     }));
@@ -2472,32 +2558,50 @@ function setupVault(ctx) {
   handle("vault:drives", async () => {
     const drives = await listDrives();
     const members = await memberStates();
+    // "Thêm Kho trên iCloud Drive" (GĐ2): shown when this PC has iCloud Drive; reason when it can't be added now.
+    let icloud = null;
+    const root = await icloudDriveRoot();
+    if (root) {
+      const member = members.find((m) => m.cloud) || null;
+      const v = vault;
+      const reason = member ? "" : !v || status !== "ready" ? "Kho chưa mở." : !v.hasLock ? "Hãy đặt mã PIN cho Kho trước: video trên mây luôn phải được mã hoá." : v.isLocked ? "Mở khoá Kho trước." : "";
+      icloud = { provider: root.provider, dir: root.dir, target: path.join(root.dir, store.DEFAULT_SUBFOLDER), member: member ? member.id : "", allowed: !member && !reason, reason, local: await freeFor(root.dir) };
+    }
     return {
       members,
+      icloud,
       drives: drives.map((d) => {
-        const member = members.find((m) => m.root === d.root.toUpperCase()) || null;
+        const member = members.find((m) => !m.cloud && m.root === d.root.toUpperCase()) || null;
         const reason = member ? "Ổ này đã có trong Kho." : addBlocked(d);
         return { ...d, member, system: Boolean(process.env.SystemDrive && d.letter === process.env.SystemDrive.toUpperCase()), add: { allowed: !reason, reason } };
       })
     };
   });
-  handle("vault:addMember", async ({ dir } = {}) => {
+  handle("vault:addMember", async ({ dir, cloud = "" } = {}) => {
     const v = requireOpen();
-    let target = path.resolve(String(dir || ""));
+    let target;
+    if (cloud) {
+      // "Thêm Kho trên iCloud Drive": <iCloud Drive>\ViSUBLY Vault (a dir inside iCloud Drive is taken as given: tests).
+      const root = await icloudDriveRoot();
+      if (!root) throw vaultError("cloud", "Không thấy iCloud Drive trên máy này. Hãy mở iCloud cho Windows và bật iCloud Drive.");
+      target = dir && cloudRootOf(path.resolve(String(dir))) ? path.resolve(String(dir)) : path.join(root.dir, store.DEFAULT_SUBFOLDER);
+    } else target = path.resolve(String(dir || ""));
     // A drive picked as a whole (F:\): the Kho goes to F:\ViSUBLY Vault.
     if (path.parse(target).root === target) target = path.join(target, store.DEFAULT_SUBFOLDER);
-    const blocked = blockedReason(target);
+    const blocked = blockedReason(target, { member: true });
     if (blocked) throw vaultError(blocked.code, blocked.message);
-    const volume = await volumeInfo(target);
-    const reason = addBlocked({ ...volume, free: Infinity });
-    if (reason) throw vaultError("drive-type", reason);
-    const free = await freeFor(target);
-    if (free && free.free < DEFAULT_RESERVE) throw vaultError("disk-full", `Ổ còn dưới ${formatBytes(DEFAULT_RESERVE)} trống.`);
+    if (!cloudRootOf(target)) {
+      const volume = await volumeInfo(target);
+      const reason = addBlocked({ ...volume, free: Infinity });
+      if (reason) throw vaultError("drive-type", reason);
+      const free = await freeFor(target);
+      if (free && free.free < DEFAULT_RESERVE) throw vaultError("disk-full", `Ổ còn dưới ${formatBytes(DEFAULT_RESERVE)} trống.`);
+    }
     const member = await v.addMember(target);
-    hideVaultFolder(member.dir, { onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
+    hideVaultFolder(member.dir, { shallow: Boolean(member.cloud), onError: (error) => log("warn", `hide folder failed: ${error.message}`) });
     await rememberMembers(v);
     statsCache = null;
-    log("info", `vault drive ${member.created ? "added" : "attached again"}: ${path.parse(member.dir).root}`);
+    log("info", `vault drive ${member.created ? "added" : "attached again"}: ${member.cloud ? member.cloud.provider : path.parse(member.dir).root}`);
     watchDrives();
     scheduleHealth(500);
     await broadcast();
@@ -2522,6 +2626,7 @@ function setupVault(ctx) {
     const entry = v.entries.find((e) => e.id === String(id || "") && e.vault);
     if (!entry) throw vaultError("drive-missing", "Không thấy ổ này.");
     if (entry.primary) return {};
+    if (entry.cloud) throw vaultError("cloud", `${entry.cloud.provider} không làm Kho chính được.`);
     const others = v.entries.filter((e) => e !== entry).map((e) => ({ id: e.id, dir: e.dir }));
     await v.release();
     vault = null;
@@ -2990,7 +3095,7 @@ function setupVault(ctx) {
         title: typeof f.title === "string" ? f.title : "",
         subtitles: (f.subtitles || []).map((s) => (typeof s === "string" ? s : s && s.path)).filter((s) => typeof s === "string" && path.isAbsolute(s)),
         // A drive of this Kho picked in the dialog; anything else -> the rules decide when the job runs.
-        memberId: v.isVaultSet && typeof f.memberId === "string" && v.entries.some((e) => e.id === f.memberId) ? f.memberId : "",
+        memberId: v.isVaultSet && typeof f.memberId === "string" && v.entries.some((e) => e.id === f.memberId && !e.cloud) ? f.memberId : "",
         memberNote: typeof f.memberNote === "string" ? f.memberNote : "",
         // The dialog showed that over 5 minutes are missing and "Vẫn chuyển" was chosen.
         gapsConfirmed: f.gapsConfirmed === true,
@@ -3016,15 +3121,19 @@ function setupVault(ctx) {
   // "Quét lại Kho" (Cài đặt › Kho riêng): holes / sound out of step in every video + the missing previews.
   handle("vault:rescan", async () => {
     const v = requireOpen();
-    const items = (await v.listItems()).filter((item) => !item.broken);
+    // Videos only on the cloud are not read (each would come down whole): left out, and counted.
+    const all = (await v.listItems()).filter((item) => !item.broken);
+    const items = all.filter((item) => !onCloudOnly(item));
     const jobIds = jobs.enqueueRescan(items.map((item) => item.id), { sec: settings().vaultPreviewSec || 15, previews: settings().vaultPreview !== false });
-    return { jobIds, count: items.length };
+    return { jobIds, count: items.length, cloudSkipped: all.length - items.length };
   });
   handle("vault:makePreviews", async ({ ids = null } = {}) => {
     const v = requireOpen();
     const sec = settings().vaultPreviewSec || 15;
-    const items = (await v.listItems()).filter((item) => !item.broken && (ids ? ids.includes(item.id) : item.previewSec !== sec));
-    return { jobIds: jobs.enqueuePreviews(items.map((item) => item.id), { sec }), count: items.length };
+    const all = (await v.listItems()).filter((item) => !item.broken && (ids ? ids.includes(item.id) : item.previewSec !== sec));
+    const items = all.filter((item) => !onCloudOnly(item));
+    if (!items.length && all.length) throw vaultError("cloud-only", "Các video này đang chỉ có trên iCloud Drive: chưa tạo được video xem trước.");
+    return { jobIds: jobs.enqueuePreviews(items.map((item) => item.id), { sec }), count: items.length, cloudSkipped: all.length - items.length };
   });
   // Videos leave the Kho unencrypted: the 6-digit code (or the PIN) first (bảo mật Kho, bảng T · B).
   handle("vault:export", async ({ ids = [], destDir, removeFromVault = false, pin, code }) => {
@@ -3032,6 +3141,8 @@ function setupVault(ctx) {
     if (!destDir || !path.isAbsolute(destDir)) throw vaultError("no-dest", "Chưa chọn thư mục để lấy video ra.");
     await stepUp(v, { pin, code });
     const items = (await v.listItems()).filter((item) => ids.includes(item.id) && !item.broken);
+    const away = items.filter(onCloudOnly);
+    if (away.length) throw vaultError("cloud-only", `${away.length === 1 ? "Video này" : `${away.length} video`} đang chỉ có trên ${away[0].cloud.provider}: hãy kéo về máy trước (menu ⋯ › Kéo về máy…) rồi lấy ra.`);
     return { jobIds: jobs.enqueueExport(items, { destDir, removeFromVault, embedCover: settings().vaultEmbedCover !== false }) };
   });
   handle("vault:deleteItems", async ({ ids = [] }) => {

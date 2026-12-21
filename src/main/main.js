@@ -649,7 +649,21 @@ const vaultApi = gotSingleInstanceLock
       saveSettings: (partial) => updateSettings(partial),
       protectedDirs: vaultProtectedDirs,
       cloudRootOf: (dir) => cloudFiles.rootOfSync(dir),
-      cloudStates: (paths) => cloudFiles.states(paths),
+      cloudStates: (paths, opts) => cloudFiles.states(paths, opts),
+      // Kho trên iCloud (GĐ2): the state of every file of a cloud drive, pins for its small files, iCloud Drive itself.
+      cloudTree: (dir) => cloudFiles.tree(dir),
+      cloudSetPin: (paths, pinned, opts) => cloudFiles.setPin(paths, pinned, opts),
+      cloudRoots: () => cloudFiles.roots(),
+      // GĐ3 "Kéo về máy": a video of the cloud drive downloaded first (the PC kept awake meanwhile), cancellable.
+      cloudDownload: async (file) => {
+        keepAwake.hold("cloud", true);
+        try {
+          return await cloudFiles.download(file);
+        } finally {
+          keepAwake.hold("cloud", cloudFiles.busy());
+        }
+      },
+      cloudCancelDownload: (file) => cloudFiles.cancelDownload(file),
       decodeSubtitle: decodeSubtitleBuffer,
       scanVideoFolder: (dir) => scanVideoFolder(dir, { recursive: true }),
       findSubtitle: (videoPath) => findMatchingSubtitleFile(videoPath),

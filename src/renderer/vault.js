@@ -6630,7 +6630,9 @@ function renderVaultSettingsBody() {
         : `<span class="vault-plain-left">${icon("warn", { size: 15 })}<span>${plainLeft} video chưa mã hoá, mở được không cần PIN</span><button type="button" class="btn small primary" data-vault="encrypt-existing">Mã hoá ngay</button></span>`) : ""}
       <button type="button" class="btn small" data-vault="lock-change">${vPinSpec().kind === "text" ? "Đổi mật khẩu" : "Đổi mã PIN"}</button>
       <button type="button" class="btn small" data-vault="lock-recovery">Mã khôi phục mới</button>
-      <button type="button" class="btn small danger-text" data-vault="lock-disable">Tắt khoá</button>`;
+      ${s.cloud
+        ? `<button type="button" class="btn small danger-text" disabled title="${escapeAttr(`Kho đang nằm trong ${s.cloud.provider}: tắt khoá sẽ đưa video không mã hoá lên mây. Chuyển Kho ra khỏi ${s.cloud.provider} trước.`)}">Tắt khoá</button>`
+        : `<button type="button" class="btn small danger-text" data-vault="lock-disable">Tắt khoá</button>`}`;
   }
   const formatOk = (k) => k === "keep" || !vs.encoders || Boolean(vs.encoders[k]);
   return `
@@ -7070,6 +7072,8 @@ function renderVaultImportDialog(m) {
       subs,
       f.embeddedSubtitles ? `<span class="vault-tag">phụ đề trong file</span>` : "",
       f.duplicateOf ? `<span class="vault-tag is-warn" title="${escapeAttr(f.duplicateOf)}">Đã có trong Kho</span>` : "",
+      // Only on iCloud Drive / OneDrive: not read to list it (no length, resolution); the import downloads it first.
+      f.cloud && f.cloud.only ? `<span class="vault-tag is-warn" title="${escapeAttr(`Video chỉ có trên ${f.cloud.provider}: khi chuyển vào Kho, cả file được tải về trước`)}">${icon("cloud", { size: 13 })}Trên ${escapeHtml(f.cloud.provider)}</span>` : "",
       f.error ? "" : vImpGapTag(f.gaps),
       f.error ? `<span class="vault-tag is-danger">${escapeHtml(f.error.message)}</span>` : ""
     ].join("");

@@ -55,11 +55,12 @@ function readAttributes(filePath) {
   });
 }
 
-function createSeekPreviewStore({ dir, readAttrs = readAttributes, platform = process.platform, maxTotal = MAX_TOTAL, log = () => {} }) {
+// inCloudDir: is the path in a sync root (main.js passes cloud-files.js, which reads them from the registry).
+function createSeekPreviewStore({ dir, readAttrs = readAttributes, inCloudDir = (p) => CLOUD_DIR.test(p), platform = process.platform, maxTotal = MAX_TOTAL, log = () => {} }) {
   const cloudCache = new Map(); // path -> { at, cloud }
 
   async function isCloudPlaceholder(filePath) {
-    if (platform !== "win32" || !CLOUD_DIR.test(filePath)) return false;
+    if (platform !== "win32" || !(CLOUD_DIR.test(filePath) || inCloudDir(filePath))) return false;
     const hit = cloudCache.get(filePath);
     if (hit && Date.now() - hit.at < 60000) return hit.cloud;
     const attrs = await readAttrs(filePath);

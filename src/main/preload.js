@@ -294,5 +294,12 @@ contextBridge.exposeInMainWorld("visublyDesktop", {
     list: (link) => ipcRenderer.invoke("mega:list", link),
     enqueue: (payload) => ipcRenderer.invoke("mega:enqueue", payload),
     onIncoming: subscribe("mega:incoming")
+  },
+  // iCloud Drive / OneDrive: is a video only on the cloud (size, free space), download it on ask, cancel that.
+  cloud: {
+    info: (filePath) => ipcRenderer.invoke("cloud:info", filePath),
+    download: (filePath) => ipcRenderer.invoke("cloud:download", filePath),
+    cancel: (filePath) => ipcRenderer.invoke("cloud:cancel", filePath),
+    mark: (paths) => ipcRenderer.invoke("cloud:mark", paths)
   }
 });

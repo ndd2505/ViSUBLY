@@ -260,7 +260,8 @@ async function handleUpscaleAction(action, el) {
       return upscaleApi.reveal(up.job.output);
     case "play-output": {
       const output = up.job.output;
-      await loadVideoPath(output);
+      // -1: an output in iCloud Drive / OneDrive that the user chose not to download.
+      if ((await loadVideoPath(output)) !== state.player.sourceToken) return render();
       return setScreen("player");
     }
     case "reprobe":

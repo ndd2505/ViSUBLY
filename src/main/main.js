@@ -29,6 +29,7 @@ const { createBackgroundTray } = require("./background-tray");
 const { discardFile } = require("./discard-file");
 const { readJsonFile, keepAside, writeJsonAtomic } = require("./safe-json");
 const { createKeepAwake } = require("./keep-awake");
+const { createCloudFiles } = require("./cloud-files");
 
 // Vault items play from memory through visubly-vault:// (vault-ipc.js). Privileged schemes must be registered
 // before the app is ready; "stream" lets <video> request byte ranges (seeking).
@@ -72,6 +73,9 @@ const mainLogPath = path.join(runtimePaths.logs, "main.log");
 // The PC really stays awake while work runs (keep-awake.js: SYSTEM request through visubly-upscaler.exe). Declared
 // before the vault / upscale set-up below, which take it.
 const keepAwake = createKeepAwake({ helperPath: resolveUpscalerPath(), log: (level, message) => logMain(level, message) });
+// iCloud Drive / OneDrive files that are only on the cloud (cloud-files.js): never read by themselves, downloaded on ask.
+const cloudFiles = createCloudFiles({ helperPath: resolveUpscalerPath(), log: (level, message) => logMain(level, message) });
+cloudFiles.loadRoots(); // the sync roots from the registry, ready before the first folder scan or Kho check
 // Queue written by pre-1.0 dev builds; copied (never moved) into the new data dir on first run.
 const legacyQueuePath =
   process.platform === "win32" ? path.join("D:\\", "Projects", "ViSUBLY", ".runtime", "user-data", "download-queue.json") : "";
@@ -553,7 +557,12 @@ ipcMain.handle("video:reportStutter", async (_event, info = {}) => {
   return setVideoEnhance(false, "stutter");
 });
 // Pictures over the seek bar: kept for files on this PC (seek-preview.js); Kho videos never come here.
-const seekPreview = createSeekPreviewStore({ dir: path.join(runtimePaths.cache, "seek-preview"), log: logMain });
+const seekPreview = createSeekPreviewStore({
+  dir: path.join(runtimePaths.cache, "seek-preview"),
+  log: logMain,
+  readAttrs: (filePath) => cloudFiles.attributes(filePath),
+  inCloudDir: (filePath) => Boolean(cloudFiles.rootOfSync(filePath))
+});
 ipcMain.handle("video:seekPreviewOpen", (_event, filePath) => seekPreview.open(String(filePath || "")));
 ipcMain.handle("video:seekPreviewSave", (_event, filePath, data) => seekPreview.save(String(filePath || ""), data));
 
@@ -639,6 +648,8 @@ const vaultApi = gotSingleInstanceLock
       getSettings: () => settings,
       saveSettings: (partial) => updateSettings(partial),
       protectedDirs: vaultProtectedDirs,
+      cloudRootOf: (dir) => cloudFiles.rootOfSync(dir),
+      cloudStates: (paths) => cloudFiles.states(paths),
       decodeSubtitle: decodeSubtitleBuffer,
       scanVideoFolder: (dir) => scanVideoFolder(dir, { recursive: true }),
       findSubtitle: (videoPath) => findMatchingSubtitleFile(videoPath),
@@ -928,6 +939,7 @@ app.on("window-all-closed", () => {
 app.on("before-quit", () => {
   appQuitting = true;
   keepAwake.dispose();
+  cloudFiles.dispose();
   if (backgroundTray) backgroundTray.hide();
   watchState.flush();
   setVolumeKeys(false);
@@ -1319,6 +1331,33 @@ ipcMain.handle("media:toFileUrl", (_event, filePath) => {
   return pathToFileURL(filePath).toString();
 });
 
+// Cloud files (iCloud Drive / OneDrive): what the player asks before it opens a video, and the download on ask.
+ipcMain.handle("cloud:info", async (_event, filePath) => cloudFiles.info(String(filePath || "")));
+ipcMain.handle("cloud:download", async (_event, filePath) => {
+  const target = String(filePath || "");
+  const info = await cloudFiles.info(target);
+  if (!info.cloud || !info.cloudOnly) return { ok: true, already: true };
+  if (!info.enoughSpace) return { ok: false, code: "disk-full", error: "Ổ không đủ chỗ trống để tải video này về." };
+  keepAwake.hold("cloud", true);
+  try {
+    const result = await cloudFiles.download(target);
+    logMain(result.ok ? "info" : "warn", `cloud: download ${result.ok ? "done" : result.cancelled ? "cancelled" : `failed: ${result.error}`} (${Math.round(result.ms / 1000)} s)`);
+    if (!result.ok) return result;
+    // The provider may report the file as here a moment before its attributes say so.
+    const after = await cloudFiles.info(target);
+    return after.cloudOnly ? { ok: false, error: "Tải xong nhưng file vẫn chưa có trên máy. Hãy thử lại." } : { ok: true };
+  } finally {
+    keepAwake.hold("cloud", cloudFiles.busy());
+  }
+});
+ipcMain.handle("cloud:cancel", (_event, filePath) => cloudFiles.cancelDownload(String(filePath || "")));
+// Files opened together from Explorer (not scanned here): { path: { provider, only, unknown } } for the cloud ones.
+ipcMain.handle("cloud:mark", async (_event, paths) => {
+  const videos = (Array.isArray(paths) ? paths : []).map(String).filter(Boolean).slice(0, 5000).map((p) => ({ path: p }));
+  await markCloudVideos(videos);
+  return Object.fromEntries(videos.filter((video) => video.cloud).map((video) => [video.path, video.cloud]));
+});
+
 ipcMain.handle("media:scanVideoFolder", async (_event, folderPath, options = {}) => {
   const result = await scanVideoFolder(folderPath, options);
   airplayServer.setFolder(result);
@@ -1673,6 +1712,7 @@ async function scanVideoFolder(folderPath, { recursive = true } = {}) {
     video.hasSubtitle = Boolean(video.subtitlePath || video.hasSubtitleMarker);
     video.subtitleStatus = video.subtitlePath ? "file" : video.hasSubtitleMarker ? "name" : "none";
   }
+  await markCloudVideos(videos);
 
   return {
     path: rootPath,
@@ -1683,6 +1723,26 @@ async function scanVideoFolder(folderPath, { recursive = true } = {}) {
     truncated,
     scannedAt: new Date().toISOString()
   };
+}
+
+/**
+ * Videos in iCloud Drive / OneDrive get cloud: { provider, only, size }. only: the file is not on this PC, so the
+ * Thư viện draws no picture or resolution for it (reading it would download the whole file) and the player asks first.
+ */
+async function markCloudVideos(videos) {
+  await cloudFiles.loadRoots();
+  const inCloud = videos.filter((video) => cloudFiles.rootOfSync(video.path));
+  if (!inCloud.length) return;
+  let states = new Map();
+  try {
+    states = await cloudFiles.states(inCloud.map((video) => video.path));
+  } catch (error) {
+    logMain("warn", `cloud: states failed: ${error.message}`);
+  }
+  for (const video of inCloud) {
+    const st = states.get(video.path);
+    video.cloud = { provider: cloudFiles.rootOfSync(video.path).provider, only: st ? st.cloudOnly : true, unknown: !st || Boolean(st.unknown) };
+  }
 }
 
 async function findMatchingSubtitleFile(videoPath) {

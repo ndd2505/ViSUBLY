@@ -42,6 +42,8 @@ const DIALOGS = {
   "remote-phone": { open: "Object.assign(state.remote, { pairingActive: true, pairingKind: 'phone', pairingDevice: 'iPhone', pairingPin: '1234' }); render()" },
   "remote-qr": { open: "Object.assign(state.remote, { pairingActive: false, qrUrl: TINY_PNG, loading: false, addresses: ['192.168.1.5'] }); render()" },
   mega: { open: "openMega()" },
+  "cloud-ask": { open: "Object.assign(cloudAsk, { open: true, path: 'D:\\\\iCloudDrive\\\\Phim\\\\Video thử.mp4', name: 'Video thử.mp4', info: { provider: 'iCloud Drive', cloud: true, cloudOnly: true, size: 2.8e9, drive: 'D:', free: 4.9e9, need: 5.3e9, estimateSec: 210, enoughSpace: false }, phase: 'ask', startedAt: 0, error: '', cancelling: false }); render()" },
+  "cloud-downloading": { open: "Object.assign(cloudAsk, { open: true, path: 'D:\\\\iCloudDrive\\\\Phim\\\\Video thử.mp4', name: 'Video thử.mp4', info: { provider: 'iCloud Drive', cloud: true, cloudOnly: true, size: 2.8e9, drive: 'D:', free: 4.9e9, need: 5.3e9, estimateSec: 210, enoughSpace: true }, phase: 'downloading', startedAt: 0, error: '', cancelling: false }); render()" },
   "upscale-close": { open: "up.closeRequest = { kind: 'upscale', name: 'Video thử', percent: 30, etaSec: 90 }; render()" },
   "upscale-close-move": { open: "up.closeRequest = { kind: 'vault', move: { to: 'D:', from: 'C:', total: 6, moved: 2 } }; render()" },
   "upscale-compare": { open: "openCompare()" },
@@ -71,7 +73,7 @@ const DIALOGS = {
 
 // Functions that draw a dialog overlay, with how many each draws; vault dialogs all go through vDialog.
 const DIALOG_FUNCTIONS = {
-  "app.js": { renderCaptureDialog: 1, renderRemoteModal: 3 },
+  "app.js": { renderCaptureDialog: 1, renderRemoteModal: 3, renderCloudDialog: 1 },
   "mega.js": { renderMegaDialog: 1 },
   "upscale.js": { renderUpscaleCloseDialog: 1, renderVaultMoveCloseDialog: 1, renderUpscaleCompare: 1 },
   "vault.js": { vDialog: 1 }
@@ -131,6 +133,7 @@ function closeAll() {
   up.closeRequest = null;
   up.compare = null;
   vs.modal = null;
+  if (typeof cloudAsk !== "undefined") Object.assign(cloudAsk, { open: false, phase: "ask", resolve: null });
   render();
 }
 function openCapture() {
@@ -252,7 +255,7 @@ function liveOverlayNodes() {
 // The dialogs as a full render would draw them now (the same calls as render() in app.js).
 function freshOverlays() {
   return renderCaptureDialog() + renderRemoteModal() + (typeof renderMegaDialog === "function" ? renderMegaDialog() : "")
-    + renderUpscaleModals() + renderVaultModals();
+    + renderUpscaleModals() + renderVaultModals() + (typeof renderCloudDialog === "function" ? renderCloudDialog() : "");
 }
 function freshDiff() {
   const t = document.createElement("template");

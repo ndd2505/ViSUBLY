@@ -277,6 +277,7 @@ const iconPaths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/>',
   drive: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><circle cx="12" cy="12" r="3.2"/><path d="M17.5 16.5h.01"/>',
+  cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .55-7.96A6 6 0 0 0 6.5 9.2 4.7 4.7 0 0 0 7 18.5z"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>'
 };
 
@@ -362,7 +363,8 @@ function render(options = {}) {
       ${renderRemoteModal()}
       ${typeof renderMegaDialog === "function" ? renderMegaDialog() : ""}
       ${typeof renderUpscaleModals === "function" ? renderUpscaleModals() : ""}
-      ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}`;
+      ${typeof renderVaultModals === "function" ? renderVaultModals() : ""}
+      ${renderCloudDialog()}`;
     tail = `
       ${renderAfterAllBanner()}
       ${state.intro ? renderIntro() : ""}`;
@@ -492,6 +494,13 @@ function restoreFocus(snapshot) {
 }
 
 function modalKey() {
+  // The cloud dialog sits on top of the others: its changes must redraw the dialogs even while another is open.
+  const cloud = cloudModalKey();
+  const base = baseModalKey();
+  return cloud ? (base ? `${base}|${cloud}` : cloud) : base;
+}
+
+function baseModalKey() {
   const capture = state.capture.queue[0];
   if (capture) return `capture:${capture.captureId}`;
   if (state.remote.pairingActive) return `pair:${state.remote.pairingRequestId || state.remote.pairingPin}`;
@@ -2921,14 +2930,20 @@ function renderFolderVideoCard(video, selectedPath, index) {
   const isActive = selectedPath && selectedPath === video.path;
   const title = video.name || pathBaseName(video.path);
   const meta = [folder, formatBytes(video.size), video.modifiedAt ? formatShortDate(video.modifiedAt) : ""].filter(Boolean).join(" · ");
-  const resolution = video.resolutionLabel || inferResolutionFromName(title) || "Đang đọc";
+  // Only on iCloud Drive / OneDrive: no <video> for a picture or the resolution (reading it downloads the whole file).
+  const cloud = video.cloud || null;
+  const cloudOnly = Boolean(cloud && cloud.only);
+  const resolution = video.resolutionLabel || inferResolutionFromName(title) || (cloudOnly ? "" : "Đang đọc");
   const isSubbed = hasFolderVideoSubtitle(video);
   const subLabel = video.subtitlePath || video.subtitleName ? "Có file phụ đề" : isSubbed ? "Phụ đề sẵn" : "Chưa có phụ đề";
+  const cloudTitle = cloud ? (cloudOnly ? `Chỉ có trên ${cloud.provider}: xem sẽ tải cả file về máy` : `Đã có trên máy (${cloud.provider})`) : "";
 
   return `
-    <button class="folder-video-card ${isActive ? "active" : ""}" data-action="open-folder-video" data-video-index="${index}" data-folder-video-index="${index}" data-video-path="${escapeAttr(video.path)}" title="${escapeAttr(video.relativePath || title)}">
-      <div class="folder-thumb">
-        <video class="folder-thumb-video" data-src="${escapeAttr(video.url || localPathToFileUrl(video.path))}" data-video-index="${index}" muted playsinline preload="none" data-folder-thumb></video>
+    <button class="folder-video-card ${isActive ? "active" : ""}" data-action="open-folder-video" data-video-index="${index}" data-folder-video-index="${index}" data-video-path="${escapeAttr(video.path)}" title="${escapeAttr([video.relativePath || title, cloudTitle].filter(Boolean).join(" · "))}">
+      <div class="folder-thumb ${cloudOnly ? "is-cloud" : ""}">
+        ${cloudOnly
+          ? `<span class="folder-thumb-cloud">${icon("cloud", { size: 30, stroke: 1.7 })}<span>Chỉ có trên ${escapeHtml(cloud.provider)}</span></span>`
+          : `<video class="folder-thumb-video" data-src="${escapeAttr(video.url || localPathToFileUrl(video.path))}" data-video-index="${index}" muted playsinline preload="none" data-folder-thumb></video>`}
         <span class="folder-play">${icon("play")}</span>
         <span class="folder-ext">${escapeHtml(video.extension || pathExtension(video.path).toUpperCase())}</span>
       </div>
@@ -2936,7 +2951,8 @@ function renderFolderVideoCard(video, selectedPath, index) {
         <strong>${escapeHtml(title)}</strong>
         <div class="mono muted">${escapeHtml(meta)}</div>
         <div class="folder-video-tags">
-          <span class="folder-video-tag resolution" data-folder-resolution="${index}">${escapeHtml(resolution)}</span>
+          ${resolution ? `<span class="folder-video-tag resolution" data-folder-resolution="${index}">${escapeHtml(resolution)}</span>` : ""}
+          ${cloud ? `<span class="folder-video-tag cloud ${cloudOnly ? "is-remote" : "is-here"}">${icon("cloud")} ${cloudOnly ? "Trên mây" : "Đã có trên máy"}</span>` : ""}
           <span class="folder-video-tag ${isSubbed ? "subbed" : "unsubbed"}">${icon("captions")} ${escapeHtml(subLabel)}</span>
         </div>
       </div>
@@ -2999,6 +3015,7 @@ function trapDialogFocus(dialog, event) {
 }
 
 function closeTopDialog() {
+  if (cloudAsk.open) return closeCloudDialog();
   if (state.capture.queue.length) return skipCurrentCapture();
   if (state.remote.pairingActive || state.remote.qrUrl || state.remote.loading) return closeRemoteModal();
   if (typeof megaModalKey === "function" && megaModalKey()) return closeMegaDialog();
@@ -5424,6 +5441,15 @@ async function openVideosFromSystem(videos) {
       name: `${videos.length} video đã chọn`,
       videos: videos.map((p) => ({ path: p, name: pathBaseName(p), folder: "" }))
     };
+    // Not scanned by main: ask which ones are only on iCloud / OneDrive (their cards must not read them).
+    if (desktop.cloud && desktop.cloud.mark) {
+      try {
+        const marks = await desktop.cloud.mark(videos);
+        for (const video of scan.videos) if (marks && marks[video.path]) video.cloud = marks[video.path];
+      } catch {
+        for (const video of scan.videos) if (/[\\/](iCloudDrive|iCloud Photos|OneDrive(?: - [^\\/]+)?)[\\/]/i.test(video.path)) video.cloud = { provider: "đám mây", only: true, unknown: true };
+      }
+    }
   } else {
     try {
       // Only this folder (not subfolders) so prev/next work without walking a whole drive.
@@ -6043,8 +6069,175 @@ function applyFolderScan(result = {}) {
   };
 }
 
+// ---------- Videos only on iCloud Drive / OneDrive ----------
+// Opening one makes the sync app download the whole file while the player waits blind (iCloud never streams), so
+// every way into the player (Thư viện, Mở bằng, kéo thả, Xem tiếp, video kế) asks here first: size, about how long,
+// free space on its drive. The download runs in main (cloud-files.js) with a cancel button; then the video plays.
+const cloudAsk = { open: false, path: "", name: "", info: null, phase: "ask", startedAt: 0, error: "", cancelling: false, resolve: null, ticker: 0 };
+
+/** true: the file is on this PC (or not a cloud file); false: the user said no, or another ask is open. */
+async function ensureVideoLocal(pathValue, options = {}) {
+  if (!pathValue || !desktop.cloud || !desktop.cloud.info) return true;
+  let info = null;
+  try {
+    info = await desktop.cloud.info(pathValue);
+  } catch {
+    return true; // could not ask: open it as before
+  }
+  if (!info || !info.cloud || !info.cloudOnly) return true;
+  if (cloudAsk.open) return false;
+  return new Promise((resolve) => {
+    Object.assign(cloudAsk, { open: true, path: pathValue, name: displayNameWithExtension(options.displayName, pathBaseName(pathValue)), info, phase: "ask", startedAt: 0, error: "", cancelling: false, resolve });
+    if (state.intro && typeof dismissIntro === "function") dismissIntro();
+    render();
+    if (info.downloading) startCloudDownload(); // already on its way (asked again): wait for it
+  });
+}
+
+function cloudDuration(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return `${Math.max(1, s)} giây`;
+  const m = Math.round(s / 60);
+  return m < 60 ? `${m} phút` : `${Math.floor(m / 60)} giờ ${m % 60 ? `${m % 60} phút` : ""}`.trim();
+}
+
+function cloudElapsedText() {
+  const s = cloudAsk.startedAt ? Math.floor((Date.now() - cloudAsk.startedAt) / 1000) : 0;
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function renderCloudDialog() {
+  if (!cloudAsk.open) return "";
+  const info = cloudAsk.info || {};
+  const provider = info.provider || "đám mây";
+  const drive = info.drive || "";
+  const phase = cloudAsk.phase;
+  const eta = cloudDuration(info.estimateSec);
+  const noSpace = info.enoughSpace === false;
+  let body;
+  if (phase === "downloading") {
+    body = `
+      <div class="cloud-progress" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <div class="cloud-progress-text">
+          <strong>${cloudAsk.cancelling ? "Đang huỷ…" : `Đang tải từ ${escapeHtml(provider)}…`}</strong>
+          <span class="muted">Đã chờ <span class="mono" data-cloud-elapsed>${cloudElapsedText()}</span> · ước tính khoảng ${escapeHtml(eta)}</span>
+        </div>
+      </div>
+      <p class="cloud-hint muted">${escapeHtml(provider)} chưa cho biết đã tải được bao nhiêu: video chỉ vào máy khi đã tải xong cả file. Tải xong, video tự phát.</p>`;
+  } else {
+    body = `
+      <p class="cloud-text">Video này chỉ nằm trên ${escapeHtml(provider)}. Muốn xem, ViSUBLY phải tải cả file về máy trước (khoảng ${escapeHtml(eta)}). Xem xong, video vẫn ở trên máy cho tới khi ${escapeHtml(provider)} dọn bớt.</p>
+      ${noSpace
+        ? `<div class="note is-danger" role="alert"><strong>Ổ ${escapeHtml(drive)} không đủ chỗ.</strong> Còn ${escapeHtml(formatBytes(info.free))} trống, cần khoảng ${escapeHtml(formatBytes(info.need))} trong lúc tải (${escapeHtml(provider)} giữ thêm một bản tạm). Dọn bớt ổ ${escapeHtml(drive)} rồi thử lại.</div>`
+        : info.free != null ? `<p class="cloud-space muted">Ổ ${escapeHtml(drive)} còn ${escapeHtml(formatBytes(info.free))} trống · cần khoảng ${escapeHtml(formatBytes(info.need))} trong lúc tải.</p>` : ""}
+      ${phase === "error" ? `<div class="inline-error" role="alert">${escapeHtml(cloudAsk.error || "Không tải được video.")}</div>` : ""}`;
+  }
+  const actions = phase === "downloading"
+    ? `<button type="button" class="btn secondary" data-cloud="cancel" ${cloudAsk.cancelling ? "disabled" : ""}>Huỷ tải</button>`
+    : `
+      <button type="button" class="btn ghost" data-cloud="close">Bỏ qua</button>
+      <button type="button" class="btn primary" data-cloud="download" ${noSpace ? "disabled" : ""}>${icon("download", { size: 16 })}<span>${phase === "error" ? "Thử lại" : "Tải về và xem"}</span></button>`;
+  return `
+    <div class="dialog-overlay">
+      <section class="dialog cloud-dialog" role="dialog" aria-modal="true" aria-labelledby="cloudTitle" data-cloud-dialog>
+        <div class="dialog-head">
+          <div class="dialog-titles">
+            <div class="dialog-tags"><span class="tag-accent">${escapeHtml(provider.toUpperCase())}</span></div>
+            <h2 id="cloudTitle" class="dialog-title">Video này chưa có trên máy</h2>
+          </div>
+          <button type="button" class="icon-btn filled" data-cloud="${phase === "downloading" ? "cancel" : "close"}" aria-label="${phase === "downloading" ? "Huỷ tải" : "Đóng"}" title="${phase === "downloading" ? "Huỷ tải (Esc)" : "Đóng (Esc)"}" ${cloudAsk.cancelling ? "disabled" : ""}>${icon("x", { size: 16 })}</button>
+        </div>
+        <div class="source-card">
+          <span class="thumb source-thumb cloud-thumb">${icon("cloud", { size: 20 })}</span>
+          <div class="source-text">
+            <strong title="${escapeAttr(cloudAsk.name)}">${escapeHtml(cloudAsk.name)}</strong>
+            <span>${escapeHtml([provider, info.size ? formatBytes(info.size) : ""].filter(Boolean).join(" · "))}</span>
+          </div>
+        </div>
+        ${body}
+        <div class="dialog-actions">${actions}</div>
+      </section>
+    </div>`;
+}
+
+function cloudModalKey() {
+  return cloudAsk.open ? `cloud:${cloudAsk.phase}:${cloudAsk.cancelling ? 1 : 0}` : "";
+}
+
+async function startCloudDownload() {
+  const target = cloudAsk.path;
+  Object.assign(cloudAsk, { phase: "downloading", startedAt: Date.now(), error: "", cancelling: false });
+  clearInterval(cloudAsk.ticker);
+  // The elapsed time is written in place: a render per second would redraw the screen behind the dialog.
+  cloudAsk.ticker = setInterval(() => {
+    const el = document.querySelector("[data-cloud-elapsed]");
+    if (el) el.textContent = cloudElapsedText();
+  }, 1000);
+  render();
+  let result;
+  try {
+    result = await desktop.cloud.download(target);
+  } catch (error) {
+    result = { ok: false, error: (error && error.message) || "" };
+  }
+  if (!cloudAsk.open || cloudAsk.path !== target) return;
+  clearInterval(cloudAsk.ticker);
+  if (result && result.ok) return finishCloudAsk(true);
+  if (result && result.cancelled) return finishCloudAsk(false);
+  cloudAsk.phase = "error";
+  cloudAsk.cancelling = false;
+  cloudAsk.error = (result && result.code === "disk-full")
+    ? "Ổ không đủ chỗ trống để tải video này về."
+    : `Không tải được video từ ${(cloudAsk.info && cloudAsk.info.provider) || "đám mây"}. Kiểm tra mạng và ứng dụng ${(cloudAsk.info && cloudAsk.info.provider) || "đồng bộ"} rồi thử lại.`;
+  // Free space may have changed: ask again so the dialog shows what is true now.
+  try {
+    const info = await desktop.cloud.info(target);
+    if (info && cloudAsk.open && cloudAsk.path === target) {
+      if (!info.cloudOnly) return finishCloudAsk(true);
+      cloudAsk.info = info;
+    }
+  } catch {
+    // keep the old numbers
+  }
+  render();
+}
+
+function finishCloudAsk(ok) {
+  const { resolve, path: target } = cloudAsk;
+  clearInterval(cloudAsk.ticker);
+  Object.assign(cloudAsk, { open: false, path: "", name: "", info: null, phase: "ask", startedAt: 0, error: "", cancelling: false, resolve: null, ticker: 0 });
+  // Downloaded: the Thư viện card can show its picture now.
+  if (ok) for (const video of state.folder.videos || []) if (video.cloud && sameLocalPath(video.path, target)) video.cloud = { ...video.cloud, only: false };
+  render();
+  if (resolve) resolve(ok);
+}
+
+function closeCloudDialog() {
+  if (!cloudAsk.open) return undefined;
+  if (cloudAsk.phase === "downloading") {
+    if (cloudAsk.cancelling) return undefined;
+    cloudAsk.cancelling = true;
+    render();
+    // startCloudDownload ends the dialog when main says the download stopped.
+    Promise.resolve(desktop.cloud.cancel(cloudAsk.path)).then((stopped) => { if (!stopped && cloudAsk.cancelling) finishCloudAsk(false); }).catch(() => finishCloudAsk(false));
+    return undefined;
+  }
+  return finishCloudAsk(false);
+}
+
+document.addEventListener("click", (event) => {
+  const el = event.target.closest("[data-cloud]");
+  if (!el || el.disabled) return;
+  const what = el.dataset.cloud;
+  if (what === "download") startCloudDownload();
+  else if (what === "close" || what === "cancel") closeCloudDialog();
+});
+
+/** Returns the player's new source token, or -1 when the video did not open (a cloud file the user did not fetch). */
 async function loadVideoPath(pathValue, options = {}) {
   if (!pathValue) return state.player.sourceToken;
+  if (!(await ensureVideoLocal(pathValue, options))) return -1;
   const sourceToken = setVideoPath(pathValue, options);
   try {
     const url = await desktop.toFileUrl(pathValue);

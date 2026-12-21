@@ -1343,7 +1343,7 @@ class VaultJobs extends EventEmitter {
     }
     const ext = encodeIt || remux ? ".mp4" : (path.extname(src.path) || ".mp4").toLowerCase();
     let fileKey = encrypted ? vc.randomKey() : null;
-    const fastMove = !encodeIt && !remux && !encrypted && deleteOriginal && !this.o.forceCopy && (await store.sameVolume(src.path, target.dir));
+    const fastMove = !encodeIt && !remux && !encrypted && deleteOriginal && !this.o.forceCopy && !(this.o.inCloud && this.o.inCloud(src.path)) && (await store.sameVolume(src.path, target.dir));
     const analyzed = wantFormat !== "keep" ? ["analyze"] : [];
     if (encodeIt) job.stages = ["prepare", "analyze", "encode", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];
     else if (remux) job.stages = ["prepare", ...analyzed, "fix", "verify", "finalize", ...(deleteOriginal ? ["trash"] : [])];

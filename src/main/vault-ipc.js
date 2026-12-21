@@ -362,6 +362,8 @@ function setupVault(ctx) {
     targetRule: () => settings().vaultTargetRule || "same",
     probe: (file) => probeMedia(file),
     scanGaps: ({ file, probe, signal }) => gapScan(file, probe, signal),
+    // A file in iCloud Drive / OneDrive is copied, never moved by a rename (that would carry a placeholder out).
+    inCloud: (file) => Boolean(cloudRootOf(file)),
     itemGaps: (id) => itemGaps(id),
     makeThumb: (file, info) => makeThumbnail(file, info),
     trash: (file) => shell.trashItem(file),
@@ -721,6 +723,11 @@ function setupVault(ctx) {
         ? { on: true, codeNext: totpGate.needsCode({ via: "pc" }), pending: Boolean(pendingUnlock && pendingUnlock.via === "pc" && pendingUnlock.vaultId === vault.id), nextAskAt: totpGate.nextAskAt(), recoveryMove: Boolean(recoveryAt && Date.now() - recoveryAt < RECOVERY_GRACE_MS) }
         : { on: false, codeNext: false, pending: false, nextAskAt: 0, recoveryMove: false },
       unlockAlert: vault.isLocked ? null : unlockLog.alert(),
+      // A Kho folder inside iCloud Drive / OneDrive (put there by hand): "Tắt khoá" is refused (see vault:disableLock).
+      cloud: (() => {
+        const root = vaultCloudRoot();
+        return root ? { provider: root.provider } : null;
+      })(),
       panicProblem: panicProblem || null,
       stats: await vaultStats(),
       members: await memberStates(),
@@ -835,8 +842,27 @@ function setupVault(ctx) {
 
   // ---- folder choice ----------------------------------------------------------------------------------
 
+  /** The cloud sync root (iCloud Drive, OneDrive) a folder is in: { provider, dir } or null (cloud-files.js). */
+  function cloudRootOf(dir) {
+    return ctx.cloudRootOf && dir ? ctx.cloudRootOf(dir) : null;
+  }
+
+  /** The first of the Kho's folders that is in a cloud sync root, or null. */
+  function vaultCloudRoot(v = vault) {
+    if (!v) return null;
+    for (const e of v.entries || [{ dir: v.dir }]) {
+      const root = cloudRootOf(e.dir);
+      if (root) return root;
+    }
+    return null;
+  }
+
   function blockedReason(dir) {
     if (!dir || !path.isAbsolute(dir)) return { code: "invalid", message: "Đường dẫn không hợp lệ." };
+    // iCloud GĐ1: the sync app would upload the Kho's live files (lock, files being written) and could free videos
+    // from this PC behind the Kho's back. A Kho on iCloud comes with GĐ2 (its own format and checks).
+    const cloud = cloudRootOf(dir);
+    if (cloud) return { code: "cloud", message: `Chưa đặt được Kho trong thư mục ${cloud.provider}. Kho trên ${cloud.provider} sẽ có ở bản sau.` };
     for (const protectedDir of (ctx.protectedDirs ? ctx.protectedDirs() : []).filter(Boolean)) {
       if (store.samePath(dir, protectedDir) || store.isInside(dir, protectedDir)) {
         return { code: "system", message: "Không thể đặt Kho trong thư mục hệ thống hoặc thư mục của ViSUBLY." };
@@ -1369,6 +1395,16 @@ function setupVault(ctx) {
       const picked = await v.pickTarget({ source: file, need: size, reserve: DEFAULT_RESERVE, rule, info: drives, here: onDrive.get(root) });
       return { memberId: picked.memberId, reason: picked.reason };
     };
+    // iCloud Drive / OneDrive files only on the cloud: no ffprobe, gap scan or fingerprint here (each would download
+    // the whole file just to list it). The import itself downloads them when it reads them.
+    let cloudStates = new Map();
+    if (ctx.cloudStates) {
+      try {
+        cloudStates = await ctx.cloudStates(unique.map((c) => c.path));
+      } catch (error) {
+        log("warn", `import: cloud states failed: ${error.message}`);
+      }
+    }
     const files = await mapLimit(unique, 4, async (c) => {
       // source: the dropped folder ("" = a file picked on its own), so the dialog can group rows by where they came from.
       const entry = { path: c.path, name: path.basename(c.path), title: path.basename(c.path, path.extname(c.path)), group: c.group, source: c.source || "", subtitles: c.subtitles, size: 0 };
@@ -1380,7 +1416,13 @@ function setupVault(ctx) {
           const sub = await ctx.findSubtitle(c.path).catch(() => null);
           if (sub) entry.subtitles = [sub];
         }
-        const info = await probeMedia(c.path);
+        const cs = cloudStates.get(c.path);
+        const remote = Boolean(cs && cs.cloudOnly);
+        if (remote) {
+          const root = cloudRootOf(c.path);
+          entry.cloud = { provider: root ? root.provider : "đám mây", only: true };
+        }
+        const info = remote ? null : await probeMedia(c.path);
         if (info) {
           Object.assign(entry, {
             duration: info.duration,
@@ -1401,8 +1443,8 @@ function setupVault(ctx) {
           if (report) entry.gaps = gapSummary(report);
           else if (mediaGaps.suspect(info)) entry.gaps = { pending: true };
         }
-        const quick = await quickFingerprint(c.path, stat.size);
-        if (existing.has(quick)) entry.duplicateOf = existing.get(quick);
+        const quick = remote ? "" : await quickFingerprint(c.path, stat.size);
+        if (quick && existing.has(quick)) entry.duplicateOf = existing.get(quick);
         if (multi) {
           entry.suggest = await suggest(c.path, stat.size);
           // onMember: the drive of this Kho on the same disk as the file ("" = none): storing there is a rename.
@@ -2719,6 +2761,9 @@ function setupVault(ctx) {
     const v = requireVault();
     if (!v.hasLock) return {};
     if (jobs.hasMove()) throw vaultError("busy", "Kho đang được chuyển sang thư mục khác.");
+    // Turning the lock off writes every video back in the clear: inside a cloud folder they would go up unencrypted.
+    const cloud = vaultCloudRoot(v);
+    if (cloud) throw vaultError("cloud", `Kho đang nằm trong ${cloud.provider}: tắt khoá sẽ đưa video không mã hoá lên mây. Hãy chuyển Kho ra khỏi ${cloud.provider} trước.`);
     const mk = await withPin(v, () => v.unwrapWithPin(pin, device()), { keep: v.hasTotp });
     try {
       if (v.hasTotp) checkCode(v, code, mk, "pc");

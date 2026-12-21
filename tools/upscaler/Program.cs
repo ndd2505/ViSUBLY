@@ -3,6 +3,8 @@
 //   bench [--seconds 1.5] super resolution speed (854x480 -> 1920x1080 frames per second) per working vendor
 //   run --input ... --output ... --ffmpeg ... --mode ffmpeg|nvidia|intel ...   one upscale job (see Pipeline.cs)
 //   keep-awake [--parent <pid>]   the PC does not go to sleep while it runs (KeepAwake.cs)
+//   cloud-root | cloud-state | cloud-watch | cloud-pin | cloud-unpin | cloud-hydrate   iCloud Drive /
+//                         OneDrive files: on this PC or only in the cloud, in sync, pin, download, free (CloudFiles.cs)
 // Every message is one JSON object per line on stdout. While "run" works, stdin takes: pause, resume, cancel.
 using System.Diagnostics;
 using System.Globalization;
@@ -27,6 +29,7 @@ public static class App
         "bench" => Bench(opts.Double("seconds", 1.5)),
         "run" => new Pipeline(opts).Run(),
         "keep-awake" => KeepAwake.Run(opts.Int("parent", 0)),
+        _ when command.StartsWith("cloud-") => CloudFiles.Run(command, opts),
         "version" => Version(),
         _ => Usage()
       };
@@ -40,7 +43,7 @@ public static class App
 
   static int Usage()
   {
-    Console.Error.WriteLine("usage: visubly-upscaler probe | bench [--seconds 1.5] | run --input <file> --output <file> --ffmpeg <exe> --mode ffmpeg|nvidia|intel ... | keep-awake [--parent <pid>]");
+    Console.Error.WriteLine("usage: visubly-upscaler probe | bench [--seconds 1.5] | run --input <file> --output <file> --ffmpeg <exe> --mode ffmpeg|nvidia|intel ... | keep-awake [--parent <pid>] | cloud-root|cloud-state|cloud-watch|cloud-pin|cloud-unpin|cloud-hydrate --path <p> (see CloudFiles.cs)");
     return 1;
   }
 
@@ -163,6 +166,7 @@ public sealed class Opts
   public string? Str(string key) => values.TryGetValue(key, out var v) && v.Length > 0 ? v : null;
   public string Need(string key) => Str(key) ?? throw new ArgumentException($"Missing --{key}.");
   public int Int(string key, int fallback) => int.TryParse(Str(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : fallback;
+  public long Long(string key, long fallback) => long.TryParse(Str(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : fallback;
   public double Double(string key, double fallback) => double.TryParse(Str(key), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : fallback;
 }
 
